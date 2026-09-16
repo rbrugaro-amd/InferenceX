@@ -21,7 +21,7 @@ if [[ -n "${CONFIG_FILE:-}" ]]; then
     CONFIG_PATH="${CONFIG_FILE%%:*}"
     LOCAL_RECIPE="${GITHUB_WORKSPACE}/benchmarks/multi_node/srt-slurm-recipes/${CONFIG_PATH#recipes/}"
     CLUSTER_PROFILE="$SRT_SLURM_CLUSTER_CONFIG"
-    ADAPTER="${GITHUB_WORKSPACE}/utils/srt_slurm.py"
+    ADAPTER="${GITHUB_WORKSPACE}/infx/workflows/srt_slurm.py"
 
     # Only shared, user-owned directories are prepared here. Pyxis manages
     # container imports/lifetime; engines use the cache mounted by the profile.

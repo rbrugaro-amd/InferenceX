@@ -1,4 +1,4 @@
-# #2823 serving contract. CI concurrency is resolved by utils/srt_slurm.py.
+# #2823 serving contract. CI concurrency is resolved by infx/workflows/srt_slurm.py.
 # Native variants keep engine defaults shared across the four sweep arms.
 base:
   name: mi355x-dsv4-pro-0813-agentx

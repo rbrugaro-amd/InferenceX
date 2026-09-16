@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from utils.srt_slurm import prepare_recipe
+from infx.workflows.srt_slurm import prepare_recipe
 
 
 def prepare(tmp_path: Path, *, dp: bool, concurrency: str, eval_only: bool = False):

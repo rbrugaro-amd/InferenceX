@@ -1,4 +1,4 @@
-"""InferenceX recipe inputs and artifact contract for srt-slurm.
+"""InferenceX workflow inputs and artifact contract for srt-slurm.
 
 This module does not allocate nodes, launch processes, poll Slurm, or repair
 hosts. The cluster launcher supplies paths; srt-slurm owns the job lifecycle.
@@ -150,9 +150,7 @@ def prepare_recipe(
     return recipe, profile
 
 
-def _configure_sglang_contract(
-    recipe: dict[str, Any], environment: Mapping[str, str]
-) -> None:
+def _configure_sglang_contract(recipe: dict[str, Any], environment: Mapping[str, str]) -> None:
     server = recipe.get("backend", {}).get("sglang_config", {})
     prefill, decode = server.get("prefill", {}), server.get("decode", {})
     # The Pro-0813 recipe leaves this range empty for the workflow's actual
@@ -171,24 +169,18 @@ def _configure_sglang_contract(
         config["max-running-requests"] = concurrency * 2
         if environment["DISABLE_CUSTOM_ALL_REDUCE"] == "1":
             config["disable-custom-all-reduce"] = True
-    graph_max = (
-        concurrency // 4 if decode.get("enable-dp-attention") else concurrency * 2
-    )
+    graph_max = concurrency // 4 if decode.get("enable-dp-attention") else concurrency * 2
     if graph_max < 1:
         raise ValueError("Concurrency is too small for the DP decode graph range")
     decode["cuda-graph-bs-decode"] = list(range(1, graph_max + 1))
     if decode.get("enable-dp-attention"):
-        decode["max-running-requests"] = min(
-            concurrency * 2, graph_max * decode["tp-size"]
-        )
+        decode["max-running-requests"] = min(concurrency * 2, graph_max * decode["tp-size"])
     if prefill.get("enable-hierarchical-cache"):
         prefill["hicache-ratio"] = float(environment["HICACHE_RATIO"])
     recipe["frontend"]["args"]["policy"] = environment["PREFILL_ROUTER_POLICY"]
 
 
-def _configure_evaluation(
-    recipe: dict[str, Any], environment: Mapping[str, str]
-) -> None:
+def _configure_evaluation(recipe: dict[str, Any], environment: Mapping[str, str]) -> None:
     benchmark_env = recipe["benchmark"]["env"]
     eval_only = environment.get("EVAL_ONLY", "false").lower() == "true"
     run_eval = environment.get("RUN_EVAL", "false").lower() == "true"
@@ -221,12 +213,8 @@ def _configure_evaluation(
             "EVAL_MAX_MODEL_LEN": str(
                 prefill.get("context-length", environment.get("MAX_MODEL_LEN", "16384"))
             ),
-            "PREFILL_TP": str(
-                topology_value(prefill, "tp-size", "tensor-parallel-size")
-            ),
-            "PREFILL_EP": str(
-                topology_value(prefill, "ep-size", "expert-parallel-size")
-            ),
+            "PREFILL_TP": str(topology_value(prefill, "tp-size", "tensor-parallel-size")),
+            "PREFILL_EP": str(topology_value(prefill, "ep-size", "expert-parallel-size")),
             "PREFILL_NUM_WORKERS": str(
                 resources.get("prefill_workers", resources.get("agg_workers", 1))
             ),
@@ -263,9 +251,7 @@ def collect_results(
     log_dir = Path(submission["output_dir"]) / "logs"
     result_dir = results_root / job_id
     if log_dir.is_dir():
-        with tarfile.open(
-            workspace / "multinode_server_logs.tar.gz", "w:gz"
-        ) as archive:
+        with tarfile.open(workspace / "multinode_server_logs.tar.gz", "w:gz") as archive:
             archive.add(log_dir, arcname=".")
     if result_dir.is_dir():
         shutil.copytree(result_dir, workspace / "LOGS", dirs_exist_ok=True)
@@ -279,13 +265,9 @@ def collect_results(
         results = sorted((result_dir / "fixed-seq").glob("*.json"))
         if not results:
             raise ValueError(f"No fixed-sequence results found in {result_dir}")
-        prefill_gpus = int(environment["PREFILL_NUM_WORKERS"]) * int(
-            environment["PREFILL_TP"]
-        )
+        prefill_gpus = int(environment["PREFILL_NUM_WORKERS"]) * int(environment["PREFILL_TP"])
         if environment.get("DISAGG", "false").lower() == "true":
-            decode_gpus = int(environment["DECODE_NUM_WORKERS"]) * int(
-                environment["DECODE_TP"]
-            )
+            decode_gpus = int(environment["DECODE_NUM_WORKERS"]) * int(environment["DECODE_TP"])
             suffix = f"gpus_{prefill_gpus + decode_gpus}_ctx_{prefill_gpus}_gen_{decode_gpus}"
         else:
             total = (
@@ -298,9 +280,7 @@ def collect_results(
             match = re.search(r"-c([0-9]+)\.json$", result.name)
             if not match:
                 raise ValueError(f"Cannot parse concurrency from {result}")
-            destination = (
-                workspace / f"{filename}_srt-{job_id}_conc{match[1]}_{suffix}.json"
-            )
+            destination = workspace / f"{filename}_srt-{job_id}_conc{match[1]}_{suffix}.json"
             shutil.copy2(result, destination)
             print(f"Collected {destination}")
 
@@ -338,12 +318,8 @@ def main() -> None:
             aiperf_cache=args.aiperf_cache,
             image_cache=args.image_cache,
         )
-        (args.work_dir / "recipe.yaml").write_text(
-            yaml.safe_dump(recipe, sort_keys=False)
-        )
-        (args.work_dir / "srtslurm.yaml").write_text(
-            yaml.safe_dump(profile, sort_keys=False)
-        )
+        (args.work_dir / "recipe.yaml").write_text(yaml.safe_dump(recipe, sort_keys=False))
+        (args.work_dir / "srtslurm.yaml").write_text(yaml.safe_dump(profile, sort_keys=False))
     else:
         collect_results(
             json.loads(args.submission.read_text()),
