@@ -7933,7 +7933,9 @@
     - "Add DeepSeek-V4-Pro-0813 FP4 B300 Dynamo+SGLang AgentX aggregate TP8 c1 and TP4 c4/c8 recipes, plus disaggregated 1P1D DEP8 c240 and 2P1D DEP8 c480 recipes."
     - "Use lmsysorg/sglang:nightly-dev-20260916-c9a8fba9 on cluster:b300-dsxe, reserve aggregate HBM with mem-fraction-static 0.90, and size aggregate request and decode graph limits to twice each concurrency."
     - "Use the eight-GPU B300 node topology, 192 logical CPUs per task, HiCache ratio 3, and the Mooncake EFA wheel with the DSXE Pyxis-provided RDMA libraries for cross-node transfers."
+    - "Pin the DSXE srt-slurm bootstrap assets to v2.2.1 so setup does not depend on the moving latest release."
     - "新增 DeepSeek-V4-Pro-0813 FP4 B300 Dynamo+SGLang AgentX 配置：聚合式 TP8 c1、TP4 c4/c8，以及分离式 1P1D DEP8 c240 和 2P1D DEP8 c480。"
     - "在 cluster:b300-dsxe 上使用 lmsysorg/sglang:nightly-dev-20260916-c9a8fba9；聚合式配方采用 mem-fraction-static 0.90，并将最大运行请求数与解码 CUDA Graph 上限设为并发数的两倍。"
     - "采用每节点 8 张 B300、每任务 192 个逻辑 CPU、HiCache 比例 3，并通过 Mooncake EFA wheel 与 DSXE Pyxis 提供的 RDMA 库完成跨节点传输。"
+    - "将 DSXE 的 srt-slurm 启动资产固定为 v2.2.1，避免依赖不断变化的 latest release。"
   pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/3190
