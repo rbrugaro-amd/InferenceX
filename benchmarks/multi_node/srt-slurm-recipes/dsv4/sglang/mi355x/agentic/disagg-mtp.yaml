@@ -197,6 +197,9 @@ override_umbp:
         - /sgl-workspace/mori/python/mori/umbp_standalone_server
         - unix:///logs/umbp.sock
       env:
+        # Preserve the ROCm environment inherited by the original UMBP process.
+        HSA_NO_SCRATCH_RECLAIM: "0"
+        GPU_MAX_HW_QUEUES: "5"
         UMBP_DRAM_CAPACITY: "1500000000000"
         UMBP_DRAM_USE_HUGEPAGES: "0"
         UMBP_SSD_ENABLED: "0"
