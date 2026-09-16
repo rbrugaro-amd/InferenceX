@@ -21,12 +21,14 @@ default_sbatch_directives:
   cpus-per-task: "32"
   mem: "128G"
 
+model_paths:
+  DeepSeek-V4-Pro-0813: /it-share/data/DeepSeek-V4-Pro-0813
+
 default_mounts:
   /dev/kfd: /dev/kfd
   /dev/dri: /dev/dri
-  /it-share/hf-hub-cache: /hf_hub_cache
-  # Legacy production checkpoints live here. The launcher may expose one as a
-  # zero-copy seed under the canonical /hf_hub_cache/hub layout.
+  # This host directory is already the Hub cache, not HF_HOME.
+  /it-share/hf-hub-cache: /hf_hub_cache/hub
   /it-share/hf_home: /it-share/hf_home
   # The launcher appends the exact shared workspace and result roots.
 

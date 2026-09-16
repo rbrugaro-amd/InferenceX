@@ -3,7 +3,7 @@
 base:
   name: mi355x-dsv4-pro-0813-agentx
   model:
-    path: hf:deepseek-ai/DeepSeek-V4-Pro-0813
+    path: DeepSeek-V4-Pro-0813
     container: lmsysorg/sglang-rocm:v0.5.19-rocm720-mi35x-20260911
     precision: fp4
   slurm:

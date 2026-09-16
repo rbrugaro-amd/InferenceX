@@ -7900,3 +7900,12 @@
     - "Validate the synced srt-slurm fork with cluster-configured GPU visibility and GPU telemetry defaults, plus the current native sglang-router frontend."
     - "Keep the #2823 model, serving image, engine flags, offload capacities, and seven AgentX concurrency points unchanged."
   pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/2555
+
+- config-keys:
+    - dsv4-fp4-mi355x-sglang-disagg-agentic-hicache-mtp
+  scenario-type:
+    - agentic-coding
+  description:
+    - "Resolve the proven Pro-0813 checkpoint through srt-slurm's native cluster model_paths mapping and mount the existing Hub cache at the correct container path."
+    - "Reuse the production checkpoint directly without cache seeding, duplicate downloads, or serving-parameter changes."
+  pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/2555
