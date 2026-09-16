@@ -21,6 +21,18 @@ Use this page for benchmark configuration, recipe, image, and runner changes. It
 | [`perf-changelog.yaml`](../perf-changelog.yaml) | Append-only benchmark trigger log |
 | [`AGENTS.md`](../AGENTS.md) | Repository-wide config, MTP, changelog, and sweep rules |
 
+## Dependency submodules
+
+Git records the exact dependency commits. [`.gitmodules`](../.gitmodules) defines the repositories: AIPerf at `utils/aiperf`, NVIDIA srt-slurm at `utils/srt-slurm`. TileRT is a documented manual fork checkout in `setup_srt_slurm()`, not a separate submodule.
+
+Initialize them before running benchmarks locally:
+
+```bash
+git submodule update --init
+```
+
+To upgrade, fetch and check out the desired commit inside the relevant submodule, then commit the updated submodule pointer in InferenceX. Benchmark workflows already initialize submodules. Slurm launchers make a local Git clone for each job so recipe staging and runtime writes do not modify the submodule, and record the actual commit for result provenance. NVIDIA setup clones locally; TileRT setup fetches its pinned fork commit over the network.
+
 ## Procedure index
 
 1. [Prepare a worktree](#prepare-a-worktree)
@@ -88,7 +100,7 @@ Sources: [`configs/CONFIGS.md`](../configs/CONFIGS.md), [`validation.py`](../uti
 6. For srt-slurm, update recipe and master entry together. For llm-d, update the llm-d recipe/orchestration and master entry together.
 7. Append the trigger entry, generate only the affected key first, and inspect every emitted point.
 
-Fixed-sequence `8192/1024` and `agentic-coding` scenarios may set `require-power: true` alongside `search-space` to require validated measured power. The matrix passes this flag to standard sweeps and manual E2E benchmark jobs; eval-only rows do not inherit it. Omit the field or set it to `false` to preserve existing behavior.
+Single-node `agentic-coding` scenarios require validated measured power by default, using the existing automatic collector. Newly submitted recipes inherit this behavior without a model or hardware allowlist. An explicit `require-power: false` alongside `search-space` opts a scenario out of the validity gate; it does not disable collection. Omitted or `null` uses the topology default. Multi-node AgentX and fixed-sequence `8192/1024` scenarios remain opt-in with `require-power: true`: their native collector and launcher must support the full deployment first. Standard sweeps and manual E2E jobs inherit the resolved flag; eval-only rows do not.
 
 Required AgentX jobs also check every returned aggregate after the launcher succeeds: each must have the current power schema, numeric `power_valid: 1`, and finite positive average power, total energy, and joules per output token. Disaggregated jobs also require prefill/decode energy and role-specific joules per input/output token. Missing or invalid results fail the job while diagnostic uploads remain available. This flag does not enable a missing collector or srt-slurm recipe telemetry. Enable it only alongside the corresponding runtime and result adapter, then qualify the complete selected scope.
 
@@ -143,7 +155,7 @@ Only fixed 8192/1024 `glm5.1-fp8-b200-tilert` requires native power. TileRT runs
 Mapping source: [`benchmarks/multi_node/srt-slurm-recipes/RECIPES.md`](../benchmarks/multi_node/srt-slurm-recipes/RECIPES.md). Checked-in recipes: [`benchmarks/multi_node/srt-slurm-recipes/`](../benchmarks/multi_node/srt-slurm-recipes/).
 
 1. Locate the exact upstream [NVIDIA/srt-slurm](https://github.com/NVIDIA/srt-slurm) recipe and record its commit-pinned source path.
-2. Stage the YAML under the matching checked-in recipe tree. Read the closest sibling and selected cluster launcher.
+2. Stage the YAML under `benchmarks/multi_node/srt-slurm-recipes/<model-prefix>/<engine>/<gpu>-<precision>/<workload>/`, following the naming rules in `RECIPES.md`. Read the closest sibling and selected cluster launcher.
 3. Map source fields to the master search-space entry: resource worker counts → `num-worker`, TP/EP/DP-attention → worker topology, benchmark concurrencies → `conc-list`, and recipe path → `additional-settings: ["CONFIG_FILE=..."]`.
 4. Add/update the matching [`nvidia-master.yaml`](../configs/nvidia-master.yaml) entry in the same change. Keep worker counts, TP/PP/EP/DCP/PCP, hardware, router, transfer engine, and concurrency labels synchronized.
 5. For an image bump, make recipe `model.container` exactly equal master `image`. The launcher uses the master image as the container-alias key.
@@ -194,6 +206,13 @@ Sources: [`AGENTS.md#non-negotiable-benchmark-invariants`](../AGENTS.md#non-nego
 8. Run Bash syntax and generation checks. Inspect `spec-decoding`, draft/native method, token count, chat-template use, capture range, and resolved script.
 
 ### DeepSeek-V4.1-Flash DSpark
+
+The GB200 DSpark recipe uses a minimum CUDA graph capture size of 64 tokens to cover concurrent AgentX subagents. This raises c1/c2/c4 from 8/16/32 to 64; c8 and above retain their existing sizes. The full trace, AL 3.51, and Engram UVA settings are preserved; low-concurrency tail latency improvements require CI confirmation.
+The B200 DSpark recipe uses the same minimum capture size and preserves the same workload settings.
+The GB300 DSpark recipe uses the same minimum capture size and preserves the same workload settings.
+The H200 DSpark recipe uses the same minimum capture size and preserves the same workload settings.
+
+B300 uses the same minimum capture size at c1/c2/c4. Its c1 CI comparison reduced request ITL P90/P99 from 38.74/41.42 ms to 2.62/3.45 ms; c2/c4 require CI confirmation.
 
 The AgentX-only `dsv41flash-fp4-<sku>-vllm-agentic-dspark` recipes use
 `vllm/vllm-openai:deepseekv41-flash-0909` at TP4 on Blackwell SKUs with native five-token DSpark,
