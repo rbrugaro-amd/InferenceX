@@ -7959,3 +7959,12 @@
     - "Preserve the original prefill launcher's ROCm scratch-reclaim and hardware-queue environment in the separate srt-slurm UMBP service."
     - "Keep the upstream serving images, engine flags, offload capacity, and full seven-point AgentX sweep unchanged."
   pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/2555
+
+- config-keys:
+    - dsv4-fp4-mi355x-sglang-disagg-agentic-hicache-mtp
+  scenario-type:
+    - agentic-coding
+  description:
+    - "Validate the simplified srt-slurm stack with AMD hardware and required cluster runtime combined in the base; optional observation is isolated above the engine integrations."
+    - "Reuse advertised worker addresses for native-router startup readiness and honor the explicit cluster interface without changing automatic network fallback policy. Keep all seven throughput points, evaluations, serving images, engine options, and offload capacities unchanged."
+  pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/2555
