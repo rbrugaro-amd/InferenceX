@@ -28,9 +28,9 @@ $X grep -c _expert_i32_buffer_tiles aiter/ops/flydsl/kernels/mxfp4_gemm1.py >> $
 $X python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py --help > $OUT/tune_help.txt 2>&1
 
 # 2) Baseline: what the heuristic fallback (no tuned row) gives today, per bucket.
-# --run_config times the rows of the -o table for the -i shapes (an empty table = the heuristic fallback). Check
-# out/tune_help.txt if your aiter's CLI differs.
-$X bash -c "python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py --mxfp4-flydsl -i /work/val_shapes.csv -o /work/out/none_tuned_fmoe.csv --run_config 2>&1" \
+# A bare --run_config times the -i shapes with the kernels the op picks itself (it ignores -o); no shipped row
+# matches this shape, so that is the heuristic fallback. Check out/tune_help.txt if your aiter's CLI differs.
+$X bash -c "python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py --mxfp4-flydsl -i /work/val_shapes.csv --run_config 2>&1" \
   > $OUT/baseline_run_config.log 2>&1 || true
 
 # 3) Staged search (default; not --fast-scan, see ROCm/aiter #9427). One bucket at a time so partial results survive.
@@ -57,8 +57,9 @@ if head:
         w = csv.writer(fh); w.writerow(head); w.writerows(rows)
 print("merged rows:", len(rows))
 PY
+# The op reads its table from AITER_CONFIG_FMOE, as serving does; --run_config <csv> would time the bucket sizes only.
 [ -f $OUT/kimik31_tp1_a4w4_tuned_fmoe.csv ] && $X bash -c \
-  "python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py --mxfp4-flydsl -i /work/val_shapes.csv -o /work/out/kimik31_tp1_a4w4_tuned_fmoe.csv --run_config 2>&1" \
+  "AITER_CONFIG_FMOE=/work/out/kimik31_tp1_a4w4_tuned_fmoe.csv python3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py --mxfp4-flydsl -i /work/val_shapes.csv --run_config 2>&1" \
   > $OUT/tuned_run_config.log 2>&1 || true
 docker exec $NAME chmod -R a+rw /work/out || true
 docker rm -f $NAME

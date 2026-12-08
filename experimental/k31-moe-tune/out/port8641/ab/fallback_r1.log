@@ -1,0 +1,116 @@
+[aiter] import [module_aiter_core] under /app/aiter-test/aiter/jit/module_aiter_core.so
+   token  model_dim  inter_dim  ...  doweight_stage1     gfx cu_num
+0   8139       3584       3072  ...                0  gfx950    256
+1   8192       3584       3072  ...                0  gfx950    256
+2   3500       3584       3072  ...                0  gfx950    256
+3  12000       3584       3072  ...                0  gfx950    256
+4   1800       3584       3072  ...                0  gfx950    256
+
+[5 rows x 14 columns]
+=== Running production operator benchmark (default) ===
+[aiter] import [module_moe_asm] under /app/aiter-test/aiter/jit/module_moe_asm.so
+[aiter] merge tuned file under model_configs/ and configs/ /app/aiter-test/aiter/configs/tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_6_35b_a3b_fp8_tuned_fmoe_gfx1201.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_qwen3_235b.csv:/app/aiter-test/aiter/configs/model_configs/kimik2_i4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/minimax_m3_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimik2_fp8fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_qwen3_5_35b.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_fp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/beam_fp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_6_35b_a3b_bf16_tuned_fmoe_gfx1201.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_qwen3_5_122b.csv:/app/aiter-test/aiter/configs/model_configs/gptoss_fp4_gfx950_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/glm47_fp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5.csv:/app/aiter-test/aiter/configs/model_configs/minimax_m25_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/hunyuan3_fp8_per_tensor_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_6_35b_a3b_bf16_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/minimax_m3_fp8_ptpc_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_8_flash_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_235b_bf16_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/gptoss_a16w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/dsv3_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimik3_a8w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/gptoss_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimik3_a16w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/dsv4flash_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5_3_flash_shared_gfx942.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_qwen3_5_397b.csv:/app/aiter-test/aiter/configs/model_configs/minimax_m3_mxfp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_5_397b_fp8_ptpc_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimi_linear_48b_a3b_bf16_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/minimax_m3_mxfp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimik3_i4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/dsv41_fp8fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen38_flash_next_bf16_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5_3_flash.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5_3_flash_gfx950.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5_3_flash_shared_gfx950.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_5_397b_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/muse-spark-open-mxfp4_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_8_2400b_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/mimo_v2_5_pro_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimik2_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/glm53flash_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_qwen3_8_flash_next_gfx950.csv:/app/aiter-test/aiter/configs/model_configs/gptoss_fp8fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/glm5_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen38_flash_next_fp8_ptpc_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/dsv4_fp8fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_qwen3_8_flash_next_gfx942.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_ds_v3.csv:/app/aiter-test/aiter/configs/model_configs/mistral_large4_a4w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/glm5_mxfp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_mistral_large4_gfx942.csv:/app/aiter-test/aiter/configs/model_configs/qwen3next_80b_fp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/glm53_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/kimik3_a4w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5_1.csv:/app/aiter-test/aiter/configs/model_configs/muse-spark-open-fp8_ptpc_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/k2_horizon_375b_bf16_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/minimax_m3_a16w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/mistral_large4_a8w4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/gemma4_26b_a4b_bf16_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_vl_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_235b_fp8_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_235b_fp4_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_minimax-m2_5.csv:/app/aiter-test/aiter/configs/model_configs/glm5_ptpc_tuned_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/a8w8_blockscale_tuned_fmoe_glm5_3.csv
+[aiter] [fused_moe] duplicate tuned rows after disabling act_type in /tmp/aiter_configs/tuned_fmoe.csv; keeping first match for 85 rows
+[aiter] merge tuned file under model_configs/ and configs/ /app/aiter-test/aiter/configs/tuned_stage2_fp8_fmoe.csv:/app/aiter-test/aiter/configs/model_configs/qwen3_8_2400b_fp4_tuned_stage2_fp8_fmoe.csv
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = False, estimated_m_per_expert = 146
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 8192, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 8192, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2_xcd2', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] import [module_moe_sorting_opus] under /app/aiter-test/aiter/jit/module_moe_sorting_opus.so
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = False, estimated_m_per_expert = 146
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 8192, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 8192, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2_xcd2', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] import [module_quant] under /app/aiter-test/aiter/jit/module_quant.so
+[aiter] [FlyDSL AOT] mxfp4_moe_gemm1: no prebuilt entry in /app/aiter-test/aiter/jit/flydsl_aot/d55a3bcf9f248f9a/mxfp4_moe_gemm1 for (('BM', 128), ('use_nt', False), ('inline_quant', False), ('prefetch_hidden', False), ('D_HIDDEN', 3584), ('D_INTER', 3072), ('NE', 896), ('BN', 256), ('BK', 256), ('interleave', False), ('xcd_swizzle', 2), ('a_dtype', 'fp4'), ('out_dtype', 'fp4'), ('act', 'situv2'), ('situ_beta', 4.0), ('situ_linear_beta', 25.0), ('swiglu_limit', inf), ('enable_bias', False), ('native_scale_layout', False), ('num_waves', 4), ('k_wave', 1), ('bf16_act_quant', False), ('pad_skip', False), ('a_depth', 2), ('k_stages', 0)); tracing it on the JIT path. Run the AOT prebuild to add it.
+[aiter] [FlyDSL AOT] mxmoe_gemm2: no prebuilt entry in /app/aiter-test/aiter/jit/flydsl_aot/d55a3bcf9f248f9a/mxmoe_gemm2 for (128, 256, 128, False, 8192, 'reduce', 3072, 'fp4', 'fp4', 16, 128, False, 0, True, True, 402, True, 'fp8', False, True, False, False); tracing it on the JIT path. Run the AOT prebuild to add it.
+[aiter] [FlyDSL AOT] moe_reduction: no prebuilt entry in /app/aiter-test/aiter/jit/flydsl_aot/d55a3bcf9f248f9a/moe_reduction for (('topk', 16), ('model_dim', 3584), ('dtype_str', 'fp8'), ('use_mask', False), ('num_experts', 0), ('skip_dropped', False), ('out_dtype_str', 'bf16'), ('use_weight', True), ('scale_blk', 32), ('pitch_align', 64), ('streaming_loads', False)); tracing it on the JIT path. Run the AOT prebuild to add it.
+/opt/venv/lib/python3.12/site-packages/torch/profiler/profiler.py:217: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
+  _warn_once(
+[W1208 19:17:58.207011428 collection.cpp:1148] Warning: ROCTracer produced duplicate flow start: 4 (function operator())
+[aiter] run_config (8139, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False)[checkAllclose atol=0.01 rtol=0.01 [31mfailed![0m]
+    a    : torch.Size([8139, 3584])
+           tensor([ 0.6250, -1.7812, -2.9844, -1.3281, -1.5312,  0.8555,  3.1875, -1.4375],
+       device='cuda:0', dtype=torch.bfloat16)
+    b    : torch.Size([8139, 3584])
+           tensor([ 0.4375, -1.8984, -2.8281, -1.2578, -1.3594,  0.8281,  3.2969, -1.4766],
+       device='cuda:0', dtype=torch.bfloat16)
+    delta:
+           tensor([0.1875, 0.1172, 0.1562, 0.0703, 0.1719, 0.0273, 0.1094, 0.0391],
+       device='cuda:0', dtype=torch.bfloat16)
+[aiter] -->max abs delta:2.1875, delta details: 80.3% (23432395 of 29170176) elements
+[aiter] run_config (8192, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False)[checkAllclose atol=0.01 rtol=0.01 [31mfailed![0m]
+    a    : torch.Size([8192, 3584])
+           tensor([ 0.6250, -1.7812, -2.9844, -1.3281, -1.5312,  0.8555,  3.1875, -1.4375],
+       device='cuda:0', dtype=torch.bfloat16)
+    b    : torch.Size([8192, 3584])
+           tensor([ 0.4375, -1.8984, -2.8281, -1.2578, -1.3594,  0.8281,  3.2969, -1.4766],
+       device='cuda:0', dtype=torch.bfloat16)
+    delta:
+           tensor([0.1875, 0.1172, 0.1562, 0.0703, 0.1719, 0.0273, 0.1094, 0.0391],
+       device='cuda:0', dtype=torch.bfloat16)
+[aiter] -->max abs delta:2.1875, delta details: 80.3% (23584837 of 29360128) elements
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = False, estimated_m_per_expert = 73
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 4096, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 4096, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = False, estimated_m_per_expert = 73
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 4096, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 4096, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] [FlyDSL AOT] mxfp4_moe_gemm1: no prebuilt entry in /app/aiter-test/aiter/jit/flydsl_aot/d55a3bcf9f248f9a/mxfp4_moe_gemm1 for (('BM', 128), ('use_nt', False), ('inline_quant', False), ('prefetch_hidden', False), ('D_HIDDEN', 3584), ('D_INTER', 3072), ('NE', 896), ('BN', 256), ('BK', 256), ('interleave', False), ('xcd_swizzle', 0), ('a_dtype', 'fp4'), ('out_dtype', 'fp4'), ('act', 'situv2'), ('situ_beta', 4.0), ('situ_linear_beta', 25.0), ('swiglu_limit', inf), ('enable_bias', False), ('native_scale_layout', False), ('num_waves', 4), ('k_wave', 1), ('bf16_act_quant', False), ('pad_skip', False), ('a_depth', 2), ('k_stages', 0)); tracing it on the JIT path. Run the AOT prebuild to add it.
+[aiter] run_config (3500, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False)[checkAllclose atol=0.01 rtol=0.01 [31mfailed![0m]
+    a    : torch.Size([3500, 3584])
+           tensor([-0.5664, -0.7930,  1.3984, -4.3125, -1.0156, -2.7188,  0.9883, -1.4141],
+       device='cuda:0', dtype=torch.bfloat16)
+    b    : torch.Size([3500, 3584])
+           tensor([-0.8984, -0.7539,  1.5547, -4.5625, -1.0391, -2.6250,  0.8359, -1.5781],
+       device='cuda:0', dtype=torch.bfloat16)
+    delta:
+           tensor([0.3320, 0.0391, 0.1562, 0.2500, 0.0234, 0.0938, 0.1523, 0.1641],
+       device='cuda:0', dtype=torch.bfloat16)
+[aiter] -->max abs delta:1.0, delta details: 80.3% (10076616 of 12544000) elements
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = False, estimated_m_per_expert = 292
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 16384, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 16384, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2_xcd3', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = False, estimated_m_per_expert = 292
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 16384, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 16384, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2_xcd3', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] [FlyDSL AOT] mxfp4_moe_gemm1: no prebuilt entry in /app/aiter-test/aiter/jit/flydsl_aot/d55a3bcf9f248f9a/mxfp4_moe_gemm1 for (('BM', 128), ('use_nt', False), ('inline_quant', False), ('prefetch_hidden', False), ('D_HIDDEN', 3584), ('D_INTER', 3072), ('NE', 896), ('BN', 256), ('BK', 256), ('interleave', False), ('xcd_swizzle', 3), ('a_dtype', 'fp4'), ('out_dtype', 'fp4'), ('act', 'situv2'), ('situ_beta', 4.0), ('situ_linear_beta', 25.0), ('swiglu_limit', inf), ('enable_bias', False), ('native_scale_layout', False), ('num_waves', 4), ('k_wave', 1), ('bf16_act_quant', False), ('pad_skip', False), ('a_depth', 2), ('k_stages', 0)); tracing it on the JIT path. Run the AOT prebuild to add it.
+[aiter] run_config (12000, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False)[checkAllclose atol=0.01 rtol=0.01 [31mfailed![0m]
+    a    : torch.Size([12000, 3584])
+           tensor([-0.8711, -1.2891,  1.0000,  0.7578,  1.2266, -0.2695, -5.3125, -2.4531],
+       device='cuda:0', dtype=torch.bfloat16)
+    b    : torch.Size([12000, 3584])
+           tensor([-1.0859, -1.5312,  0.9062,  0.6680,  1.3281, -0.3906, -5.1250, -2.5781],
+       device='cuda:0', dtype=torch.bfloat16)
+    delta:
+           tensor([0.2148, 0.2422, 0.0938, 0.0898, 0.1016, 0.1211, 0.1875, 0.1250],
+       device='cuda:0', dtype=torch.bfloat16)
+[aiter] -->max abs delta:1.4375, delta details: 80.3% (34556263 of 43008000) elements
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = True, estimated_m_per_expert = 36
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 2048, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 2048, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] run_1stage = False, xbf16 = False, ksplit = 0 q_type = QuantType.per_1x32 block_m = 128 use_nt = True, estimated_m_per_expert = 36
+[aiter] [fused_moe] using 2stage default for ('gfx950', 256, 2048, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False) 
+[aiter] [fused_moe] no tuned FlyDSL config for ('gfx950', 256, 2048, 3584, 3072, 896, 16, <ActivationType.Situv2: 3>, 'torch.bfloat16', 'torch.float4_e2m1fn_x2', 'torch.float4_e2m1fn_x2', 'QuantType.per_1x32', True, False), using heuristic MXMOE fallback (kn1='flydsl_mxmoe_g1_a4w4_128x256x256_situv2', kn2='flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x128_reduce_sbm128')
+[aiter] run_config (1800, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False)[checkAllclose atol=0.01 rtol=0.01 [31mfailed![0m]
+    a    : torch.Size([1800, 3584])
+           tensor([ 0.4219, -3.7500,  0.2754,  2.6719,  0.9062,  3.4531, -1.4375, -3.4688],
+       device='cuda:0', dtype=torch.bfloat16)
+    b    : torch.Size([1800, 3584])
+           tensor([ 0.5742, -3.6719,  0.2910,  2.5156,  0.6836,  3.3125, -1.5781, -3.5312],
+       device='cuda:0', dtype=torch.bfloat16)
+    delta:
+           tensor([0.1523, 0.0781, 0.0156, 0.1562, 0.2227, 0.1406, 0.1406, 0.0625],
+       device='cuda:0', dtype=torch.bfloat16)
+[aiter] -->max abs delta:1.0, delta details: 80.3% (5181949 of 6451200) elements
+============= Benchmark (default) Benchmark Results =============
+Shape                                    |    E2E(us) |   Status
+----------------------------------------------------------------
+(8139, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False) |    4616.27 |       OK
+keys: gfx=gfx950, cu_num=256, token=8139, model_dim=3584, inter_dim=3072, expert=896, topk=16, act_type=ActivationType.Situv2, dtype=torch.bfloat16, q_dtype_a=torch.float4_e2m1fn_x2, q_dtype_w=torch.float4_e2m1fn_x2, q_type=QuantType.per_1x32, use_g1u1=1, doweight_stage1=0
+(8192, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False) |    4543.04 |       OK
+keys: gfx=gfx950, cu_num=256, token=8192, model_dim=3584, inter_dim=3072, expert=896, topk=16, act_type=ActivationType.Situv2, dtype=torch.bfloat16, q_dtype_a=torch.float4_e2m1fn_x2, q_dtype_w=torch.float4_e2m1fn_x2, q_type=QuantType.per_1x32, use_g1u1=1, doweight_stage1=0
+(3500, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False) |    3230.49 |       OK
+keys: gfx=gfx950, cu_num=256, token=3500, model_dim=3584, inter_dim=3072, expert=896, topk=16, act_type=ActivationType.Situv2, dtype=torch.bfloat16, q_dtype_a=torch.float4_e2m1fn_x2, q_dtype_w=torch.float4_e2m1fn_x2, q_type=QuantType.per_1x32, use_g1u1=1, doweight_stage1=0
+(12000, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False) |    4967.96 |       OK
+keys: gfx=gfx950, cu_num=256, token=12000, model_dim=3584, inter_dim=3072, expert=896, topk=16, act_type=ActivationType.Situv2, dtype=torch.bfloat16, q_dtype_a=torch.float4_e2m1fn_x2, q_dtype_w=torch.float4_e2m1fn_x2, q_type=QuantType.per_1x32, use_g1u1=1, doweight_stage1=0
+(1800, 3584, 3072, E=896, topk=16, ActivationType.Situv2, torch.bfloat16, torch.float4_e2m1fn_x2, torch.float4_e2m1fn_x2, QuantType.per_1x32, g1u1=True, dw_s1=False) |    3134.03 |       OK
+keys: gfx=gfx950, cu_num=256, token=1800, model_dim=3584, inter_dim=3072, expert=896, topk=16, act_type=ActivationType.Situv2, dtype=torch.bfloat16, q_dtype_a=torch.float4_e2m1fn_x2, q_dtype_w=torch.float4_e2m1fn_x2, q_type=QuantType.per_1x32, use_g1u1=1, doweight_stage1=0

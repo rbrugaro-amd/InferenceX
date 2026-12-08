@@ -1,0 +1,486 @@
+From 68ba362333ca1809728292c9b2329b36eb39d121 Mon Sep 17 00:00:00 2001
+From: Jasen2201 <yajizhan@amd.com>
+Date: Tue, 24 Nov 2026 08:33:42 +0000
+Subject: [PATCH 1/2] [HIP] [FlyDSL] [CI] [MoE] MXMOE GEMM1 _bf16q: round to
+ bf16 before the fused MXFP4 quant, as the two-stage path does
+
+The MXMOE GEMM1 quantizes its SwiGLU output to MXFP4 straight from fp32, with
+alpha folded into the exp2 constant, so GEMM2's input differs from the
+two-stage path's (bf16 GEMM1, then aiter's MXFP4 quant) in about 0.8% of the
+codes. A new _bf16q kernel-name token rounds the activation to bf16 first and
+scales the gate by alpha before exp2, so both paths hand GEMM2 the same codes
+and scales. Unsuffixed names compile the kernel they compiled before. Adds the
+(128, 6144, 3072, 4) aux shape (MiniMax-M3.1 TP1, shared expert not fused),
+carries the token through the AOT warm-up, and has CI run the new op test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ aiter/aot/flydsl/mxfp4_moe.py                 |   3 +
+ aiter/fused_moe.py                            |   4 +-
+ aiter/ops/flydsl/kernels/mxfp4_gemm1.py       |  10 +-
+ aiter/ops/flydsl/kernels/mxfp4_gemm_common.py |  16 +-
+ aiter/ops/flydsl/mxfp4_gemm1_kernels.py       |   4 +
+ aiter/ops/flydsl/mxfp4_kname.py               |   4 +
+ aiter/ops/moe_mxfp4_aux.py                    |   1 +
+ .../moe_aux/codegen/gen_instances.py          |   1 +
+ op_tests/test_flydsl_mxmoe_gemm1_bf16q.py     | 228 ++++++++++++++++++
+ 9 files changed, 264 insertions(+), 7 deletions(-)
+ create mode 100644 op_tests/test_flydsl_mxmoe_gemm1_bf16q.py
+
+diff --git a/aiter/aot/flydsl/mxfp4_moe.py b/aiter/aot/flydsl/mxfp4_moe.py
+index 4a9113c98..7c6a3bb78 100644
+--- a/aiter/aot/flydsl/mxfp4_moe.py
++++ b/aiter/aot/flydsl/mxfp4_moe.py
+@@ -100,6 +100,7 @@ def _job_key(job: dict) -> tuple:
+             job["native_scale_layout"],
+             job["num_waves"],
+             job["k_wave"],
++            job["bf16_act_quant"],
+         )
+     return (
+         2,
+@@ -254,6 +255,7 @@ def parse_csv(
+                                 ),
+                                 "num_waves": p1.get("num_waves", 4),
+                                 "k_wave": p1.get("k_wave", 1),
++                                "bf16_act_quant": p1["bf16_act_quant"],
+                             }
+                         )
+ 
+@@ -421,6 +423,7 @@ def _compile_stage1(job):
+         native_scale_layout=job["native_scale_layout"],
+         num_waves=job["num_waves"],
+         k_wave=job["k_wave"],
++        bf16_act_quant=job["bf16_act_quant"],
+         stream=0,
+     )
+ 
+diff --git a/aiter/fused_moe.py b/aiter/fused_moe.py
+index df89e0bf5..c55745a9c 100644
+--- a/aiter/fused_moe.py
++++ b/aiter/fused_moe.py
+@@ -3143,7 +3143,8 @@ def _mxfp4_a4w4_stage1(
+ 
+     from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
+ 
+-    _xcd1 = _parse_mxfp4_g1_kname(kernelName1).get("xcd_swizzle", 0)
++    _p1 = _parse_mxfp4_g1_kname(kernelName1)
++    _xcd1 = _p1.get("xcd_swizzle", 0)
+     flydsl_mxfp4_gemm1(
+         a_quant=a_quant,
+         a_scale_sorted_shuffled=a_scale_sorted_shuffled,
+@@ -3178,6 +3179,7 @@ def _mxfp4_a4w4_stage1(
+         bias=bias1,
+         num_waves=num_waves,
+         k_wave=k_wave,
++        bf16_act_quant=_p1["bf16_act_quant"],
+     )
+     return inter_sorted_quant, inter_sorted_shuffled_scale
+ 
+diff --git a/aiter/ops/flydsl/kernels/mxfp4_gemm1.py b/aiter/ops/flydsl/kernels/mxfp4_gemm1.py
+index 396e59a32..ddea5cb69 100644
+--- a/aiter/ops/flydsl/kernels/mxfp4_gemm1.py
++++ b/aiter/ops/flydsl/kernels/mxfp4_gemm1.py
+@@ -98,6 +98,7 @@ def _gemm1_body(
+     k_wave=1,
+     epi_splits=1,
+     k_stages=kStages,
++    bf16_act_quant=False,
+ ):
+     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
+     KH_TILE = BK if a_dtype == "fp8" else BK // 2
+@@ -1339,10 +1340,11 @@ def _gemm1_body(
+                 situ_beta=situ_beta,
+                 situ_linear_beta=situ_linear_beta,
+                 swiglu_limit=swiglu_limit,
++                swiglu_alpha_first=bf16_act_quant,
+             )
+-            if const_expr(out_dtype == "fp8"):
++            if const_expr(out_dtype == "fp8" or bf16_act_quant):
+                 # Match the existing two-stage path: activation is materialized
+-                # as BF16 before the inter-stage MXFP8 quantization.
++                # as BF16 before the inter-stage MX quantization.
+                 result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
+ 
+             local_max = _fabs_f32(result[0])
+@@ -1597,6 +1599,7 @@ def compile_gemm1_a4w4_port(
+     native_scale_layout=False,
+     num_waves=4,
+     k_wave=1,
++    bf16_act_quant=False,
+ ):
+     """Compile GEMM1 with expert-sorted output."""
+     try:
+@@ -1694,6 +1697,8 @@ def compile_gemm1_a4w4_port(
+         name_suffix += f"_kw{k_wave}"
+     if epi_splits > 1:
+         name_suffix += f"_es{epi_splits}"
++    if bf16_act_quant:
++        name_suffix += "_bf16q"
+ 
+     block_threads = num_waves * k_wave * 64
+ 
+@@ -1794,6 +1799,7 @@ def compile_gemm1_a4w4_port(
+                 k_wave=k_wave,
+                 epi_splits=epi_splits,
+                 k_stages=k_stages,
++                bf16_act_quant=bf16_act_quant,
+             )
+ 
+     @flyc.jit
+diff --git a/aiter/ops/flydsl/kernels/mxfp4_gemm_common.py b/aiter/ops/flydsl/kernels/mxfp4_gemm_common.py
+index 43384abdc..a325a1c2c 100644
+--- a/aiter/ops/flydsl/kernels/mxfp4_gemm_common.py
++++ b/aiter/ops/flydsl/kernels/mxfp4_gemm_common.py
+@@ -259,10 +259,15 @@ def _clamp_gate_up_batch(gate_values, up_values, limit=7.0):
+     return gates, ups
+ 
+ 
+-def _swiglu_mul_batch(gate_values, up_values, limit):
++def _swiglu_mul_batch(gate_values, up_values, limit, alpha_first=False):
+     gates, ups = _clamp_gate_up_batch(gate_values, up_values, limit)
+-    # Fold alpha into the exp2 constant to retain this kernel's rounding.
+-    sigmoids = sigmoid_batch(gates, alpha=1.702)
++    if alpha_first:
++        # Scale the gate by alpha before the exp2, as the two-stage SwiGLU
++        # (act.swiglu_mul_batch) does, so both paths round identically.
++        sigmoids = sigmoid_batch([fx.Float32(1.702) * gate for gate in gates])
++    else:
++        # Fold alpha into the exp2 constant to retain this kernel's rounding.
++        sigmoids = sigmoid_batch(gates, alpha=1.702)
+     return [
+         gate * sigmoid * (up + 1.0) for gate, sigmoid, up in zip(gates, sigmoids, ups)
+     ]
+@@ -291,9 +296,12 @@ def _activation_mul_batch(
+     situ_beta=1.0,
+     situ_linear_beta=1.0,
+     swiglu_limit=7.0,
++    swiglu_alpha_first=False,
+ ):
+     if act == "swiglu":
+-        return _swiglu_mul_batch(gate_values, up_values, limit=swiglu_limit)
++        return _swiglu_mul_batch(
++            gate_values, up_values, limit=swiglu_limit, alpha_first=swiglu_alpha_first
++        )
+     if act == "situv2":
+         return _situ_mul_batch(
+             gate_values,
+diff --git a/aiter/ops/flydsl/mxfp4_gemm1_kernels.py b/aiter/ops/flydsl/mxfp4_gemm1_kernels.py
+index fd993d55d..177ed0cce 100644
+--- a/aiter/ops/flydsl/mxfp4_gemm1_kernels.py
++++ b/aiter/ops/flydsl/mxfp4_gemm1_kernels.py
+@@ -35,6 +35,7 @@ def _get_compiled_mxfp4_gemm1_port(
+     native_scale_layout=False,
+     num_waves=4,
+     k_wave=1,
++    bf16_act_quant=False,
+ ):
+     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
+ 
+@@ -60,6 +61,7 @@ def _get_compiled_mxfp4_gemm1_port(
+         native_scale_layout=native_scale_layout,
+         num_waves=num_waves,
+         k_wave=k_wave,
++        bf16_act_quant=bf16_act_quant,
+     )
+ 
+ 
+@@ -234,6 +236,7 @@ def flydsl_mxfp4_gemm1(
+     stream=None,
+     num_waves=4,
+     k_wave=1,
++    bf16_act_quant=False,
+ ):
+     """Launch GEMM1; v2 output keeps payload rows in expert-sorted order."""
+     _assert_supported(
+@@ -282,6 +285,7 @@ def flydsl_mxfp4_gemm1(
+         native_scale_layout,
+         num_waves,
+         k_wave,
++        bf16_act_quant,
+     )
+     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
+     _moe_kernels._run_compiled(
+diff --git a/aiter/ops/flydsl/mxfp4_kname.py b/aiter/ops/flydsl/mxfp4_kname.py
+index aa6f1271c..79218756f 100644
+--- a/aiter/ops/flydsl/mxfp4_kname.py
++++ b/aiter/ops/flydsl/mxfp4_kname.py
+@@ -17,6 +17,9 @@ _MXMOE_G1_FLAG_TOKENS = {
+     "SITUV2",
+     "SWIGLU",
+     "W2",
++    # GEMM1 rounds the activation to bf16 before its fused MX quant and scales
++    # the gate by alpha before exp2, as the two-stage path does (MXFP4 output).
++    "BF16Q",
+ }
+ _MXMOE_G2_FLAG_TOKENS = {"NT", "ATOMIC", "F4OUT", "CSHUFFLE"}
+ _MXMOE_NUMERIC_RE = re.compile(r"^([A-Z]+)(\d+)$")
+@@ -124,6 +127,7 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
+         "act": act,
+         "num_waves": 2 if "W2" in flags else 4,
+         "k_wave": nums.get("k_wave", 1),
++        "bf16_act_quant": "BF16Q" in flags,
+     }
+ 
+ 
+diff --git a/aiter/ops/moe_mxfp4_aux.py b/aiter/ops/moe_mxfp4_aux.py
+index 95f4dd8f2..6010e1fd7 100644
+--- a/aiter/ops/moe_mxfp4_aux.py
++++ b/aiter/ops/moe_mxfp4_aux.py
+@@ -55,6 +55,7 @@ MXFP4_MOE_SUPPORTED_SHAPES = frozenset(
+         (128, 6144, 512, 4),
+         (128, 6144, 768, 4),
+         (128, 6144, 1536, 4),
++        (128, 6144, 3072, 4),
+         (256, 3072, 256, 8),
+         (256, 3072, 512, 8),
+         (256, 7168, 256, 8),
+diff --git a/csrc/kernels/mxfp4_moe/moe_aux/codegen/gen_instances.py b/csrc/kernels/mxfp4_moe/moe_aux/codegen/gen_instances.py
+index 8a4bdfaf5..f049fa411 100755
+--- a/csrc/kernels/mxfp4_moe/moe_aux/codegen/gen_instances.py
++++ b/csrc/kernels/mxfp4_moe/moe_aux/codegen/gen_instances.py
+@@ -54,6 +54,7 @@ SHAPES = [
+     (128, 6144, 512, 4),  # MiniMax-M3 shared expert not fused, TP=8 (INTER 384->512)
+     (128, 6144, 768, 4),  # MiniMax-M3 shared expert not fused, TP=4
+     (128, 6144, 1536, 4),  # MiniMax-M3 shared expert not fused, TP=2
++    (128, 6144, 3072, 4),  # MiniMax-M3.1 TP=1, shared expert not fused; reuses aux keys
+     (256, 3072, 256, 8),  # MiniMax-M2.5 TP=6
+     (256, 3072, 512, 8),  # MiniMax-M2.5 (INTER 384 pads to 512)
+     (256, 7168, 256, 8),  # DSV3/Kimi-K2 E256
+diff --git a/op_tests/test_flydsl_mxmoe_gemm1_bf16q.py b/op_tests/test_flydsl_mxmoe_gemm1_bf16q.py
+new file mode 100644
+index 000000000..cefe80599
+--- /dev/null
++++ b/op_tests/test_flydsl_mxmoe_gemm1_bf16q.py
+@@ -0,0 +1,228 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++"""MXMOE GEMM1 ``_bf16q``: GEMM2 gets the same MXFP4 input as on the two-stage path.
++
++The MXMOE GEMM1 quantizes its SwiGLU output to MXFP4 in its epilogue. With the
++``_bf16q`` kernel-name token it first rounds the activation to bf16 and scales
++the gate by alpha before exp2, as the two-stage path does (FlyDSL GEMM1 with a
++bf16 output, then aiter's MXFP4 quant). The codes and E8M0 scales handed to
++GEMM2 must then be equal on every route. The reference is the two-stage path
++itself, not an fp32 torch model, because the claim is bit equality with it.
++Shape: MiniMax-M3.1 at TP1 (128 experts, top-4, hidden 6144, inter 3072).
++
++Run:
++    pytest op_tests/test_flydsl_mxmoe_gemm1_bf16q.py -q
++    python op_tests/test_flydsl_mxmoe_gemm1_bf16q.py   # timing
++"""
++
++import csv
++import tempfile
++
++import pytest
++import torch
++
++from aiter import ActivationType, QuantType, dtypes
++from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
++from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
++from aiter.test_common import checkAllclose, run_perftest
++
++E, HIDDEN, INTER, TOPK = 128, 6144, 3072, 4
++G1 = "flydsl_mxmoe_g1_a4w4_128x256x256_swiglu"
++G1_BF16Q = G1 + "_bf16q"
++G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_t128x256x256_reduce_persist_sbm128"
++TWO_STAGE = (
++    "flydsl_moe1_afp4_wfp4_bf16_t128x128x256_w2_bnt0",
++    "flydsl_moe2_afp4_wfp4_bf16_t128x128x256_atomic",
++)
++
++_GFX950 = pytest.mark.skipif(
++    not (torch.cuda.is_available() and get_gfx_runtime() == "gfx950"),
++    reason="gfx950 + FlyDSL required",
++)
++
++
++def _unshuffle(scale):
++    """Row-major E8M0 scales from the MoE GEMM layout (mx_scale_shuffle_idx)."""
++    r, c = scale.shape
++    return (
++        scale.view(r // 32, c // 8, 4, 16, 2, 2).permute(0, 5, 3, 1, 4, 2).reshape(r, c)
++    )
++
++
++def _case(tokens, seed):
++    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
++
++    g = torch.Generator(device="cuda").manual_seed(seed)
++
++    def mx(rows, cols, gate_up):
++        # Random FP4 codes; E8M0 scales 2^-9 .. 2^-5 keep the GEMM outputs finite.
++        q = torch.randint(0, 256, (E, rows, cols // 2), generator=g, device="cuda")
++        s = torch.randint(118, 123, (E * rows, cols // 32), generator=g, device="cuda")
++        w = moe_shuffle_weight(
++            q.to(torch.uint8).view(dtypes.fp4x2), experts_cnt=E, gate_up=gate_up
++        )
++        w.is_shuffled = True
++        return w, moe_shuffle_scale(s.to(torch.uint8), E, gate_up=gate_up)
++
++    w1, w1_scale = mx(2 * INTER, HIDDEN, True)
++    w2, w2_scale = mx(HIDDEN, INTER, False)
++    x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").to(dtypes.bf16)
++    logits = torch.randn(tokens, E, generator=g, device="cuda")
++    topk_weights, topk_ids = torch.softmax(logits, -1).topk(TOPK, -1)
++    return {
++        "hidden_states": x,
++        "w1": w1,
++        "w2": w2,
++        "topk_weight": topk_weights,
++        "topk_ids": topk_ids.to(torch.int32),
++        "w1_scale": w1_scale,
++        "w2_scale": w2_scale,
++    }
++
++
++def _select_row(mp, csv_dir, tokens, kn1, kn2):
++    """Make (kn1, kn2) the only tuned fused_moe row for this shape."""
++    import aiter.fused_moe as fm
++
++    row = {
++        "gfx": get_gfx_runtime(),
++        "cu_num": get_cu_num(),
++        "token": tokens,
++        "model_dim": HIDDEN,
++        "inter_dim": INTER,
++        "expert": E,
++        "topk": TOPK,
++        "act_type": ActivationType.Swiglu,
++        "dtype": dtypes.bf16,
++        "q_dtype_a": dtypes.fp4x2,
++        "q_dtype_w": dtypes.fp4x2,
++        "q_type": QuantType.per_1x32,
++        "use_g1u1": 1,
++        "doweight_stage1": 0,
++        "block_m": 128,
++        "ksplit": 0,
++        "kernelName1": kn1,
++        "kernelName2": kn2,
++        "us": 1.0,
++        "run_1stage": 0,
++    }
++    path = f"{csv_dir}/{kn1}_{tokens}.csv"
++    with open(path, "w", newline="") as f:
++        writer = csv.DictWriter(f, fieldnames=list(row))
++        writer.writeheader()
++        writer.writerow(row)
++    mp.setenv("AITER_CONFIG_FMOE", path)
++    mp.setattr(fm, "cfg_2stages", None)
++    fm.AITER_CONFIGS.get_config_file.cache_clear()
++    fm.get_2stage_cfgs.cache_clear()
++
++
++def _prepare(case):
++    from aiter.fused_moe import fused_moe_prepare_stage2
++
++    return fused_moe_prepare_stage2(
++        **case,
++        activation=ActivationType.Swiglu,
++        quant_type=QuantType.per_1x32,
++        swiglu_limit=7.0,
++    )
++
++
++def _gemm2_input(case):
++    """GEMM2's MXFP4 codes and E8M0 scales, one row per route (token * topk + slot)."""
++    inputs = _prepare(case)
++    tokens = case["hidden_states"].shape[0]
++    # _args = (w1, w2, sorted_ids, sorted_expert_ids, num_valid_ids, moe_out, topk)
++    sorted_ids, num_valid = inputs._args[2], inputs._args[4]
++    ids = sorted_ids[: int(num_valid[0])].long()
++    token, slot = ids & 0xFFFFFF, ids >> 24
++    rows = torch.nonzero((token < tokens) & (slot < TOPK)).view(-1)
++    route = token[rows] * TOPK + slot[rows]
++    assert torch.equal(torch.sort(route).values, torch.arange(tokens * TOPK).cuda())
++    rows = rows[torch.argsort(route)]
++    codes = inputs.a2.view(torch.uint8)
++    # The two-stage path keeps a2 token-major; MXMOE writes one row per sorted slot.
++    codes = codes.view(tokens * TOPK, -1) if codes.dim() == 3 else codes[rows]
++    scales = _unshuffle(inputs.a2_scale.view(torch.uint8))[rows, : INTER // 32]
++    return codes, scales
++
++
++def test_bf16q_token_sets_only_bf16_act_quant():
++    plain, bf16q = _parse_mxfp4_g1_kname(G1), _parse_mxfp4_g1_kname(G1_BF16Q)
++    assert bf16q.pop("bf16_act_quant") and not plain.pop("bf16_act_quant")
++    assert bf16q == plain
++
++
++def test_aot_stage1_jobs_carry_bf16_act_quant(monkeypatch):
++    import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
++    from aiter.aot.flydsl import mxfp4_moe
++
++    def stage1_jobs(kn1):
++        row = {"token": 8192, "topk": TOPK, "model_dim": HIDDEN, "expert": E}
++        row.update(inter_dim=INTER, kernelName1=kn1, kernelName2=G2)
++        return [j for j in mxfp4_moe.jobs_from_rows([row]) if j["stage"] == 1]
++
++    plain, bf16q = stage1_jobs(G1), stage1_jobs(G1_BF16Q)
++    assert {j["bf16_act_quant"] for j in plain} == {False}
++    assert {j["bf16_act_quant"] for j in bf16q} == {True}
++    keys = [{mxfp4_moe._job_key(j)[:-1] for j in jobs} for jobs in (plain, bf16q)]
++    assert keys[0] == keys[1]
++    seen = []
++    monkeypatch.setattr(g1, "flydsl_mxfp4_gemm1", lambda **kw: seen.append(kw))
++    mxfp4_moe._compile_stage1(bf16q[0])
++    assert seen[0]["bf16_act_quant"] is True
++
++
++def test_unshuffle_inverts_shuffle_scale():
++    from aiter.ops.shuffle import shuffle_scale
++
++    scale = torch.randint(0, 256, (256, INTER // 32), dtype=torch.uint8)
++    assert torch.equal(_unshuffle(shuffle_scale(scale)), scale)
++
++
++@_GFX950
++@pytest.mark.parametrize("seed", [0, 1])
++@pytest.mark.parametrize("tokens", [4096, 8192, 16384])
++def test_bf16q_gemm2_input_equals_two_stage(monkeypatch, tmp_path, tokens, seed):
++    import aiter.fused_moe as fm
++
++    case = _case(tokens, seed)
++    got = {}
++    try:
++        for name, kn in (
++            ("ref", TWO_STAGE),
++            ("bf16q", (G1_BF16Q, G2)),
++            ("plain", (G1, G2)),
++        ):
++            _select_row(monkeypatch, tmp_path, tokens, *kn)
++            got[name] = _gemm2_input(case)
++    finally:
++        fm.AITER_CONFIGS.get_config_file.cache_clear()
++        fm.get_2stage_cfgs.cache_clear()
++    for i, what in enumerate(("MXFP4 codes", "E8M0 scales")):
++        # fp32 holds every byte value exactly, so a mismatch log shows real deltas.
++        ref, out = got["ref"][i].float(), got["bf16q"][i].float()
++        err = checkAllclose(ref, out, rtol=0, atol=0, msg=f"{what}: ")
++        assert err == 0, f"{what}: {err:.4%} of the bytes differ"
++    # Without the token the fused epilogue keeps its own rounding.
++    assert not torch.equal(got["plain"][0], got["ref"][0])
++
++
++if __name__ == "__main__":
++    print("us per call of fused_moe_prepare_stage2 (sort + GEMM1 + quant)")
++    rows = (
++        ("two-stage", TWO_STAGE),
++        ("mxmoe", (G1, G2)),
++        ("mxmoe_bf16q", (G1_BF16Q, G2)),
++    )
++    with pytest.MonkeyPatch.context() as mp, tempfile.TemporaryDirectory() as d:
++        for tokens in (4096, 8192, 16384):
++            case = _case(tokens, 0)
++            line = [f"tokens {tokens:6d}"]
++            for name, kn in rows:
++                _select_row(mp, d, tokens, *kn)
++                _, us = run_perftest(
++                    _prepare, case, num_iters=20, num_warmup=3, num_rotate_args=1
++                )
++                line.append(f"{name} {us:8.1f}")
++            print("  ".join(line))
+-- 
+2.43.0
+

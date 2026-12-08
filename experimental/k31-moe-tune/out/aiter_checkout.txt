@@ -1,0 +1,14 @@
+Auto-merging .github/scripts/aiter_test.sh
+Auto-merging aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py
+0f8e5c18d [HIP] Fix cross-GPU flag polling in custom all-reduce (#8832)
+M  .github/scripts/aiter_test.sh
+M  aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py
+M  aiter/ops/flydsl/kernels/moe_2stage_a16wmix/gemm1.py
+M  aiter/ops/flydsl/kernels/moe_2stage_a16wmix/utils.py
+M  aiter/ops/flydsl/kernels/mxfp4_gemm1.py
+M  aiter/ops/flydsl/kernels/mxfp4_gemm2.py
+M  aiter/ops/flydsl/kernels/mxfp4_gemm_common.py
+M  aiter/ops/flydsl/kernels/mxmoe_dispatcher.py
+M  op_tests/test_flydsl_moe_a16wfp4.py
+A  op_tests/test_flydsl_mxfp4_moe_past_4gib.py
+?? aiter/jit/flydsl_cache/

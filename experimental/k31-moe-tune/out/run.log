@@ -1,0 +1,120 @@
+nightly_202611271632: Pulling from rocm/atom-dev
+b40150c1c271: Already exists
+576826c4d032: Already exists
+72f33eaa92dd: Already exists
+2de2cc7b88c1: Already exists
+e061e20de7b6: Already exists
+4442b2c3a978: Already exists
+dd9255a7747c: Already exists
+797702a95a82: Already exists
+37bb9905aea0: Pulling fs layer
+4f4fb700ef54: Pulling fs layer
+c44abbeffba0: Pulling fs layer
+82169187fd33: Pulling fs layer
+83fb8241c158: Pulling fs layer
+6754e08583cb: Pulling fs layer
+9898941f2745: Pulling fs layer
+97cf368c7ed8: Pulling fs layer
+297d75bd1718: Pulling fs layer
+8c6227e3edd3: Pulling fs layer
+4c8433779024: Pulling fs layer
+15983ca3e990: Pulling fs layer
+95c804e7dd98: Pulling fs layer
+035955ee5b49: Pulling fs layer
+82169187fd33: Waiting
+f40cc85c90a1: Pulling fs layer
+83fb8241c158: Waiting
+6754e08583cb: Waiting
+62c11c856596: Pulling fs layer
+2196c9fd1d2a: Pulling fs layer
+c44abbeffba0: Waiting
+2106fd92c632: Pulling fs layer
+ebe5eb8bcc9a: Pulling fs layer
+035955ee5b49: Waiting
+f40cc85c90a1: Waiting
+9898941f2745: Waiting
+5b4783227656: Pulling fs layer
+440c5eed6511: Pulling fs layer
+57517dd03fda: Pulling fs layer
+97cf368c7ed8: Waiting
+ebe5eb8bcc9a: Waiting
+297d75bd1718: Waiting
+5b4783227656: Waiting
+8c6227e3edd3: Waiting
+440c5eed6511: Waiting
+57517dd03fda: Waiting
+4c8433779024: Waiting
+62c11c856596: Waiting
+15983ca3e990: Waiting
+95c804e7dd98: Waiting
+2196c9fd1d2a: Waiting
+2106fd92c632: Waiting
+4f4fb700ef54: Download complete
+37bb9905aea0: Download complete
+83fb8241c158: Verifying Checksum
+83fb8241c158: Download complete
+37bb9905aea0: Pull complete
+4f4fb700ef54: Pull complete
+82169187fd33: Verifying Checksum
+82169187fd33: Download complete
+6754e08583cb: Verifying Checksum
+6754e08583cb: Download complete
+97cf368c7ed8: Download complete
+9898941f2745: Verifying Checksum
+9898941f2745: Download complete
+8c6227e3edd3: Verifying Checksum
+8c6227e3edd3: Download complete
+4c8433779024: Verifying Checksum
+4c8433779024: Download complete
+15983ca3e990: Verifying Checksum
+15983ca3e990: Download complete
+297d75bd1718: Verifying Checksum
+297d75bd1718: Download complete
+c44abbeffba0: Verifying Checksum
+c44abbeffba0: Download complete
+c44abbeffba0: Pull complete
+82169187fd33: Pull complete
+83fb8241c158: Pull complete
+6754e08583cb: Pull complete
+f40cc85c90a1: Verifying Checksum
+f40cc85c90a1: Download complete
+62c11c856596: Verifying Checksum
+62c11c856596: Download complete
+035955ee5b49: Verifying Checksum
+035955ee5b49: Download complete
+2196c9fd1d2a: Verifying Checksum
+2196c9fd1d2a: Download complete
+9898941f2745: Pull complete
+97cf368c7ed8: Pull complete
+2106fd92c632: Verifying Checksum
+2106fd92c632: Download complete
+ebe5eb8bcc9a: Verifying Checksum
+ebe5eb8bcc9a: Download complete
+440c5eed6511: Download complete
+57517dd03fda: Verifying Checksum
+57517dd03fda: Download complete
+297d75bd1718: Pull complete
+8c6227e3edd3: Pull complete
+4c8433779024: Pull complete
+15983ca3e990: Pull complete
+5b4783227656: Verifying Checksum
+5b4783227656: Download complete
+95c804e7dd98: Verifying Checksum
+95c804e7dd98: Download complete
+95c804e7dd98: Pull complete
+035955ee5b49: Pull complete
+f40cc85c90a1: Pull complete
+62c11c856596: Pull complete
+2196c9fd1d2a: Pull complete
+2106fd92c632: Pull complete
+ebe5eb8bcc9a: Pull complete
+5b4783227656: Pull complete
+440c5eed6511: Pull complete
+57517dd03fda: Pull complete
+Digest: sha256:38767a043f33ea1a3f23af34f5aaa42a0781c63424f15bd2f9078fffb0ebe733
+Status: Downloaded newer image for rocm/atom-dev:nightly_202611271632
+docker.io/rocm/atom-dev:nightly_202611271632
+36677af733cbc4ce97e87ae4eed968abe5a081ddd763dcd73e1f9fea94585519
+merged rows: 4
+k31-moe-tune
+done: /home/rbrugaro/code/infX-moetune/experimental/k31-moe-tune/out

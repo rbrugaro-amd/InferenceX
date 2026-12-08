@@ -37,8 +37,11 @@ mkdir -p out && bash tune.sh 2>&1 | tee out/run.log         # SHAPES=... to over
 ```
 Steps: pull the image; check out aiter; save `env.txt` and `tune_help.txt`; time the untuned fallback
 (`baseline_run_config.log`); tune each bucket separately with the staged search (`--mxfp4-flydsl --mp 8`, not
-`--fast-scan`, see ROCm/aiter#9427), writing `tuned_b<tokens>.csv` and `profile_b<tokens>.csv` per bucket; merge into
+`--fast-scan`, see ROCm/aiter#9427), writing `tuned_b<tokens>.csv` per bucket (this aiter's MXFP4 tuner does not
+write the `-o2` profile file; the candidates' timings are in `tune_b<tokens>.log`); merge into
 `kimik31_tp1_a4w4_tuned_fmoe.csv`; time the merged rows (`tuned_run_config.log`).
+
+The 2026-12-08 run, the ROCm/aiter#8641 port (`patches/`) and its measurements are in [RESULTS.md](RESULTS.md).
 
 If the tuner's CLI in `out/tune_help.txt` differs from the flags in `tune.sh`, adjust them; the important parts are
 the staged search over the MXFP4 FlyDSL space and an error check (`--errRatio 0.05`).
@@ -49,7 +52,7 @@ the error check. Report any bucket that does not.
 
 ## Commit back to this branch
 Commit everything under `out/`:
-- `kimik31_tp1_a4w4_tuned_fmoe.csv` (the deliverable), `tuned_b*.csv`, `profile_b*.csv`
+- `kimik31_tp1_a4w4_tuned_fmoe.csv` (the deliverable), `tuned_b*.csv`
 - `baseline_run_config.log`, `tuned_run_config.log`, `tune_b*.log`, `status.txt`, `run.log`
 - `env.txt`, `aiter_checkout.txt`, `tune_help.txt`
 
