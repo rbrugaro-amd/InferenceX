@@ -1,0 +1,210 @@
+schema: 2
+
+base:
+  name: kimik3.1-fp4-mi355x-atom-agentic-dspark-disagg
+  slurm:
+    time_limit: "08:00:00"
+  resources:
+    gpu_type: mi355x
+    gpus_per_node: 8
+  frontend:
+    type: atomesh
+    enable_multiple_frontends: false
+    args:
+      log-level: info
+      route-log-sample-rate: 0.02
+      policy: round_robin
+      prefill-policy: dp_sticky
+      decode-policy: dp_sticky
+      # The decode places sessions on its DP ranks itself (ATOM_DP_SESSION_AFFINITY), so the router sees one decode worker.
+      atom-pd-rank-mapping-policy: none
+  engine: atom
+  roles:
+    prefill:
+      nodes: 2
+      env:
+        <<: &environment
+          PYTHONUNBUFFERED: "1"
+          PYTHONNOUSERSITE: "1"
+          PYTHONHASHSEED: "0"
+          PYTHONFAULTHANDLER: "1"
+          HF_HUB_OFFLINE: "1"
+          AITER_SITUV2_A4W4: "1"
+          AITER_FLYDSL_STAGE2_FP8: "1"
+          ATOM_GDN_SSM_DTYPE: fp16
+          ATOM_USE_FLYDSL_GATHER_KV_B_PROJ: "1"
+          ATOM_ENABLE_REPLAYSSM: "1"
+          ATOM_STATE_CHECKPOINT_DEMAND: "1"
+          # The DSpark draft samples its block from q and verify accepts by p/q, matching the probabilistic golden curve.
+          ATOM_SPEC_LOSSLESS_SAMPLING: "1"
+          ATOM_LOG_LEVEL: INFO
+          MC_PROTOCOL: rdma
+          # GID 0 is link-local and fails across nodes; 1 is the routable RoCE v2 address.
+          MC_GID_INDEX: "1"
+          # Plain ibv_reg_mr on GPU memory fails on these VFs, so KV registers through HIP dma-buf.
+          MOONCAKE_DISABLE_HIP_DMABUF: "0"
+          ATOM_MOONCAKE_IB_DEVICE_FMT: ionic_{gpu}
+          ATOM_KV_HIP_GEM_POOL: "1"
+        AITER_QUICK_REDUCE_QUANTIZATION: INT4
+        AITER_REUSE_IDENTICAL_COMM_GROUPS: "0"
+        ATOM_USE_FLYDSL_FP8_PREFILL_ATTN: "1"
+        ATOM_PP_MAX_INFLIGHT: "16"
+        ATOM_PP_LAYER_PARTITION: kv_balanced
+        ATOM_PP_MAILBOX: "1"
+        ATOM_PP_STATE_CHECKPOINT_SLOTS: "250"
+        ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE: "0"
+        ATOM_K3_STATE_SEGMENTS: "0"
+        ATOM_MOONCAKE_MATCHED_RAILS: auto
+        ATOM_PD_PREBUILD_RAILS: "1"
+        ATOM_NUMA_BIND: "1"
+        ATOM_NUMA_NODE: 0,0,0,0,1,1,1,1
+        ATOM_AUTO_NUMA_BIND: "0"
+        ATOM_OFFLOAD_POOL_SCALE: bytes
+        LMCACHE_LOCAL_CPU: "True"
+        LMCACHE_MAX_LOCAL_CPU_SIZE: "200"
+        LMCACHE_CHUNK_SIZE: "1024"
+        LMCACHE_NUMA_MODE: auto
+        OFFLOAD_STATE_CPU_SIZE: "128"
+        OFFLOAD_PROFILE: "1"
+        OFFLOAD_GPU_STAGING_CHUNKS: "32"
+        OFFLOAD_LOOKUP_DEFER_S: "0"
+        OFFLOAD_MAX_PENDING_SAVES: "64"
+        OFFLOAD_STATE_SUPERSEDE: "1"
+        OFFLOAD_SKIP_DRAFT_PAGES: "1"
+      args:
+        <<: &server
+          served-model-name: moonshotai/Kimi-K3.1-Pro
+          trust-remote-code: true
+          kv_cache_dtype: fp8
+          # The NoPE DSA index writer supports FP8 only; unset, it follows the KV dtype.
+          index-cache-dtype: fp8
+          block-size: 128
+          enable_prefix_caching: true
+          state-checkpoint-interval-tokens: -1
+          tool-call-parser: kimi_k3
+          method: dspark
+          draft-model: Inferact/Kimi-K3.1-Pro-DSpark
+          num-speculative-tokens: 4
+        pipeline-parallel-size: 8
+        # ATOM requires eager execution for pipeline_parallel_size > 1.
+        enforce-eager: true
+        gpu-memory-utilization: 0.95
+        max-num-seqs: 48
+        max-num-batched-tokens: 8192
+        # K3.1 builds every MLA layer's q_a/kv_a and indexer projections as one fused BF16 GEMM and rejects quantizing them;
+        # under TP1 the K=128 KDA f_b_proj has no a8w8 kernel.
+        online_quant_config: '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*self_attn.[qkv]_conv1d*","*self_attn.f_b_proj*","*self_attn.fused_qkv_a_proj*","*indexer.wk*","*indexer.weights_proj*","*block_sparse_moe.experts*","*block_sparse_moe.routed_expert_*","*vision_tower*","*mm_projector*"]}'
+        extra-kv-connectors:
+          - kv_connector: lmcache_offload
+            kv_role: offload
+    decode:
+      # One DP16 attention + EP16 MoE instance: a node per 8 DP ranks.
+      nodes: 2
+      env:
+        <<: *environment
+        ATOM_USE_FLYDSL_FP8_PREFILL_ATTN: "0"
+        ATOM_KV_HOST_TIER_BLOCKS: "0"
+        ATOM_DP_LM_HEAD_MODE: default
+        ATOM_DP_SESSION_AFFINITY: "1"
+        ATOM_K3_ROUTED_MXFP4: "1"
+        ATOM_OPUS_MLA: "1"
+        OPUS_MLA_DCP1: "1"
+        OPUS_MLA_ACTIVE: "256"
+        AITER_MLA_USE_OPUS: "1"
+        ATOM_MEGA_INTERNODE_COMM_QUANT: fp8
+        # MegaMoEInternode has no host-proxy path; the VFs cannot run RDMA atomics.
+        MORI_ENABLE_HOST_PROXY: "0"
+        MORI_EP_DISABLE_RDMA_ATOMICS: "1"
+        MORI_ENABLE_SDMA: "1"
+        MORI_NUM_QP_PER_PE: "2"
+        MORI_EP_LAUNCH_CONFIG_MODE: AUTO
+        MORI_DEVICE_NIC: ionic
+        MORI_RDMA_DEVICES: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+        MORI_IB_GID_INDEX: "1"
+        NCCL_IB_HCA: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+        NCCL_IB_GID_INDEX: "1"
+        HSA_NO_SCRATCH_RECLAIM: "1"
+        FLYDSL_RUNTIME_ENABLE_CACHE: "1"
+      args:
+        <<: *server
+        enable-dp-attention: true
+        enable-expert-parallel: true
+        data-parallel-size: 2
+        data-parallel-size-local: 1
+        all2all-backend: low-latency
+        moe-backend: mega
+        level: 3
+        cudagraph-mode: FULL
+        gpu-memory-utilization: 0.88
+        # Per DP rank; every batch up to it is graphed because eager K3 DP decode faults.
+        max-num-seqs: 8
+        cudagraph-capture-sizes: "[1,2,4,8]"
+        # The fused MoE operator capacity is 256 rows per rank.
+        max-num-batched-tokens: 256
+        dp-decode-ctx-tokens-per-request: 32000
+        api-server-count: 4
+        online_quant_config: '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*self_attn.[qkv]_conv1d*","*self_attn.f_b_proj*","*self_attn.fused_qkv_a_proj*","*indexer.wk*","*indexer.weights_proj*","*block_sparse_moe.experts*","*block_sparse_moe.routed_expert_*","*vision_tower*","*mm_projector*"]}'
+  benchmark:
+    env:
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: "atom:"
+      AIPERF_BENCHMARK_GRACE_PERIOD: "30"
+      AGENTIC_WARMUP_GRACE_PERIOD: "300"
+      AIPERF_FAILED_REQUEST_THRESHOLD: "0.1"
+      # dp_sticky keys on X-Session-ID.
+      AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID: "true"
+      AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: "true"
+      AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: "0"
+      AIPERF_EXPERIMENTAL_FAST: "0"
+
+override_2p1d_dp16_c48:
+  name: kimik3.1-fp4-mi355x-atom-agentx-disagg-2p-pp8-1d-dp16ep16-c48
+
+# K3.1 refuses PP with P/D (its DSA index regions have no per-stage placement), and the KDA state of a TP8 prefill
+# cannot feed a DP-attention decode; this is ATOM's validated TP8/DCP8 shape on both sides.
+override_1p3d_tp8_c48:
+  name: kimik3.1-fp4-mi355x-atom-agentx-disagg-1p-tp8dcp8-3d-tp8dcp8-c48
+  roles:
+    prefill:
+      nodes: 1
+      env:
+        ATOM_PP_MAX_INFLIGHT: null
+        ATOM_PP_LAYER_PARTITION: null
+        ATOM_PP_MAILBOX: null
+        ATOM_PP_STATE_CHECKPOINT_SLOTS: null
+      args:
+        pipeline-parallel-size: null
+        decode-context-parallel-size: 8
+    decode:
+      nodes: 3
+      env:
+        ATOM_DP_LM_HEAD_MODE: null
+        ATOM_DP_SESSION_AFFINITY: null
+        ATOM_K3_ROUTED_MXFP4: null
+        ATOM_OPUS_MLA: null
+        OPUS_MLA_DCP1: null
+        OPUS_MLA_ACTIVE: null
+        AITER_MLA_USE_OPUS: null
+        ATOM_MEGA_INTERNODE_COMM_QUANT: null
+        MORI_ENABLE_HOST_PROXY: null
+        MORI_EP_DISABLE_RDMA_ATOMICS: null
+        MORI_ENABLE_SDMA: null
+        MORI_NUM_QP_PER_PE: null
+        MORI_EP_LAUNCH_CONFIG_MODE: null
+        MORI_DEVICE_NIC: null
+        MORI_RDMA_DEVICES: null
+        MORI_IB_GID_INDEX: null
+        NCCL_IB_HCA: null
+        NCCL_IB_GID_INDEX: null
+      args:
+        enable-dp-attention: null
+        enable-expert-parallel: null
+        data-parallel-size: null
+        data-parallel-size-local: null
+        all2all-backend: null
+        moe-backend: null
+        dp-decode-ctx-tokens-per-request: null
+        api-server-count: null
+        decode-context-parallel-size: 8
+        # 48 sessions over three decodes.
+        max-num-seqs: 16
+        cudagraph-capture-sizes: "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]"
