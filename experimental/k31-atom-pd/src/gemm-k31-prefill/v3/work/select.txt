@@ -1,0 +1,8 @@
+b16384   4096x1536   tunedM=[np.int64(12000), np.int64(16200)] regret=1.023 us@16200=112.6 best=[np.float64(78.3), np.float64(110.9)] flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x4
+b16384   7168x6144   tunedM=[np.int64(12000), np.int64(16200)] regret=1.006 us@16200=494.0 best=[np.float64(392.1), np.float64(492.1)] flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x4
+b16384   7168x12288  tunedM=[np.int64(12000), np.int64(16200)] regret=1.003 us@16200=938.0 best=[np.float64(744.8), np.float64(935.3)] flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x4
+b16384  12288x7168   tunedM=[np.int64(12000), np.int64(16200)] regret=1.001 us@16200=964.7 best=[np.float64(718.5), np.float64(964.7)] flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x8
+b16384  18432x1536   tunedM=[np.int64(12000), np.int64(16200)] regret=1.033 us@16200=437.6 best=[np.float64(322.3), np.float64(436.1)] flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x0
+b16384  49408x7168   tunedM=[np.int64(12000), np.int64(16200)] regret=1.006 us@16200=3880.1 best=[np.float64(3010.2), np.float64(3864.0)] flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_4x8
+b16384  67584x7168   tunedM=[np.int64(12000), np.int64(16200)] regret=1.131 us@16200=6089.7 best=[np.float64(4161.5), np.float64(6005.6)] flydsl_bpreshuflle_160x192x128_F8_F8_B16_1x1x4x2_default
+wrote 7 /shared_nfs/rbrugaro/infx_k31_atom/src/gemm-k31-prefill/v3/work/sel_new.csv

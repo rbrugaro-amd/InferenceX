@@ -1,0 +1,15 @@
+gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio
+gfx950,256,302,4096,1536,torch.float8_e4m3fn,flydsl,215,0,7.5735,flydsl_bpreshuflle_80x64x256_F8_F8_B16_1x0x4x2_default,501.75,1218.63,0.0
+gfx950,256,439,4096,1536,torch.float8_e4m3fn,flydsl,210,0,8.3099,flydsl_bpreshuflle_64x128x256_F8_F8_B16_1x0x4x2_default,664.74,1271.02,0.0
+gfx950,256,302,7168,6144,torch.float8_e4m3fn,flydsl,216,0,23.5064,flydsl_bpreshuflle_80x128x256_F8_F8_B16_1x0x4x2_default,1131.62,2136.66,0.0
+gfx950,256,302,7168,12288,torch.float8_e4m3fn,flydsl,216,0,45.1564,flydsl_bpreshuflle_80x128x256_F8_F8_B16_1x0x4x2_default,1178.14,2128.62,0.0
+gfx950,256,439,7168,6144,torch.float8_e4m3fn,flydsl,476,0,29.5818,flydsl_bpreshuflle_112x128x256_F8_F8_B16_1x1x4x2_default,1307.13,1792.69,0.0
+gfx950,256,439,7168,12288,torch.float8_e4m3fn,flydsl,946,0,55.7729,flydsl_bpreshuflle_112x128x256_F8_F8_B16_1x3x4x2_default,1386.6,1788.83,0.0
+gfx950,256,302,12288,7168,torch.float8_e4m3fn,flydsl,217,0,39.189,flydsl_bpreshuflle_80x192x256_F8_F8_B16_1x0x4x2_default,1357.54,2492.21,0.0
+gfx950,256,439,12288,7168,torch.float8_e4m3fn,flydsl,719,0,48.0424,flydsl_bpreshuflle_112x192x256_F8_F8_B16_1x2x4x2_default,1609.72,2123.46,0.0
+gfx950,256,400,18432,1536,torch.float8_e4m3fn,flydsl,1000024,0,23.6562,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x0,957.43,1846.09,0.0
+gfx950,256,470,18432,1536,torch.float8_e4m3fn,flydsl,1256,0,21.3003,flydsl_bpreshuflle_96x192x256_F8_F8_B16_0x0x4x1_default,1249.41,2176.47,0.0
+gfx950,256,302,49408,7168,torch.float8_e4m3fn,flydsl,238,0,137.2412,flydsl_bpreshuflle_160x192x128_F8_F8_B16_1x0x4x2_default,1558.65,2813.76,0.0
+gfx950,256,439,49408,7168,torch.float8_e4m3fn,flydsl,1000035,0,155.5286,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_4x8,1999.31,2576.27,0.0
+gfx950,256,302,67584,7168,torch.float8_e4m3fn,flydsl,728,0,155.0023,flydsl_bpreshuflle_160x192x128_F8_F8_B16_1x2x4x2_default,1887.73,3402.71,0.0
+gfx950,256,439,67584,7168,torch.float8_e4m3fn,flydsl,491,0,208.191,flydsl_bpreshuflle_224x192x128_F8_F8_B16_1x1x4x2_default,2043.03,2627.05,0.0

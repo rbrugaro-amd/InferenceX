@@ -1,0 +1,15 @@
+gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio
+gfx950,256,607,4096,1536,torch.float8_e4m3fn,flydsl,1479,0,12.4222,flydsl_bpreshuflle_32x192x128_F8_F8_B16_0x1x4x1_default,614.85,981.82,0.0
+gfx950,256,825,4096,1536,torch.float8_e4m3fn,flydsl,458,0,12.1743,flydsl_bpreshuflle_64x128x256_F8_F8_B16_1x1x4x2_default,852.69,1176.01,0.0
+gfx950,256,607,7168,6144,torch.float8_e4m3fn,flydsl,1000000,0,46.4362,flydsl_bpreshuffle_8w_128x256x128_F8_F8_B16_1x0,1151.36,1216.11,0.0
+gfx950,256,607,7168,12288,torch.float8_e4m3fn,flydsl,1000006,0,87.3026,flydsl_bpreshuffle_8w_128x256x128_F8_F8_B16_3x0,1224.82,1194.02,0.0
+gfx950,256,825,7168,6144,torch.float8_e4m3fn,flydsl,1000005,0,48.7339,flydsl_bpreshuffle_8w_128x256x128_F8_F8_B16_2x8,1491.08,1250.39,0.0
+gfx950,256,825,7168,12288,torch.float8_e4m3fn,flydsl,1000010,0,91.3498,flydsl_bpreshuffle_8w_128x256x128_F8_F8_B16_4x4,1590.95,1204.66,0.0
+gfx950,256,607,12288,7168,torch.float8_e4m3fn,flydsl,1000006,0,61.1622,flydsl_bpreshuffle_8w_128x256x128_F8_F8_B16_3x0,1748.3,1755.15,0.0
+gfx950,256,825,12288,7168,torch.float8_e4m3fn,flydsl,1000027,0,77.5516,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x0,1874.01,1473.46,0.0
+gfx950,256,607,18432,1536,torch.float8_e4m3fn,flydsl,1000030,0,25.5111,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x0,1347.27,2023.45,0.0
+gfx950,256,825,18432,1536,torch.float8_e4m3fn,flydsl,1000018,0,31.7255,flydsl_bpreshuffle_8w_128x512x128_F8_F8_B16_3x0,1472.45,1890.96,0.0
+gfx950,256,607,49408,7168,torch.float8_e4m3fn,flydsl,1000023,0,199.3773,flydsl_bpreshuffle_8w_128x512x128_F8_F8_B16_4x8,2156.44,2098.98,0.0
+gfx950,256,825,49408,7168,torch.float8_e4m3fn,flydsl,1000023,0,283.1866,flydsl_bpreshuffle_8w_128x512x128_F8_F8_B16_4x8,2063.51,1559.37,0.0
+gfx950,256,607,67584,7168,torch.float8_e4m3fn,flydsl,1000032,0,284.0011,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x8,2070.81,2009.99,0.0
+gfx950,256,825,67584,7168,torch.float8_e4m3fn,flydsl,1000034,0,360.0879,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_4x4,2219.82,1671.45,0.0

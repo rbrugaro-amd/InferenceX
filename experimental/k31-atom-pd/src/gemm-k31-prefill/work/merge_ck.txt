@@ -1,0 +1,11 @@
+      M      N      K libtype         us                                                                                    kernelName
+0  8192   4096   1536      ck    74.7423  a8w8_bpreshuffle_256x128x128x256_16x16_16x16_16x16x1_16x16x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+1  8192   7168   6144      ck   310.8284    a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+2  8192   7168  12288      ck   535.6102    a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+3  8192   7168  33792      ck  1393.4284    a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+4  8192  12288   7168      ck   535.9816    a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+5  8192  18432   1536      ck   283.7948    a8w8_bpreshuffle_256x128x192x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+6  8192  49408   7168      ck  2169.3849    a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+7  8192  67584   7168      ck  2914.3540    a8w8_bpreshuffle_256x256x256x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8x8x1_2x1_intrawave_v3
+ck/cktile rows: 8 -> REBUILD=1
+wrote 8 rows to /shared_nfs/rbrugaro/infx_k31_atom/src/gemm-k31-prefill/work/cand_ck.csv

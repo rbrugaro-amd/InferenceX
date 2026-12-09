@@ -1,0 +1,125 @@
+[aiter] import [module_aiter_core] under /app/aiter-test/aiter/jit/module_aiter_core.so
+usage: gemm_moe_tune.py [-h] [--verbose] [-i UNTUNE_FILE] [-o TUNE_FILE]
+                        [--mp MP] [-k] [--shape_grouped] [--sort SORT]
+                        [--errRatio ERRRATIO] [--batch BATCH] [--all]
+                        [-o2 PROFILE_FILE] [--warmup WARMUP] [--iters ITERS]
+                        [--timeout TIMEOUT] [--run_config [TUNED_CSV]]
+                        [--e2e_tune] [--compare] [--update_improved]
+                        [--min_improvement_pct MIN_IMPROVEMENT_PCT]
+                        [--select SELECT] [--last] [--grouped-gemm]
+                        [--mxfp4-flydsl] [--mxfp4-search-mode {full,staged}]
+                        [--mxfp4-screen-topk MXFP4_SCREEN_TOPK]
+                        [--swiglu_limit SWIGLU_LIMIT] [--ep-size EP_SIZE]
+                        [--ep-seed EP_SEED]
+
+fmoe tuner
+
+options:
+  -h, --help            show this help message and exit
+  --verbose, -v         more info
+  -i UNTUNE_FILE, --untune_file UNTUNE_FILE
+                        input
+  -o TUNE_FILE, --tune_file TUNE_FILE
+                        output: tuning result store this file
+  --mp MP               Tuning on multiple GPUs using multiple processes
+  -k, --splitK          Use splitK kernels
+  --shape_grouped       Group all kernel candidates for the same shape onto
+                        one GPU to eliminate cross-GPU timing variance (also
+                        saves generate_data calls)
+  --sort SORT           Arranged according to the keys (True/False)
+  --errRatio ERRRATIO   Tolerable error ratio (default 0.05). During tuning,
+                        kernels with observed error above this are rejected.
+                        During --run_config, the effective threshold per shape
+                        is max(this value, the observed errRatio stored in the
+                        tuned CSV), so kernels that were tuned with a larger
+                        observed error are not falsely flagged.
+  --batch BATCH         split untuned shapes to batches to tune
+  --all                 retune all shapes in tune_file if tune file and untune
+                        file are the same, or retune shapes in untune file if
+                        tune file and untune file are different
+  -o2 PROFILE_FILE, --profile_file PROFILE_FILE
+                        output: all tuning results stored in this file
+  --warmup WARMUP       warmup iters for profiling
+  --iters ITERS         run iters for profiling
+  --timeout TIMEOUT     per-task watchdog in seconds; a lost task (dead
+                        worker) is reaped and the pool restarted after this
+                        many seconds. Defaults generous so healthy shape
+                        groups are never falsely reaped.
+  --run_config [TUNED_CSV]
+                        Run production operator benchmark and exit (no
+                        tuning). If a tuned CSV path is given, read shapes and
+                        kernels from it; otherwise read shapes from -i and run
+                        with default kernels.
+  --e2e_tune            Run e2e tuning as an alternative to main tuning, using
+                        production-op benchmark as the indicator
+  --compare             Run production-op benchmark before and after tuning,
+                        print compare results, and keep a compare candidate
+                        CSV. The report compares latency (e2e us) only.
+  --update_improved     With --compare, update the final tuned CSV for shapes
+                        improved by at least --min_improvement_pct, or when
+                        pre-run has no valid baseline but post-run passes.
+  --min_improvement_pct MIN_IMPROVEMENT_PCT
+                        With --compare --update_improved, update tuned CSV
+                        only when a valid pre/post benchmark shows at least
+                        this percent improvement. Shapes with no valid pre-run
+                        baseline but passing post-run are still allowed to
+                        update.
+  --select SELECT       How to pick the winner among kernels that pass
+                        errRatio. 'latency' (default) keeps the lowest us.
+                        'power' (experimental; aliases: efficiency,
+                        power_efficiency) ranks by package energy (us * PPT
+                        watts), measured from the GPU PPT sysfs node
+                        (power1_input) over AITER_POWER_WINDOW_S seconds
+                        (default 0.4) while the kernel launches back to back,
+                        on the accurate pass only. It adds no latency bound,
+                        and the score is an isolated replay under the clock
+                        and power cap in effect, so the winner can change in
+                        another model or power-management state. AITER_SELECT
+                        does not set this; it only picks the tables dispatch
+                        loads at runtime. PPT is the whole package, so the GPU
+                        should otherwise be idle. Use --shape_grouped so every
+                        candidate for a shape is measured on the same GPU.
+                        AITER_POWER_PATH overrides the hwmon file; with more
+                        than one process it must contain {device}. Each power
+                        row records select, perf_level, power_cap_w, and
+                        sclk_max_mhz. When -o is a shipped table under
+                        aiter/configs/, a power tune writes to
+                        aiter/configs/power_configs/ instead. The fused-MoE
+                        tuner writes every surviving pair, ranked, to
+                        --profile_file (-o2). In power mode that file is
+                        <tune_file>.ranked.csv when -o2 is omitted.
+  --last                Only last kernel is tuned, if not, only kernels that
+                        are not in the tuned_fmoe.csv are tuned
+  --grouped-gemm        On gfx1250, tune the FlyDSL grouped-GEMM MoE path
+                        instead of the normal fmoe tuner.
+  --mxfp4-flydsl        Tune FlyDSL MXFP4 A4W4/A8W4 as a coupled (g1, g2)
+                        pipeline.
+  --mxfp4-search-mode {full,staged}
+                        screen the M_est-pruned stages (staged, the default;
+                        shapes with M_est < 4 validate every pruned pair
+                        unscreened) or exhaust all legal variants (full).
+                        Omitted with --fast-scan, every M_est-pruned pair is
+                        scanned. Requires --mxfp4-flydsl.
+  --mxfp4-screen-topk MXFP4_SCREEN_TOPK
+                        positive screening top-K per stage context (default
+                        2); staged search only; unused for M_est < 4; distinct
+                        from routing top-k.
+  --swiglu_limit SWIGLU_LIMIT
+                        Tune FP8 per_1x128 / per_Token / per_Tensor SiLU MoE
+                        with this gate/up clamp. Only CK 2-stage candidates
+                        can clamp; results are tagged in a _tag column and
+                        must go to a separate tuned file (-o).
+  --ep-size EP_SIZE     Tune every row on EP data: token is the dispatch
+                        buffer row count (global tokens), expert the local
+                        expert count; routes span expert * ep-size global
+                        experts with the balanced routing of
+                        amd_moe_bench_share/bench_moe.py, and only rank 0's
+                        local routes are computed, laid out as
+                        op_tests/test_moe_ep.py --ep-mode real does. Tunes
+                        flydslv2 only, or with --mxfp4-flydsl MXMOE GEMM1 with
+                        atomic/reduce layout GEMM2. 0 (default) keeps the
+                        dense data.
+  --ep-seed EP_SEED     With --ep-size: routing seed, as bench_moe.py --seed.
+                        With the same seed, global expert count, topk and
+                        token, the routes equal the bench's when the global
+                        expert count is a multiple of topk.

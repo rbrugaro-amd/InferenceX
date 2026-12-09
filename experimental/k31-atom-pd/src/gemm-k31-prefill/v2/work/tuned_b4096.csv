@@ -1,0 +1,15 @@
+gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio
+gfx950,256,2786,4096,1536,torch.float8_e4m3fn,flydsl,1257,0,23.8147,flydsl_bpreshuflle_96x256x128_F8_F8_B16_0x0x4x1_default,1472.03,1402.23,0.0
+gfx950,256,3663,4096,1536,torch.float8_e4m3fn,flydsl,1000035,0,27.7554,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_4x8,1660.62,1510.52,0.0
+gfx950,256,2786,7168,6144,torch.float8_e4m3fn,flydsl,1000026,0,119.8492,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x8,2047.51,843.54,0.0
+gfx950,256,2786,7168,12288,torch.float8_e4m3fn,flydsl,1000029,0,219.4827,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x8,2236.09,739.26,0.0
+gfx950,256,3663,7168,6144,torch.float8_e4m3fn,flydsl,1000026,0,136.2048,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x8,2368.77,874.11,0.0
+gfx950,256,3663,7168,12288,torch.float8_e4m3fn,flydsl,1000025,0,248.4335,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x4,2597.38,747.1,0.0
+gfx950,256,2786,12288,7168,torch.float8_e4m3fn,flydsl,1000025,0,211.5236,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x4,2320.23,834.51,0.0
+gfx950,256,3663,12288,7168,torch.float8_e4m3fn,flydsl,1000033,0,238.5081,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_4x0,2705.47,856.82,0.0
+gfx950,256,2786,18432,1536,torch.float8_e4m3fn,flydsl,1000030,0,91.1153,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x0,1731.34,1484.87,0.0
+gfx950,256,3663,18432,1536,torch.float8_e4m3fn,flydsl,727,0,112.4897,flydsl_bpreshuflle_128x256x128_F8_F8_B16_1x2x4x2_default,1843.82,1502.1,0.0
+gfx950,256,2786,49408,7168,torch.float8_e4m3fn,flydsl,1000031,0,718.1054,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x4,2748.01,904.36,0.0
+gfx950,256,3663,49408,7168,torch.float8_e4m3fn,flydsl,1000031,0,947.5962,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x4,2738.03,783.43,0.0
+gfx950,256,2786,67584,7168,torch.float8_e4m3fn,flydsl,1000031,0,970.7673,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_3x4,2780.6,907.52,0.0
+gfx950,256,3663,67584,7168,torch.float8_e4m3fn,flydsl,1000029,0,1295.2482,flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x8,2740.03,776.55,0.0

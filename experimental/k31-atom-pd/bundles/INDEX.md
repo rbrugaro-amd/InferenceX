@@ -1,0 +1,19 @@
+# Branch bundles 2026-12-09T03:56:56Z — restore: git fetch <bundle> 'refs/heads/*:refs/heads/*' (aiter bundles are incremental: fetch ROCm/aiter first)
+| atom-infx | infx/k31-dspark-blockverify-exp | 2316b3a7ae4c |
+| atom-infx | infx/k31-dspark-ep-decode | 16094fc08a2c |
+| atom-infx | infx/k31-dspark-ep-decode-d1 | 8c6abd73b8b9 |
+| atom-infx | infx/k31-dspark-ep-prefill | 23e424bc5990 |
+| atom-infx | infx/k31-dspark-ep-prefill-dsa | a8cb93326a41 |
+| atom-infx | infx/k31-dspark-ep-prefill-mla | 4a865b7b1fac |
+| atom-infx | infx/k31-dspark-ep-prefill-p6 | f836af126932 |
+| atom-infx | infx/k31-dspark-ep-prefill-sched | 837d739943f8 |
+| atom-infx | infx/k31-dspark-ep-prefill-store | 1b15228e1a8b |
+| atom-infx | infx/k31-dspark-ring-pd | 17d654e91cfe |
+| atom-infx | infx/k31-dspark-ring-pd-nightly1204 | 148c86bcc6d6 |
+| atom-infx | infx/k31-kda-conv1d-tiles | f33686fe1733 |
+| atom-infx | infx/k31-pp-dsa-pd | 57e9b408fc49 |
+| aiter | infx/megamoe-internode-decode | 89af7a55aa2c |
+| aiter | infx/megamoe-internode-decode-img | 5570a7f2dc27 |
+| aiter | infx/d1-gemm-strided-a | 79c10df41bf7 |
+| aiter-onepass | k31-mxmoe-onepass | 61ea614a16a6 |
+| aiter-onepass | k31-mxmoe-onepass-t192 | 99c64b3dbe8d |

@@ -1,0 +1,7 @@
+IMG=sha256:b25115cc3d0ff34dc9d5736e247ef244cabb99e253457da803339b8fa02311d6   # k3pd-atom-pp8-radix:main-pp (= $IMG_PREFILL)
+P=/shared_nfs/rbrugaro/infx_k31_atom/src/gemm-k31-prefill; V=$P/v3; W=$V/work; W1=$P/work
+F=a8w8_bpreshuffle_tuned_gemm_kimik31prefill.csv
+MC=/app/aiter-test/aiter/configs/model_configs; J=/app/aiter-test/aiter/jit
+S=/mnt/m2m_nobackup/rbrugaro/infx_k31/g9v3; mkdir -p $S
+GPU="--device /dev/kfd --device /dev/dri --group-add video --ipc host --network host --security-opt seccomp=unconfined"
+RUN="docker run --rm $GPU -v $P:$P -v $S:$S -w /app/aiter-test --entrypoint python3"

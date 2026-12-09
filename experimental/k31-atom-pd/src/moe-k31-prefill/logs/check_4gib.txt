@@ -1,0 +1,26 @@
+aiter/ops/flydsl/kernels/mxfp4_gemm1.py:0
+aiter/ops/flydsl/kernels/mxfp4_gemm_common.py:0
+0f8e5c18d [HIP] Fix cross-GPU flag polling in custom all-reduce (#8832)
+a8w8_bpreshuffle_tuned_gemm_kimik3.csv
+a8w8_bpreshuffle_tuned_gemm_kimik3tp8.csv
+a8w8_bpreshuffle_untuned_gemm_kimik3.csv
+a8w8_bpreshuffle_untuned_gemm_kimik3tp8.csv
+kimik3_a16w4_tuned_fmoe.csv
+kimik3_a16w4_untuned_fmoe.csv
+kimik3_a4w4_blockscale_tuned_gemm.csv
+kimik3_a4w4_blockscale_untuned_gemm.csv
+kimik3_a4w4_mxscale_bpreshuffle_tuned_gemm.csv
+kimik3_a4w4_tuned_fmoe.csv
+kimik3_a4w4_untuned_fmoe.csv
+kimik3_a8w4_tuned_fmoe.csv
+kimik3_a8w4_untuned_fmoe.csv
+kimik3_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv
+kimik3_a8w8_blockscale_mxscale_bpreshuffle_untuned_gemm.csv
+kimik3_a8w8_mxfp8_bpreshuffle_tuned_gemm.csv
+kimik3_bf16_tuned_gemm.csv
+kimik3_bf16_untuned_gemm.csv
+kimik3_gfx1250_tuned_grouped_fmoe.csv
+kimik3_i4_tuned_fmoe.csv
+kimik3_i4_untuned_fmoe.csv
+kimik3tp8_tuned_grouped_fmoe.csv
+kimik3tp8_untuned_grouped_fmoe.csv
