@@ -1,0 +1,25 @@
+# Workspace repo: drivers, overrides, notes, overlay manifests and tuned tables. Large / regenerable things stay out.
+runs/
+scratch/
+bundles/
+hf-home/
+al_gate/
+atom/
+aiter/
+*.so
+*.tar
+*.log
+__pycache__/
+runner/logs/
+runner/queue-*/
+runner/heartbeat-*
+src/atom-k31-ring-pd/
+src/mooncake-5584-rocm724/
+src/gemm-v2/
+src/gemm-k31-prefill/full/
+src/gemm-k31-prefill/**/work/
+src/gemm-k31-prefill/work/
+src/moe-k31-prefill/pr8641/image_orig/
+src/moe-k31-prefill/logs/
+src/*.f0e5e6b73/
+src/overlay-k31-prefill-dspark.v1/

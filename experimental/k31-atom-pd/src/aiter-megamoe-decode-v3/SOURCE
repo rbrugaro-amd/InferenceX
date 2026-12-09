@@ -1,0 +1,6 @@
+aiter branch infx/megamoe-internode-decode-img (clone /shared_nfs/rbrugaro/infx_k31_atom/aiter), commit 5570a7f2d:
+  0f8e5c18d (image aiter) + 80436ba22 stage1 stale-L1 fix + 5328de11e test --input-rows/--live-ranks
+  + d742cbb19 skip experts with no routes + 838bfea5a rail transfers sized by the live rows
+  + 5570a7f2d drain the rail return one forward later.
+Upstream-PR form: branch infx/megamoe-internode-decode (a14fd55a6, fec09bf48, 89af7a55a) on origin/main e62e1a7e3.
+v3 of src/aiter-megamoe-decode (v1 = up to d742cbb19, v2 = up to 838bfea5a); replaces AITER_FIX_MOUNTS.

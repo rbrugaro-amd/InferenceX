@@ -1,0 +1,6 @@
+pkill -f "queue-p0/ab-qp.running"
+docker rm -f infx-router >/dev/null; mv /shared_nfs/rbrugaro/infx_k31_atom/runs/20261208T0822Z_k31-1p8store-1d16-dspark-c64-realal-prof/router /shared_nfs/rbrugaro/infx_k31_atom/runs/20261208T0822Z_k31-1p8store-1d16-dspark-c64-realal-prof/router.3; mkdir -p /shared_nfs/rbrugaro/infx_k31_atom/runs/20261208T0822Z_k31-1p8store-1d16-dspark-c64-realal-prof/router
+mapfile -t RARGV < <(python3 -c "import json;print('\n'.join(json.load(open('/shared_nfs/rbrugaro/infx_k31_atom/runs/20261208T0822Z_k31-1p8store-1d16-dspark-c64-realal-prof/plan.json'))['router']))")
+docker run -d --name infx-router --network host -v /shared_nfs:/shared_nfs -v /shared_nfs/rbrugaro/infx_k31_atom/runs/20261208T0822Z_k31-1p8store-1d16-dspark-c64-realal-prof/router:/logs --entrypoint bash infx-k31-atom-prefill:main-pp -c 'exec "$@" > /logs/router.log 2>&1' router "${RARGV[@]}" >/dev/null
+for i in $(seq 60); do curl -s -m 5 localhost:8000/health >/dev/null 2>&1 && break; sleep 5; done; sleep 10
+docker run --rm --network host -v /shared_nfs:/shared_nfs -e SERVED_MODEL_NAME=moonshotai/Kimi-K3.1-Pro --entrypoint python3 infx-k31-atom-prefill:main-pp /shared_nfs/rbrugaro/infx_k31_atom/src/tools/gsm8k.py localhost:8000 400 $1 > $1.log 2>&1; tail -1 $1.log

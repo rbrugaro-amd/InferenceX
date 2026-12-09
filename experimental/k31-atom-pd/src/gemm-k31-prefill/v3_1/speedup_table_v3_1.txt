@@ -1,0 +1,20 @@
+v3_1 = v3 + 4 rows (67584x7168, keys 16000/16128/16256/16384, flydsl_bpreshuflle_160x192x128_F8_F8_B16_1x1x4x2_default).
+Production op, MI355X GPU0 node 078, 2026-12-09 (p7/job3.sh, val31.py). Default = image without our table (CK heuristic, p7/repro.log).
+badfrac = fraction of outputs >5% off an fp32 reference.
+   M      v3 (us / result)          v3_1 (us, badfrac)      default CK (us, badfrac)
+15000   5306 8w row, 0                5293, 0 (8w, unchanged)   -
+15800   5485 8w row, 0                5437, 0 (8w, unchanged)   8484, 0
+15887   5335 8w row, 0                5816, 0 (160x192)         8558, 0.00708  <- default corrupt
+15888   RAISES (8w 32-bit overflow)   5861, 0                   8577, 0.00705
+15950   RAISES                        5891, 0                   -
+16000   RAISES                        5879, 0                   8004, 0
+16100   RAISES                        6038, 0                   -
+16128   RAISES                        6061, 0                   -
+16200   RAISES                        6087, 0                   7985, 0.00346
+16256   RAISES                        6089, 0                   -
+16300   RAISES                        6069, 0                   8168, 0.00515
+16384   RAISES                        6206, 0                   7620, 0
+=> v3_1 vs default at 15887..16384: 1.23-1.47x and correct (default CK corrupts rows at non-128-aligned M there).
+   M=15887 takes the 160x192 row via gl0=16000 (0.92x of the 8w row at that single M; still 1.47x vs default).
+All other shapes/rows identical to v3 (speedups in ../v3/speedup_table_v3.txt; v3's 16384-bucket rows only serve M whose gl0 key is 16384,
+i.e. 16257..16384 -- M 8193..16256 use the M=8192 rows via gl1 (= 8192 cap), which v3's validation at 8300..15000 measured).

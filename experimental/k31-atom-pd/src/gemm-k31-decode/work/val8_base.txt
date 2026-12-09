@@ -1,0 +1,6 @@
+RES 5 4096 1536 us=3.91 tflops=16 err=0.0000 graph_same=True kernel=default
+RES 10 4096 1536 us=3.91 tflops=32 err=0.0000 graph_same=True kernel=default
+RES 20 4096 1536 us=4.15 tflops=61 err=0.0000 graph_same=True kernel=default
+RES 40 4096 1536 us=4.15 tflops=121 err=0.0000 graph_same=True kernel=default
+RES 80 4096 1536 us=5.93 tflops=170 err=0.0000 graph_same=True kernel=default
+RES 128 4096 1536 us=5.21 tflops=309 err=0.0000 graph_same=True kernel=default

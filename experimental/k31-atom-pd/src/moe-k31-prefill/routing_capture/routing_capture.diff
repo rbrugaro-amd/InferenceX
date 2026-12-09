@@ -1,0 +1,47 @@
+--- a/aiter/fused_moe.py
++++ b/aiter/fused_moe.py
+@@ -615,6 +615,35 @@
+         )
+ 
+ 
++
++# --- K3.1 routing capture (instrumentation overlay only, not for upstream) ---
++# AITER_MOE_ROUTING_DUMP=<path prefix>: for fused_moe calls with >= MIN_M tokens, append one JSON line per call
++# with the per-expert row histogram to <prefix>.<pid>.jsonl (one GPU->CPU sync per call; skipped under graph capture).
++import json as _rc_json
++import os as _rc_os
++import time as _rc_time
++
++_RC_PATH = _rc_os.environ.get("AITER_MOE_ROUTING_DUMP", "")
++_RC_MIN_M = int(_rc_os.environ.get("AITER_MOE_ROUTING_DUMP_MIN_M", "1024"))
++_RC_MAX = int(_rc_os.environ.get("AITER_MOE_ROUTING_DUMP_MAX_CALLS", "5000"))
++_rc_calls = [0]
++
++
++def _rc_dump(topk_ids, num_experts):
++    if _rc_calls[0] >= _RC_MAX or torch.cuda.is_current_stream_capturing():
++        return
++    _rc_calls[0] += 1
++    counts = torch.bincount(topk_ids.reshape(-1).to(torch.int64), minlength=num_experts)
++    rec = {
++        "t": _rc_time.time(), "pid": _rc_os.getpid(), "dev": torch.cuda.current_device(),
++        "M": int(topk_ids.shape[0]), "topk": int(topk_ids.shape[1]), "E": int(num_experts),
++        "blocks_hist": torch.bincount((counts + 127) // 128).tolist(),
++        "rows_hist32": torch.bincount(counts // 32).tolist(),
++    }
++    with open(f"{_RC_PATH}.{_rc_os.getpid()}.jsonl", "a") as f:
++        f.write(_rc_json.dumps(rec) + "\n")
++
++
+ @drop_presort_after
+ def fused_moe(
+     hidden_states,
+@@ -698,6 +727,8 @@
+     ``shuffle_weight(w, (16, 32))`` layout, E4M3 ``w1_scale`` / ``w2_scale`` in
+     the ``shuffle_scale_nvfp4_moe`` layout.
+     """
++    if _RC_PATH and hidden_states.shape[0] >= _RC_MIN_M:
++        _rc_dump(topk_ids, w1.shape[0])
+     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
+         raise ValueError("herd_topk does not support NVFP4 global scales")
+     # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).

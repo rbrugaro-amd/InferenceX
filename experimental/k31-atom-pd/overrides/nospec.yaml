@@ -1,0 +1,7 @@
+# No DSpark: ATOM cannot load the K3.1 drafter in P/D yet (ROCm/ATOM#4102 is draft and refuses P/D).
+name_suffix: -nospec
+roles:
+  prefill:
+    args: {method: null, draft-model: null, num-speculative-tokens: null}
+  decode:
+    args: {method: null, draft-model: null, num-speculative-tokens: null}

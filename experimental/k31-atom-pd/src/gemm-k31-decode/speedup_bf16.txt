@@ -1,0 +1,22 @@
+  7168x6144   M=   4 base=   18.20 tuned=   15.10 x 1.21 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x128x2_ks1_w1x1x4_bias0_k
+  7168x6144   M=   8 base=   19.39 tuned=   16.86 x 1.15 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x128x2_ks1_w1x1x4_bias0_k
+  7168x6144   M=  16 base=   19.06 tuned=   18.62 x 1.02 allclose=True err=0.0070 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t16x64x128x5_ks2_w1x4x1_bias0_
+  7168x6144   M=  32 base=   20.24 tuned=   19.29 x 1.05 allclose=True err=0.0148 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t32x128x128x3_ks4_w2x4x1_bias0
+  7168x6144   M=  64 base=   24.90 tuned=   21.13 x 1.18 allclose=True err=0.0148 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t64x128x128x3_ks4_w2x4x1_bias0
+  7168x14336  M=   4 base=   33.69 tuned=   31.66 x 1.06 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x2_ks1_w1x1x4_bias0_kt
+  7168x14336  M=   8 base=   36.64 tuned=   35.57 x 1.03 allclose=True err=0.0000 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x2_ks1_w1x1x4_bias0_kt
+  7168x14336  M=  16 base=   35.61 tuned=   35.78 x 1.00 allclose=True err=0.0000 drop torch:native
+  7168x14336  M=  32 base=   37.73 tuned=   39.25 x 0.96 allclose=True err=0.0149 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t32x128x128x3_ks4_w2x4x1_bias0
+  7168x14336  M=  64 base=   43.31 tuned=   42.14 x 1.03 allclose=True err=0.0149 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t64x128x128x3_ks4_w2x4x1_bias0
+  8192x7168   M=   4 base=   21.97 tuned=   18.55 x 1.18 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x3_ks1_w1x1x4_bias0_kt
+  8192x7168   M=   8 base=   22.82 tuned=   19.24 x 1.19 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x128x2_ks1_w1x1x4_bias0_k
+ 12288x128    M=   5 base=    3.67 tuned=    2.16 x 1.70 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t16x32x64x3_ks1_w1x1x1_bias0_k
+ 12288x128    M=  20 base=    3.55 tuned=    2.27 x 1.56 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t16x32x64x3_ks1_w1x1x1_bias0_k
+ 12288x128    M=  40 base=    3.90 tuned=    2.54 x 1.54 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t64x64x64x3_ks1_w2x2x1_bias0_k
+ 12288x128    M=  80 base=    4.51 tuned=    3.04 x 1.48 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t96x64x64x3_ks1_w2x2x1_bias0_k
+ 28672x7168   M=   4 base=   63.45 tuned=   59.04 x 1.07 allclose=True err=0.0000 KEEP flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x128x2_ks1_w1x1x4_bias0_k
+ 28672x7168   M=   8 base=   66.00 tuned=   63.83 x 1.03 allclose=True err=0.0000 drop flydsl:flydsl_hgemm_abf16_wbf16_bf16_t8x16x128x2_ks1_w1x1x4_bias0_k
+ 28672x7168   M=  16 base=   66.14 tuned=   65.38 x 1.01 allclose=True err=0.0000 drop hipblaslt:Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x32x64_MI1
+ 28672x7168   M=  32 base=   67.85 tuned=   68.17 x 1.00 allclose=True err=0.0000 drop hipblaslt:Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x32x64_MI3
+ 28672x7168   M=  64 base=   74.83 tuned=   70.68 x 1.06 allclose=True err=0.0000 KEEP hipblaslt:Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT112x64x128_MI
+wrote 11 rows to /shared_nfs/rbrugaro/infx_k31_atom/src/gemm-k31-decode/kimik31decode_bf16_tuned_gemm.csv

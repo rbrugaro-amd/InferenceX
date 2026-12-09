@@ -1,0 +1,4 @@
+name_suffix: -dspark-nolmc-dpsolo
+roles:
+  prefill:
+    args: {extra-kv-connectors: []}

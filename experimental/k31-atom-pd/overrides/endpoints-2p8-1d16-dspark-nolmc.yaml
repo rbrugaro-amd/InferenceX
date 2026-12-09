@@ -1,0 +1,6 @@
+# Baseline: endpoints images + overlay-k31-{prefill,decode}-dspark, K3.1 with the Inferact DSpark drafter, two PP8 prefills
+# -> one DP16/EP16 decode, no prefill CPU tier (LMCache wedges the PP8 prefill; Mooncake Store port pending).
+name_suffix: -2p-dspark-nolmc
+roles:
+  prefill:
+    args: {extra-kv-connectors: []}

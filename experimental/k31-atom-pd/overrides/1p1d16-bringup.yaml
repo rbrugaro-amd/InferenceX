@@ -1,0 +1,5 @@
+# Three-node bring-up: one PP8 prefill instead of two; everything else is the recipe point.
+name: kimik3.1-fp4-mi355x-atom-agentx-disagg-1p-pp8-1d-dp16ep16-bringup
+roles:
+  prefill:
+    nodes: 1

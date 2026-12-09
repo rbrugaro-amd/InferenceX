@@ -1,0 +1,8 @@
+# No DSpark (ROCm/ATOM#4102 refuses P/D) and two decodes while only three nodes are allocated.
+name_suffix: -nospec-2d
+roles:
+  prefill:
+    args: {method: null, draft-model: null, num-speculative-tokens: null}
+  decode:
+    nodes: 2
+    args: {method: null, draft-model: null, num-speculative-tokens: null}

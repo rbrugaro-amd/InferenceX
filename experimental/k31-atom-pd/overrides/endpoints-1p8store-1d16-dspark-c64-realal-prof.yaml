@@ -1,0 +1,33 @@
+# Accuracy + real-AL perf + profile capture: as endpoints-1p8store-1d16-dspark-c64 with synthetic AL off (launch
+# SYNTHETIC_AL=off), a 20 min AgentX window and torch profiler dirs on every server.
+duration: 1200
+# Endpoints images; prefill overlay overlay-k31-prefill-dspark-store (Mooncake Store port, branch
+# infx/k31-dspark-ep-prefill-store); one PP8 prefill on 10.245.148.78 with multi[mooncake producer + mooncake_store offload] over
+# 8 per-NIC pools on its own host (driver/store/store_pp8_run.sh STAGES="preflight store"); DP16/EP16 decode; C=64
+# (the 24-GPU vLLM comparison point).
+name_suffix: -1p-dspark-mcstore-c64-realal-prof
+conc: 64
+roles:
+  prefill:
+    nodes: 1
+    env:
+      MC_NUM_QP_PER_EP: "1"
+      ATOM_TORCH_PROFILER_DIR: /logs/torch_prof
+      MC_MAX_MR_SIZE: "1073741824"
+      MC_TCP_BIND_ADDRESS: "10.245.148.78"
+      MC_GID_INDEX: "1"
+      MOONCAKE_DISABLE_HIP_DMABUF: "0"
+      OFFLOAD_LOAD_WORKERS: "1"
+      OFFLOAD_SKIP_DRAFT_PAGES: "1"
+      ATOM_TORCH_PROFILER_DIR: /logs/torch_prof
+    args:
+      max-num-seqs: 64
+      extra-kv-connectors:
+        - {"kv_connector": "mooncake_store", "kv_role": "offload", "kv_connector_extra_config": {"mooncake_store.protocol": "rdma", "mooncake_store.local_hostname": "10.245.148.78", "mooncake_store.pools": {"ionic_0": {"master": "10.245.148.78:26051", "metadata": "http://10.245.148.78:26080/metadata"}, "ionic_1": {"master": "10.245.148.78:26151", "metadata": "http://10.245.148.78:26180/metadata"}, "ionic_2": {"master": "10.245.148.78:26251", "metadata": "http://10.245.148.78:26280/metadata"}, "ionic_3": {"master": "10.245.148.78:26351", "metadata": "http://10.245.148.78:26380/metadata"}, "ionic_4": {"master": "10.245.148.78:26451", "metadata": "http://10.245.148.78:26480/metadata"}, "ionic_5": {"master": "10.245.148.78:26551", "metadata": "http://10.245.148.78:26580/metadata"}, "ionic_6": {"master": "10.245.148.78:26651", "metadata": "http://10.245.148.78:26680/metadata"}, "ionic_7": {"master": "10.245.148.78:26751", "metadata": "http://10.245.148.78:26780/metadata"}}, "mooncake_store.rdma_devices": "ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7"}}
+# The Store forces one QP per endpoint process-wide on the prefill; the decode's Mooncake engine must match or every
+# P->D handshake fails (seen 12-08 06:41: "Active handshake RPC failed", all transfers failed).
+  decode:
+    env:
+      MC_NUM_QP_PER_EP: "1"
+      ATOM_TORCH_PROFILER_DIR: /logs/torch_prof
+kv-offload-backend: {name: mooncake}

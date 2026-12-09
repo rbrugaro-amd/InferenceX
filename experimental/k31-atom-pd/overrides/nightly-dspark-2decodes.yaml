@@ -1,0 +1,21 @@
+# nightly1204 image (ROCm/ATOM#4102 + window-ring P/D patch) with DSpark, two decodes while three nodes are allocated.
+# Endpoints-only knobs without an upstream equivalent are dropped; the GEM KV pool (0029 + Mooncake #5584) is ported.
+name_suffix: -nightly-dspark-2d
+roles:
+  prefill:
+    env:
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null
+      OFFLOAD_STATE_SUPERSEDE: null
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      # auto stalled an offload save for 330 s (the endpoints LMCache stall); unset takes the hipHostMalloc pool.
+      LMCACHE_NUMA_MODE: null
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+    args:
+      gpu-memory-utilization: 0.90

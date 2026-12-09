@@ -1,0 +1,9 @@
+# Endpoints images, K3.1 without DSpark, one PP8 prefill, no prefill CPU tier: the LMCache tier wedges the PP8 prefill
+# (a save blocks 95-313 s on one stage, the endpoints PP8 stall); the endpoints LMCACHE_OFFLOAD=0 arm avoided it.
+name_suffix: -1p-nospec-nolmc
+roles:
+  prefill:
+    nodes: 1
+    args: {method: null, draft-model: null, num-speculative-tokens: null, extra-kv-connectors: []}
+  decode:
+    args: {method: null, draft-model: null, num-speculative-tokens: null}

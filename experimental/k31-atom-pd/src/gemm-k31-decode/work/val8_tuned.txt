@@ -1,0 +1,6 @@
+RES 5 4096 1536 us=2.91 tflops=22 err=0.0000 graph_same=True allclose=True maxabs=0.0000 meanabs=0.00e+00 exact=True kernel=flydsl:flydsl_bpreshuflle_16x32x512_F8_F8_B16_1x4x0x2_default
+RES 10 4096 1536 us=2.95 tflops=43 err=0.0000 graph_same=True allclose=True maxabs=0.0010 meanabs=2.38e-08 exact=False kernel=flydsl:flydsl_bpreshuflle_16x32x512_F8_F8_B16_0x1x0x2_default
+RES 20 4096 1536 us=3.10 tflops=81 err=0.0000 graph_same=True allclose=True maxabs=0.0000 meanabs=3.73e-10 exact=False kernel=flydsl:flydsl_bpreshuflle_16x32x512_F8_F8_B16_1x2x4x2_default
+RES 40 4096 1536 us=3.45 tflops=146 err=0.0000 graph_same=True allclose=True maxabs=0.0039 meanabs=2.38e-08 exact=False kernel=flydsl:flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x0x4x2_default
+RES 80 4096 1536 us=4.31 tflops=233 err=0.0000 graph_same=True allclose=True maxabs=0.0156 meanabs=1.37e-07 exact=False kernel=flydsl:flydsl_bpreshuflle_16x32x512_F8_F8_B16_1x3x4x2_default
+RES 128 4096 1536 us=3.77 tflops=427 err=0.0000 graph_same=True allclose=True maxabs=0.0078 meanabs=3.73e-08 exact=False kernel=flydsl:flydsl_bpreshuflle_32x64x512_F8_F8_B16_1x1x4x2_default

@@ -1,0 +1,7 @@
+# Endpoints images, K3.1 without DSpark: the released K3.1 drafter needs ROCm/ATOM#4102, which these images do not carry.
+name_suffix: -nospec
+roles:
+  prefill:
+    args: {method: null, draft-model: null, num-speculative-tokens: null}
+  decode:
+    args: {method: null, draft-model: null, num-speculative-tokens: null}

@@ -1,0 +1,7 @@
+# Endpoints images + overlay-k31-{prefill,decode}-dspark (ROCm/ATOM#4102 + ring P/D + ring under PP + G1), K3.1 with the
+# Inferact DSpark drafter, one PP8 prefill, no prefill CPU tier (the LMCache tier wedges the PP8 prefill).
+name_suffix: -1p-dspark-nolmc
+roles:
+  prefill:
+    nodes: 1
+    args: {extra-kv-connectors: []}

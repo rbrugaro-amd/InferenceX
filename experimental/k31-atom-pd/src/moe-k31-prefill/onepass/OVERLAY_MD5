@@ -1,0 +1,5 @@
+ceace06ddd810b00a5cfab55ee588d07  aiter/aot/flydsl/mxfp4_moe.py
+7a13bf75b96d1f4d1a0efec1d478a9f6  aiter/fused_moe.py
+a7ffd548606214e7eedac7adc91ec420  aiter/ops/flydsl/kernels/mxfp4_gemm1.py
+e88bf20b162026e94df78be221de73f0  aiter/ops/flydsl/mxfp4_gemm1_kernels.py
+d9a836864c2940e24f429c660e2d5825  aiter/ops/flydsl/mxfp4_kname.py

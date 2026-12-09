@@ -1,0 +1,5 @@
+#!/bin/bash
+# q <role> <name> < script: queue a script for runner <role>; its log is logs/<role>-<name>.log, ending in "EXIT n".
+R=$1; N=$2; Q=/shared_nfs/rbrugaro/infx_k31_atom/runner/queue-$R
+[ -d $Q ] || { echo "no runner queue for $R"; exit 2; }
+{ echo '#!/bin/bash'; cat; } > $Q/$N.tmp && mv $Q/$N.tmp $Q/$N.sh && echo "queued $R/$N"

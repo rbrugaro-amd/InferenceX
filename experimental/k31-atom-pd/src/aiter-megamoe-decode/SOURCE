@@ -1,0 +1,4 @@
+aiter branch infx/megamoe-internode-decode-img (clone /shared_nfs/rbrugaro/infx_k31_atom/aiter), commit d742cbb19:
+  0f8e5c18d (image aiter) + 80436ba22 stage1 stale-L1 fix (= endpoints PR branch 31e6791ba) + 5328de11e test --input-rows/--live-ranks
+  + d742cbb19 skip experts with no routes (upstream-PR form: branch infx/megamoe-internode-decode, a14fd55a6, on origin/main e62e1a7e3).
+Replaces src/aiter-fix (the stage1.py here contains the same race fix).

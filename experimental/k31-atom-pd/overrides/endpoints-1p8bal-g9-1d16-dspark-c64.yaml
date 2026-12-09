@@ -1,0 +1,14 @@
+# Perf lock candidate (24 GPUs): endpoints images + overlay-k31-{prefill,decode}-dspark; one PP8 prefill with the
+# cost-balanced stage split (profile 12-08: default kv_balanced split leaves pp4 98% busy, pp7 idle 68%) and the G9
+# tuned prefill GEMMs (launch with PREFILL_GEMM=src/gemm-k31-prefill); no prefill CPU tier; DP16/EP16 decode; C=64.
+name_suffix: -1p-bal-g9-dspark-nolmc-c64
+conc: 64
+duration: 1200
+roles:
+  prefill:
+    nodes: 1
+    env:
+      VLLM_PP_LAYER_PARTITION: "12,12,12,12,12,12,12,9"
+    args:
+      max-num-seqs: 64
+      extra-kv-connectors: []
