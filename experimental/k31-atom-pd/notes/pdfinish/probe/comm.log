@@ -1,0 +1,79 @@
+=== 122616_584 allreduce-like
+     1     107.5 ms med 107510.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M] < ATOM::run_model
+     1      21.7 ms med 21661.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kda_attention_with_output < prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M]
+     5       5.0 ms med   550.8 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fkyddddsos7wcu5gtgtm76kenbhc7tibsnopxgkshzv3cl < prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M] < ATOM::run_model
+    10       1.9 ms med   182.1 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fqbopy5smpzlrcoo7gvqbrczc27sjemsefetjuqntxf4c4
+    10       1.9 ms med   183.9 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f6tsnais4rsxycuyggqw2ityv5ydhyzw4sc7al5ztpciy2
+    10       1.9 ms med   182.7 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fvswra3ndgddom6zvmspe7rmmnuik3kiy5n76ndmwxoq7q
+     5       1.9 ms med   270.1 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ff2zrfz3dig3kj3s4225mefafltkxcl5lmeotmxxhvohlh < prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M] < ATOM::run_model
+    10       1.8 ms med   175.0 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph foykeivey34x7vidz3m6udd2nqko3hn3heyg6morp53d4o
+    10       1.8 ms med   172.5 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fhwd5fxv4mmuhqx7c75ecpspfcbvq46ogvbqjcq5pnhe2v
+    10       1.8 ms med   190.4 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f7dq4rznyyfjyrir2muhudphoeezeb4uckicitxap33n4t
+    10       1.8 ms med   175.3 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fwegzxoz26sobr3hurw4rmmk362pqltc6jxzcbcwlugrhv
+    10       1.8 ms med   173.8 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fzqexxktrw7nutqovzws533knb4ognr5efqjmjos3qw2np
+     1       1.6 ms med  1569.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kda_attention_with_output < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M]
+     5       1.5 ms med   322.5 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fkyddddsos7wcu5gtgtm76kenbhc7tibsnopxgkshzv3cl < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.4 ms med   318.8 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ff2zrfz3dig3kj3s4225mefafltkxcl5lmeotmxxhvohlh < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     1       1.3 ms med  1304.9 us  aiter::qr_all_reduce < aiter::all_reduce_ < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.2 ms med   224.7 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph faaf3bmvzyubeesz2fjwers3kt5ttmawrcytczw6yjc4dp < prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M] < ATOM::run_model
+     7       1.2 ms med   179.9 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fitnbywlvnn64wlcnwsvrbfn7iqfbkuoxrynyjyvqqcwqy
+     5       1.1 ms med   204.9 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f3q45rahnu3ly5pslsuvpvw2b2jdpi432oppz5ztvq25ne < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.1 ms med   186.7 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fukmjgojwxnd3mapdrxz2lyxaudgyuglmeqdsyfqz7zkv6 < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.1 ms med   195.2 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fdywptok52jhnmvubzwyf3o5jd7xnmx7oe7eoepavftwr2 < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.1 ms med   196.2 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fpavgmn5ms5cjwxxh5jpoxef45n7igls6qgjxuc2e3qcvc < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.1 ms med   209.6 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f3su2zazucngtmc6yemk4hung7dkeb35t3byldktqigc2y < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.1 ms med   214.6 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fnu3sl7wa22d226b354hjf2wwrjwco6q2g5mhypcdtfhqa < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+     5       1.1 ms med   179.4 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fhlfhh6mx4ojkgxhxedfkczigxok2jjkga3z2cafklga5e < prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M] < ATOM::run_model
+=== 122613_054 allreduce-like
+     1      63.5 ms med 63531.7 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kda_attention_with_output < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M]
+   184      48.8 ms med   170.9 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::maybe_dual_stream_split_forward < aiter::kimi_k3_post_attention_forward
+     1      14.4 ms med 14433.1 us  aiter::qr_all_reduce < aiter::all_reduce_ < prefill[bs=1 tok=3298 ctx=182498 nctx=596.4M] < ATOM::run_model
+     1       5.1 ms med  5139.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     5       3.9 ms med   448.2 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fkyddddsos7wcu5gtgtm76kenbhc7tibsnopxgkshzv3cl < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     5       1.7 ms med   256.0 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ff2zrfz3dig3kj3s4225mefafltkxcl5lmeotmxxhvohlh < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     5       1.6 ms med   258.1 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fy7f6vccyenvnajiaem4vamfh53i6p3omtvfq2nydv74ei < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     5       1.6 ms med   259.2 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph feqkpv7tnfss37xkbeceinckabocwpzjqzctcylju7iizm < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     1       1.5 ms med  1515.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fqg7jcd5oliokrt4ocjk755l6inogsfcncwnxmt4acd5t2
+     5       1.5 ms med   261.6 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ffty5unt456z2gayesbwnpq6h2rqvpor7bdi4frr6cv5ll < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     5       1.4 ms med   254.9 us  aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fhlfhh6mx4ojkgxhxedfkczigxok2jjkga3z2cafklga5e < prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M] < ATOM::run_model
+     1       1.3 ms med  1325.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fhwd5fxv4mmuhqx7c75ecpspfcbvq46ogvbqjcq5pnhe2v
+     1       1.3 ms med  1314.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kda_attention_with_output < prefill[bs=1 tok=3298 ctx=182498 nctx=596.4M]
+     1       1.1 ms med  1134.7 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ff2zrfz3dig3kj3s4225mefafltkxcl5lmeotmxxhvohlh
+     1       1.1 ms med  1127.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph faaf3bmvzyubeesz2fjwers3kt5ttmawrcytczw6yjc4dp
+     1       1.1 ms med  1099.1 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fo6h3hohrqxfmsdassmbxg3cfo4jdrjnyez5wtiw3hw3fe
+     1       1.1 ms med  1065.8 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f7liaicfesuidgbivlwbjepm53vovugdmq6rgj46mcx2ub
+     1       1.0 ms med  1047.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fxliyca7my3zjrnktfqnzvrbjw5hcymyy5d55bifsnmaol
+     1       1.0 ms med  1035.2 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph feqkpv7tnfss37xkbeceinckabocwpzjqzctcylju7iizm
+     1       1.0 ms med  1033.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fvyxswc3g4j3hw2zmfamck2svuivoemtenbx6twn3age5z
+     1       1.0 ms med  1022.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fn4uasmnrqzflpmi5tzaf2e6cbauycmxux25ptswreqouc
+     1       1.0 ms med  1021.7 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fofyxusfa4yzuhwbea5m52vsnci7its32zuxzjisk277dh
+     1       1.0 ms med  1017.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ftntefv63qkpmnig4rxn3t3fk3mov6hef5u6iokb2rwtqg
+     1       1.0 ms med  1012.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fr6dyhicvjeqpqnjbwekqj4vnttl6dlbmjfwclzww3owsa
+     1       1.0 ms med  1005.8 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f7uyqhpyiwbgc5linhmak4fkv2pypv5jxcmlvxh6ljpk3p
+=== 122609_480 allreduce-like
+   184      55.4 ms med   215.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::maybe_dual_stream_split_forward < aiter::kimi_k3_post_attention_forward
+     1       2.9 ms med  2925.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kda_attention_with_output < prefill[bs=1 tok=3298 ctx=182498 nctx=596.4M]
+     1       2.1 ms med  2064.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fdefpyv6ovsf5boojkgivxmkzltzhtvwzrmld6nti37hfc
+     1       2.0 ms med  2023.3 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fkkjagkjjawljfrhy5pg6jaf5juxhukl4swcqurufshi5m
+     1       1.9 ms med  1877.9 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph flo7xor644zsdolqd5akp4u24cxcexrkgciox22edngpjp
+     1       1.5 ms med  1516.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fhgyuempqmrlilf5owutglgo4ujfy3jmihbmzqtabhljqb
+     1       1.2 ms med  1182.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < prefill[bs=1 tok=3298 ctx=182498 nctx=596.4M] < ATOM::run_model
+     1       1.2 ms med  1179.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fveyqmqd2nclzl7veishgteckaphrr4b54ojn26mrmhcji
+     1       1.2 ms med  1153.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f2lg4pqyl7zyecyoekdsk5z7duytklhwvj7kz6jhkdp3bk
+     1       1.1 ms med  1142.7 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fazgj7flhjtjrsalwallcs6dtrdg74bhl32zrgbhxzz2uv
+     1       1.1 ms med  1142.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ff2zrfz3dig3kj3s4225mefafltkxcl5lmeotmxxhvohlh
+     1       1.1 ms med  1133.3 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f3kt7k4654665v7cbgbelxwwftkayed2wyjz3j2b4o4dl4
+     1       1.1 ms med  1112.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fkyddddsos7wcu5gtgtm76kenbhc7tibsnopxgkshzv3cl
+     1       1.1 ms med  1110.2 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph flfwbucs3pgw7flaxn7zvitcs3w4fdjpu4gzzkkkje6bah
+     1       1.1 ms med  1108.7 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fukmjgojwxnd3mapdrxz2lyxaudgyuglmeqdsyfqz7zkv6
+     1       1.1 ms med  1108.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fhlfhh6mx4ojkgxhxedfkczigxok2jjkga3z2cafklga5e
+     1       1.1 ms med  1106.8 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph faaf3bmvzyubeesz2fjwers3kt5ttmawrcytczw6yjc4dp
+     1       1.1 ms med  1103.7 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph feqkpv7tnfss37xkbeceinckabocwpzjqzctcylju7iizm
+     1       1.1 ms med  1102.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fw7tgbnxmuceia5zbmbwtvr3ewq36gih6w3y3y2xx2ozl4
+     1       1.1 ms med  1100.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fve67yj222x6gja66ut6wexbam7y7vejcmxt656j5kf7pp
+     1       1.1 ms med  1096.4 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f4jkx26y3xlyyerjwe34vws7pcamkasxzmxjwai6ixlvjp
+     1       1.1 ms med  1096.2 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph ffty5unt456z2gayesbwnpq6h2rqvpor7bdi4frr6cv5ll
+     1       1.1 ms med  1093.5 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph flt7fynexsbryljzbht7dm55fr7bfn3ogmvb23qr2apppn
+     1       1.1 ms med  1086.0 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph f5avgthcib7p754s4rkrv2q4m3lpqxmmm6atjrx4rczuk3
+     1       1.1 ms med  1077.6 us  aiter::qr_all_reduce < aiter::all_reduce_ < aiter::kimi_k3_post_attention_forward < ## Call CompiledFxGraph fbu66mtm6umx36wg6vpfq2cbjgjkojaji6xqge4k7x5yaa
+EXIT 0

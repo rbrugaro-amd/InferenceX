@@ -1,0 +1,95 @@
+######## 122616 rank 0
+== ATOM::forward tokens=8192 prefill=1 decode=0 host 244.1 ms; first kernel +1.0 ms
+   +     0.3      5.7 ms  [user_annotation] thread 443 (ATOM:: ATOM::prepare_model
+   +     6.0    236.2 ms  [user_annotation] thread 443 (ATOM:: ATOM::run_model
+   +     6.1    236.2 ms  [user_annotation] thread 443 (ATOM:: prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M]
+== ATOM::forward tokens=5105 prefill=1 decode=0 host 601.8 ms; first kernel +0.1 ms
+   +    -1.4    152.2 ms  [cuda_runtime] 10374              hipEventSynchronize
+   +     0.6    158.5 ms  [user_annotation] thread 443 (ATOM:: ATOM::prepare_model
+   +     5.4    145.4 ms  [cuda_runtime] 9419               hipEventSynchronize
+   +     8.2    143.8 ms  [cpu_op] thread 443 (ATOM:: aten::index
+   +     8.2    143.7 ms  [cpu_op] thread 443 (ATOM:: aten::nonzero
+   +     8.3    143.6 ms  [cuda_runtime] thread 443 (ATOM:: hipMemcpyWithStream
+   +   159.3    372.1 ms  [user_annotation] thread 443 (ATOM:: ATOM::run_model
+   +   159.4    372.0 ms  [user_annotation] thread 443 (ATOM:: prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M]
+   +   160.7    109.9 ms  [cpu_op] thread 443 (ATOM:: aiter::kda_attention_with_output
+   +   162.4    105.4 ms  [cpu_op] thread 443 (ATOM:: aten::to
+   +   162.4    105.4 ms  [cpu_op] thread 443 (ATOM:: aten::_to_copy
+   +   162.4    105.4 ms  [cpu_op] thread 443 (ATOM:: aten::copy_
+   +   162.4    105.4 ms  [cuda_runtime] thread 443 (ATOM:: hipMemcpyWithStream
+   +   533.4     67.9 ms  [user_annotation] thread 443 (ATOM:: ATOM::postprocess
+   +   533.7     67.5 ms  [cpu_op] thread 443 (ATOM:: aten::to
+   +   533.7     67.5 ms  [cpu_op] thread 443 (ATOM:: aten::_to_copy
+   +   533.7     67.5 ms  [cpu_op] thread 443 (ATOM:: aten::copy_
+   +   533.7     67.5 ms  [cuda_runtime] thread 443 (ATOM:: hipMemcpyWithStream
+######## 122616 rank 4
+== ATOM::forward tokens=8192 prefill=1 decode=0 host 243.3 ms; first kernel +0.9 ms
+   +     0.2      5.8 ms  [user_annotation] thread 1043 (ATOM: ATOM::prepare_model
+   +     6.1    235.4 ms  [user_annotation] thread 1043 (ATOM: ATOM::run_model
+   +     6.1    235.4 ms  [user_annotation] thread 1043 (ATOM: prefill[bs=1 tok=8192 ctx=187392 nctx=1501.6M]
+== ATOM::forward tokens=5105 prefill=1 decode=0 host 601.0 ms; first kernel +0.0 ms
+   +    -1.4    151.7 ms  [cuda_runtime] 10380              hipEventSynchronize
+   +     0.1    265.8 ms  [user_annotation] thread 1043 (ATOM: ATOM::prepare_model
+   +     9.5    140.9 ms  [cuda_runtime] 9418               hipEventSynchronize
+   +    11.2    140.4 ms  [cpu_op] thread 1043 (ATOM: aten::index
+   +    11.2    140.4 ms  [cpu_op] thread 1043 (ATOM: aten::nonzero
+   +    11.2    140.3 ms  [cuda_runtime] thread 1043 (ATOM: hipMemcpyWithStream
+   +   266.1    303.0 ms  [user_annotation] thread 1043 (ATOM: ATOM::run_model
+   +   266.2    302.9 ms  [user_annotation] thread 1043 (ATOM: prefill[bs=1 tok=5105 ctx=192497 nctx=969.7M]
+   +   284.1      7.6 ms  [cpu_op] thread 1043 (ATOM: aiter::kda_attention_with_output
+   +   293.9      5.4 ms  [user_annotation] thread 1043 (ATOM: ## Call CompiledFxGraph fkkwqpwkzwv6vhm7y2gw3py6jtm2wnvuguoivipuyhqa77id4fox ##
+   +   294.0      5.3 ms  [cpu_op] thread 1043 (ATOM: aiter::kimi_k3_post_attention_forward
+   +   571.2     29.7 ms  [user_annotation] thread 1043 (ATOM: ATOM::postprocess
+   +   571.4     29.4 ms  [cpu_op] thread 1043 (ATOM: aten::to
+   +   571.4     29.4 ms  [cpu_op] thread 1043 (ATOM: aten::_to_copy
+   +   571.4     29.4 ms  [cpu_op] thread 1043 (ATOM: aten::copy_
+   +   571.4     29.4 ms  [cuda_runtime] thread 1043 (ATOM: hipMemcpyWithStream
+######## 122613 rank 0
+== ATOM::forward tokens=3298 prefill=1 decode=0 host 322.6 ms; first kernel +1.0 ms
+   +     4.8    246.3 ms  [user_annotation] thread 443 (ATOM:: ATOM::run_model
+   +     4.8    246.2 ms  [user_annotation] thread 443 (ATOM:: prefill[bs=1 tok=3298 ctx=182498 nctx=596.4M]
+   +     5.9     15.1 ms  [cpu_op] thread 443 (ATOM:: aiter::kda_attention_with_output
+   +     6.9     13.0 ms  [cpu_op] thread 443 (ATOM:: aten::to
+   +     6.9     13.0 ms  [cpu_op] thread 443 (ATOM:: aten::_to_copy
+   +     6.9     13.0 ms  [cpu_op] thread 443 (ATOM:: aten::copy_
+   +     6.9     13.0 ms  [cuda_runtime] thread 443 (ATOM:: hipMemcpyWithStream
+   +   253.2     68.7 ms  [user_annotation] thread 443 (ATOM:: ATOM::postprocess
+   +   253.5     68.3 ms  [cpu_op] thread 443 (ATOM:: aten::to
+   +   253.5     68.3 ms  [cpu_op] thread 443 (ATOM:: aten::_to_copy
+   +   253.5     68.3 ms  [cpu_op] thread 443 (ATOM:: aten::copy_
+   +   253.5     68.3 ms  [cuda_runtime] thread 443 (ATOM:: hipMemcpyWithStream
+== ATOM::forward tokens=6023 prefill=2 decode=0 host 531.1 ms; first kernel +1.4 ms
+   +     0.3     29.8 ms  [user_annotation] thread 443 (ATOM:: ATOM::prepare_model
+   +    30.2    340.4 ms  [user_annotation] thread 443 (ATOM:: ATOM::run_model
+   +    30.3    340.3 ms  [user_annotation] thread 443 (ATOM:: prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M]
+   +    31.8     74.1 ms  [cpu_op] thread 443 (ATOM:: aiter::kda_attention_with_output
+   +   373.1    156.5 ms  [user_annotation] thread 443 (ATOM:: ATOM::postprocess
+   +   373.4    155.8 ms  [cpu_op] thread 443 (ATOM:: aten::to
+   +   373.4    155.8 ms  [cpu_op] thread 443 (ATOM:: aten::_to_copy
+   +   373.4    155.8 ms  [cpu_op] thread 443 (ATOM:: aten::copy_
+   +   373.4    155.8 ms  [cuda_runtime] thread 443 (ATOM:: hipMemcpyWithStream
+######## 122613 rank 6
+== ATOM::forward tokens=3298 prefill=1 decode=0 host 322.2 ms; first kernel +1.0 ms
+   +     5.1    249.1 ms  [user_annotation] thread 1364 (ATOM: ATOM::run_model
+   +     5.2    249.0 ms  [user_annotation] thread 1364 (ATOM: prefill[bs=1 tok=3298 ctx=182498 nctx=596.4M]
+   +     6.4     14.6 ms  [cpu_op] thread 1364 (ATOM: aiter::kda_attention_with_output
+   +     7.5     12.4 ms  [cpu_op] thread 1364 (ATOM: aten::to
+   +     7.5     12.4 ms  [cpu_op] thread 1364 (ATOM: aten::_to_copy
+   +     7.5     12.4 ms  [cpu_op] thread 1364 (ATOM: aten::copy_
+   +     7.5     12.4 ms  [cuda_runtime] thread 1364 (ATOM: hipMemcpyWithStream
+   +   256.3     65.7 ms  [user_annotation] thread 1364 (ATOM: ATOM::postprocess
+   +   256.6     65.3 ms  [cpu_op] thread 1364 (ATOM: aten::to
+   +   256.6     65.3 ms  [cpu_op] thread 1364 (ATOM: aten::_to_copy
+   +   256.6     65.3 ms  [cpu_op] thread 1364 (ATOM: aten::copy_
+   +   256.6     65.3 ms  [cuda_runtime] thread 1364 (ATOM: hipMemcpyWithStream
+== ATOM::forward tokens=6023 prefill=2 decode=0 host 529.0 ms; first kernel +1.1 ms
+   +     0.1     27.8 ms  [user_annotation] thread 1364 (ATOM: ATOM::prepare_model
+   +    28.0    489.9 ms  [user_annotation] thread 1364 (ATOM: ATOM::run_model
+   +    28.0    489.9 ms  [user_annotation] thread 1364 (ATOM: prefill[bs=2 tok=6023 ctx=[184997, 182498] nctx=1096.8M]
+   +    29.6    139.3 ms  [cpu_op] thread 1364 (ATOM: aiter::kda_attention_with_output
+   +   521.2      7.7 ms  [user_annotation] thread 1364 (ATOM: ATOM::postprocess
+   +   521.6      7.2 ms  [cpu_op] thread 1364 (ATOM: aten::to
+   +   521.6      7.2 ms  [cpu_op] thread 1364 (ATOM: aten::_to_copy
+   +   521.6      7.2 ms  [cpu_op] thread 1364 (ATOM: aten::copy_
+   +   521.6      7.2 ms  [cuda_runtime] thread 1364 (ATOM: hipMemcpyWithStream
+EXIT 0
