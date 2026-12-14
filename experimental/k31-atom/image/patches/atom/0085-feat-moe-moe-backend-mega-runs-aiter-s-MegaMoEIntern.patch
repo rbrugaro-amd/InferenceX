@@ -1,0 +1,1058 @@
+From 87bba7907eec0c186516c94d86b8a32b34b3dfee Mon Sep 17 00:00:00 2001
+From: rbrugaro <rbrugaro@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:12:23 +0000
+Subject: [PATCH 85/92] feat(moe): --moe-backend mega runs aiter's
+ MegaMoEInternode when EP spans nodes (gfx95x MXFP4)
+
+`--moe-backend mega` built MegaMoEV2, which moves rows over xGMI only, so an
+expert-parallel group across nodes (Kimi-K3 DP16 + EP16 on two MI355X nodes)
+had no fused path. aiter's MegaMoEInternode (ROCm/aiter#7297, #8082) is that
+operator for 2/4/8 nodes of 8 gfx95x GPUs; this wires it in:
+
+* selection: the MXFP4 method is MegaInternodeMxfp4MoEMethod when the backend
+  is mega, the arch gfx95x and ep_size > the EP ranks per node;
+* weights: the layer's own parameters are laid out in place as the operator
+  reads them (GEMM1 plain FlyDSL preshuffle, GEMM2 A16W4 preshuffle), no copy;
+* one operator per process, built at init_prepare_finalize (collective, every
+  rank in the same order, before the KV budget and any capture) and bound to
+  each layer's weights per forward (bind_weights); the output is copied out
+  of the operator's shared buffer;
+* capacity = max_num_batched_tokens rounded up to a power of two;
+* the geometry, wires and the tune row aiter selected
+  (AITER_CONFIG_MEGAMOE_INTERNODE) are checked to agree across the EP group;
+* ATOM_MEGA_INTERNODE_COMM_QUANT (fp8 | none) picks its cross-node wire;
+* refusals: fused shared experts, gate/up interleave, padded or biased
+  experts, non-SiLU/SiTUv2 gates, SiTUv2 without the model's betas, TBO, the
+  DP-gather (non-all2all) path, EPLB; no shared-expert side stream.
+
+The operator owns its cco communicator, so this path builds neither MoRI's
+EP all2all manager nor its symmetric heap.
+
+Tests: tests/test_mega_internode.py (host side with a stand-in operator class
+passed as an argument; the weight-layout test runs where aiter imports).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 6e425640f51560fdaa46cf3e5cf202b7d17fbac7)
+---
+ atom/model_engine/model_runner.py             |   5 +
+ .../fused_moe/flydsl_mega_internode.py        | 454 ++++++++++++++++++
+ atom/model_ops/moe.py                         | 133 ++++-
+ atom/utils/envs.py                            |   5 +
+ docs/environment_variables.md                 |   1 +
+ tests/test_mega_internode.py                  | 331 +++++++++++++
+ 6 files changed, 924 insertions(+), 5 deletions(-)
+ create mode 100644 atom/model_ops/fused_moe/flydsl_mega_internode.py
+ create mode 100644 tests/test_mega_internode.py
+
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index da8fc8b54..e1417ed55 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -1591,6 +1591,11 @@ class ModelRunner:
+                 )
+ 
+                 close_mega_transports()
++            from atom.model_ops.fused_moe.flydsl_mega_internode import (
++                close_internode_ops,
++            )
++
++            close_internode_ops()
+         finally:
+             # 1. Destroy distributed env (NCCL + CustomAllreduce + process groups)
+             #    Must happen while ops module is still alive for CustomAllreduce
+diff --git a/atom/model_ops/fused_moe/flydsl_mega_internode.py b/atom/model_ops/fused_moe/flydsl_mega_internode.py
+new file mode 100644
+index 000000000..e7664b14d
+--- /dev/null
++++ b/atom/model_ops/fused_moe/flydsl_mega_internode.py
+@@ -0,0 +1,454 @@
++# SPDX-License-Identifier: Apache-2.0
++"""aiter ``MegaMoEInternode`` for ``--moe-backend mega`` when EP spans nodes.
++
++``MegaMoEInternode`` (``aiter.ops.flydsl.kernels.mega_moe_internode``,
++ROCm/aiter#7297, #8082) is the gfx95x MegaMoE whose expert-parallel group
++spans 2, 4 or 8 nodes of 8 GPUs: dispatch, GEMM1, activation, GEMM2 and
++combine in one persistent kernel, the cross-node legs over mori's cco rails.
++``MegaMoEV2`` (the single-node operator ``--moe-backend mega`` builds
++otherwise) moves rows over xGMI only, so a multi-node EP group selects this
++one instead (``spans_nodes``).
++
++The operator differs from ``MegaMoEV2`` where ATOM meets it:
++
++* Weights. A4W4 / A8W4 take GEMM1 in the plain FlyDSL preshuffle (gate rows
++  then up rows, ``shuffle_weight`` 16x16, ``shuffle_scale``) -- the bytes the
++  standard MXFP4 method writes with gate/up interleave off -- and GEMM2 in the
++  A16W4 preshuffle (``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4``), as
++  aiter's ``test_megamoe_internode.py`` prepares them. The method lays the
++  layer's own parameters out that way in place (``build_internode_weights``);
++  no second copy is kept.
++* One instance per process, shared by every shape-identical MoE layer: the
++  weights are runtime pointer arguments (``bind_weights``), so a CUDA graph
++  captured after a bind keeps that layer's weights. It is built when the
++  first layer's quant method sets up its experts -- every rank, the same
++  order, before the KV budget is measured and before any capture -- because
++  construction is collective (cco unique id broadcast, symmetric window,
++  barrier).
++* Capacity. ``max_tok_per_rank`` is a power of two shared by all ranks; the
++  method asks for the configured ``max_num_batched_tokens`` rounded up to one
++  (``internode_capacity``). Every forward moves the compiled capacity, so a
++  decode server should keep ``--max-num-batched-tokens`` at its decode width.
++* Transport. Its cco communicator is its own; it needs neither MoRI's EP
++  all2all manager nor ``MORI_SHMEM_HEAP_SIZE`` (aiter's docstring), so this
++  path never builds that manager and its symmetric heap.
++* Tuning. aiter selects the stage tiles from its tune table
++  (``AITER_CONFIG_MEGAMOE_INTERNODE`` overrides the CSV). The selected row is
++  checked to be the same on every EP rank before the first forward
++  (``check_settings_agree``): a rank on another table would build a different
++  window layout and hang or corrupt its peers.
++* Output. ``forward`` returns a view of an operator-owned buffer that the next
++  forward overwrites; every layer shares that buffer, so the layer gets a copy.
++* Concurrency. One forward in flight per instance, on one stream, and every
++  CTA resident: no shared-expert side stream next to it, no TBO.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Callable
++
++import torch
++
++from atom.utils import envs
++
++logger = logging.getLogger("atom")
++
++GPUS_PER_NODE = 8
++# Node counts aiter's operator accepts (`MegaMoEInternode._validate_args`).
++SUPPORTED_NODES = (2, 4, 8)
++COMM_QUANTS = ("fp8", "none")
++QUANTS = ("a4w4",)
++
++# key -> operator; one per distinct construction, normally exactly one.
++_OPS: dict[tuple, Any] = {}
++_SETTINGS_AGREED: set[tuple] = set()
++
++
++def spans_nodes(ep_size: int, local_ep_size: int) -> bool:
++    """Whether an EP group of ``ep_size`` ranks, ``local_ep_size`` of them on
++    each node, crosses a node boundary."""
++    return int(local_ep_size) > 0 and int(ep_size) > int(local_ep_size)
++
++
++def internode_capacity(max_num_tokens: int) -> int:
++    """The operator's ``max_tok_per_rank``: a power of two covering
++    ``max_num_tokens``. Every rank derives it from the same config."""
++    rows = max(int(max_num_tokens), 1)
++    return 1 << (rows - 1).bit_length()
++
++
++def check_internode_layout(
++    *,
++    ep_size: int,
++    local_ep_size: int,
++    num_experts: int,
++    topk: int,
++    num_fused_shared_experts: int,
++    gate_up_interleave: bool,
++    hidden_pad: int,
++    intermediate_pad: int,
++    has_bias: bool,
++    activation_name: str,
++) -> None:
++    """Refuse a layer the operator cannot run, before anything is allocated.
++
++    The same answer on every rank (config only), so no rank raises alone."""
++    if local_ep_size != GPUS_PER_NODE or ep_size % GPUS_PER_NODE:
++        raise ValueError(
++            "MegaMoEInternode runs 8 EP ranks per node; got "
++            f"ep_size={ep_size}, {local_ep_size} per node"
++        )
++    if ep_size // GPUS_PER_NODE not in SUPPORTED_NODES:
++        raise ValueError(
++            f"MegaMoEInternode spans {SUPPORTED_NODES} nodes; got "
++            f"{ep_size // GPUS_PER_NODE}"
++        )
++    if num_experts % ep_size:
++        raise ValueError(
++            f"{num_experts} routed experts do not split over {ep_size} EP ranks"
++        )
++    if not 1 <= topk <= 16:
++        raise ValueError(f"MegaMoEInternode routes top-1..16, got top-{topk}")
++    if num_fused_shared_experts:
++        raise ValueError(
++            "MegaMoEInternode routes the routed experts only; this layer fuses "
++            f"{num_fused_shared_experts} shared expert(s) into the dispatch"
++        )
++    if gate_up_interleave:
++        raise ValueError(
++            "MegaMoEInternode reads GEMM1 with gate rows before up rows; unset "
++            "ATOM_MOE_GU_ITLV (and MXFP8 activations, which force it)"
++        )
++    if hidden_pad or intermediate_pad:
++        raise ValueError(
++            "MegaMoEInternode takes unpadded expert weights; got "
++            f"hidden_pad={hidden_pad}, intermediate_pad={intermediate_pad}"
++        )
++    if has_bias:
++        raise ValueError("MegaMoEInternode has no expert bias")
++    if activation_name not in ("silu", "situv2"):
++        raise ValueError(
++            f"MegaMoEInternode runs SiLU or SiTUv2 gates, got {activation_name}"
++        )
++
++
++def activation_name(activation: Any) -> str:
++    """aiter's ``ActivationType`` as the operator's ``act`` string."""
++    name = str(getattr(activation, "name", activation)).lower()
++    return name.rsplit(".", 1)[-1]
++
++
++def situ_betas(act: str, beta: Any, linear_beta: Any) -> tuple[float, float]:
++    """The SiTUv2 coefficients as the floats the operator takes. A SiTUv2
++    model must give both (Kimi-K3: ``activation_situ_beta`` /
++    ``activation_situ_linear_beta``); the operator's 1.0 default would change
++    the activation silently. SiLU ignores them."""
++    if act != "situv2":
++        return 1.0, 1.0
++    if beta is None or linear_beta is None:
++        raise ValueError(
++            "a SiTUv2 MoE needs activation_situ_beta and "
++            "activation_situ_linear_beta from the model config"
++        )
++    return _as_float(beta), _as_float(linear_beta)
++
++
++def _as_float(value: Any) -> float:
++    if isinstance(value, torch.Tensor):
++        if value.numel() != 1:
++            raise ValueError("MegaMoEInternode takes one SiTUv2 beta per model")
++        return float(value.reshape(()).item())
++    return float(value)
++
++
++def build_internode_weights(layer: torch.nn.Module) -> None:
++    """Lay the layer's raw (checkpoint-order) MXFP4 experts out as the
++    operator reads them, in place.
++
++    w13 [E, 2*inter, hidden/2] + e8m0 [E, 2*inter, hidden/32]: the plain FlyDSL
++    preshuffle (gate rows, then up rows). w2 [E, hidden, inter/2] + e8m0
++    [E, hidden, inter/32]: the A16W4 preshuffle. Mirrors aiter's
++    ``op_tests/multigpu_tests/test_megamoe_internode.py`` ``prepare_weights``."""
++    from aiter.ops.shuffle import (
++        shuffle_scale,
++        shuffle_scale_a16w4,
++        shuffle_weight,
++        shuffle_weight_a16w4,
++    )
++
++    w13 = layer.w13_weight.data
++    experts = int(w13.shape[0])
++    if experts != int(layer.local_num_experts):
++        raise RuntimeError(
++            "MegaMoEInternode weights must hold exactly this rank's routed "
++            f"experts: weights={experts}, local={layer.local_num_experts}"
++        )
++    layer.w13_weight.data = shuffle_weight(w13, layout=(16, 16)).contiguous()
++    s13 = layer.w13_weight_scale.data
++    s13 = s13.reshape(-1, s13.shape[-1])
++    layer.w13_weight_scale.data = shuffle_scale(s13).contiguous()
++
++    w2 = layer.w2_weight.data
++    layer.w2_weight.data = shuffle_weight_a16w4(w2, 16, False).contiguous()
++    s2 = layer.w2_weight_scale.data
++    s2 = s2.reshape(-1, s2.shape[-1])
++    layer.w2_weight_scale.data = shuffle_scale_a16w4(s2, experts, False).contiguous()
++    layer.w13_weight.is_shuffled = True
++    layer.w2_weight.is_shuffled = True
++
++
++def _operator_class():
++    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
++
++    return MegaMoEInternode
++
++
++def operator_settings(op: Any) -> tuple:
++    """What a rank's operator was built with that its peers must share:
++    geometry, capacity, wires, and the tune row its environment selected."""
++    s2 = getattr(op, "_s2_tuned", None) or {}
++    return (
++        op.world_size,
++        op.model_dim,
++        op.inter_dim,
++        op.experts,
++        op.topk,
++        op.quant,
++        op.mtpr,
++        op.comm_quant,
++        op.act,
++        op.situ_beta,
++        op.situ_linear_beta,
++        tuple(sorted((getattr(op, "_s1_tile", None) or {}).items())),
++        tuple(sorted((str(k), str(v)) for k, v in s2.items())),
++        getattr(op, "buffer_layout", None),
++    )
++
++
++def check_settings_agree(
++    op: Any, gather: Callable[[Any], list], key: tuple | None = None
++) -> None:
++    """Refuse an EP group whose ranks built different operators.
++
++    Collective over the EP group (``gather`` is its all_gather_object), once
++    per operator, right after construction and before any forward."""
++    settings = operator_settings(op)
++    if key is not None and key in _SETTINGS_AGREED:
++        return
++    gathered = gather(settings)
++    if any(s != gathered[0] for s in gathered):
++        differing = [i for i, s in enumerate(gathered) if s != gathered[0]]
++        raise RuntimeError(
++            "MegaMoEInternode was built differently across EP ranks (tune table "
++            "via AITER_CONFIG_MEGAMOE_INTERNODE, ATOM_MEGA_INTERNODE_COMM_QUANT, "
++            f"or max_num_batched_tokens); ranks {differing} differ from rank 0: "
++            f"{gathered[differing[0]]} vs {gathered[0]}"
++        )
++    if key is not None:
++        _SETTINGS_AGREED.add(key)
++
++
++def _gather_over_ep_group(value: Any) -> list:
++    import torch.distributed as dist
++    from aiter.dist.parallel_state import get_ep_group
++
++    ep = get_ep_group()
++    gathered = [None] * ep.world_size
++    dist.all_gather_object(gathered, value, group=ep.cpu_group)
++    return gathered
++
++
++def get_or_build_internode_op(
++    *,
++    rank: int,
++    world_size: int,
++    model_dim: int,
++    inter_dim: int,
++    experts: int,
++    topk: int,
++    mtpr: int,
++    act: str,
++    situ_beta: float,
++    situ_linear_beta: float,
++    w1: torch.Tensor,
++    w1_scale: torch.Tensor,
++    w2: torch.Tensor,
++    w2_scale: torch.Tensor,
++    quant: str = "a4w4",
++    comm_quant: str | None = None,
++    operator_cls: Callable[..., Any] | None = None,
++    gather: Callable[[Any], list] | None = None,
++) -> Any:
++    """The process's operator for this geometry, built on first use.
++
++    ``operator_cls`` / ``gather`` default to aiter's operator and the EP
++    group's all_gather_object; tests pass their own."""
++    comm_quant = comm_quant or envs.ATOM_MEGA_INTERNODE_COMM_QUANT
++    if comm_quant not in COMM_QUANTS:
++        raise ValueError(
++            f"ATOM_MEGA_INTERNODE_COMM_QUANT must be one of {COMM_QUANTS}, "
++            f"got {comm_quant!r}"
++        )
++    if quant not in QUANTS:
++        raise ValueError(f"MegaMoEInternode is wired for {QUANTS}, got {quant!r}")
++    key = (
++        rank,
++        world_size,
++        model_dim,
++        inter_dim,
++        experts,
++        topk,
++        quant,
++        mtpr,
++        act,
++        situ_beta,
++        situ_linear_beta,
++        comm_quant,
++    )
++    op = _OPS.get(key)
++    if op is not None:
++        return op
++    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
++        raise RuntimeError(
++            "MegaMoEInternode must be built before graph capture: its "
++            "construction is collective and allocates a symmetric window"
++        )
++    cls = operator_cls or _operator_class()
++    free_before = _free_bytes()
++    with torch.inference_mode(False), torch.no_grad():
++        op = cls(
++            rank=rank,
++            world_size=world_size,
++            model_dim=model_dim,
++            inter_dim=inter_dim,
++            experts=experts,
++            topk=topk,
++            quant=quant,
++            w1=w1,
++            w1_scale=w1_scale,
++            w2=w2,
++            w2_scale=w2_scale,
++            max_tok_per_rank=mtpr,
++            act=act,
++            situ_beta=situ_beta,
++            situ_linear_beta=situ_linear_beta,
++            comm_quant=comm_quant,
++            gpus_per_node=GPUS_PER_NODE,
++        )
++    check_settings_agree(op, gather or _gather_over_ep_group, key)
++    _OPS[key] = op
++    free_after = _free_bytes()
++    if rank == 0:
++        s1 = getattr(op, "_s1_tile", None) or {}
++        logger.info(
++            "[MEGA-INTERNODE] built: ep=%d experts/rank=%d hidden=%d inter=%d "
++            "top-%d quant=%s comm_quant=%s act=%s betas=(%s, %s) "
++            "max_tok_per_rank=%d stage1=%s stage2=%s kernel=%s device_bytes=%s",
++            world_size,
++            experts // world_size,
++            model_dim,
++            inter_dim,
++            topk,
++            quant,
++            comm_quant,
++            act,
++            situ_beta,
++            situ_linear_beta,
++            mtpr,
++            dict(s1),
++            dict(getattr(op, "_s2_tuned", None) or {}),
++            getattr(op, "stage1_kernel_name", None),
++            (
++                None
++                if free_before is None or free_after is None
++                else free_before - free_after
++            ),
++        )
++    return op
++
++
++def _free_bytes() -> int | None:
++    if not torch.cuda.is_available():
++        return None
++    try:
++        return int(torch.cuda.mem_get_info()[0])
++    except RuntimeError:
++        return None
++
++
++def close_internode_ops() -> None:
++    """Close every operator this process built (collective, as building was).
++    Every close is attempted; the first error is raised after all ran."""
++    ops = list(_OPS.values())
++    _OPS.clear()
++    _SETTINGS_AGREED.clear()
++    error = None
++    for op in reversed(ops):
++        try:
++            op.close()
++        except Exception as exc:  # noqa: BLE001 - re-raised below
++            logger.exception("MegaMoEInternode close failed")
++            error = error or exc
++    if error is not None:
++        raise error
++
++
++class MegaInternodeFusedExperts:
++    """``MegaMoEInternode`` as the whole-pipeline ``fused_experts`` backend.
++
++    Reached by duck typing from ``Mxfp4MoEMethod.apply``'s
++    ``self.fused_experts(...)`` tail, like ``MegaFusedExperts``; not an
++    ``nn.Module`` (it holds the layer, which would otherwise become a
++    submodule cycle)."""
++
++    def __init__(self, layer: torch.nn.Module, op: Any) -> None:
++        self._layer = layer
++        self._op = op
++
++    @property
++    def op(self) -> Any:
++        return self._op
++
++    def __call__(
++        self,
++        *,
++        hidden_states: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++        w1: torch.Tensor | None = None,
++        w2: torch.Tensor | None = None,
++        w1_scale: torch.Tensor | None = None,
++        w2_scale: torch.Tensor | None = None,
++        apply_router_weight_on_input: bool = False,
++        x_scale: torch.Tensor | None = None,
++        **_ignored,
++    ) -> torch.Tensor:
++        if apply_router_weight_on_input:
++            raise NotImplementedError(
++                "MegaMoEInternode weights routes after GEMM2 only"
++            )
++        if x_scale is not None:
++            raise ValueError("MegaMoEInternode quantizes bf16 rows itself")
++        layer = self._layer
++        if int(topk_ids.shape[1]) != int(self._op.topk):
++            raise ValueError(
++                f"routing gives top-{topk_ids.shape[1]}, the operator was built "
++                f"for top-{self._op.topk}"
++            )
++        # The layer's own parameters, in the operator's layout since loading.
++        self._op.bind_weights(
++            w1 if w1 is not None else layer.w13_weight,
++            w1_scale if w1_scale is not None else layer.w13_weight_scale,
++            w2 if w2 is not None else layer.w2_weight,
++            w2_scale if w2_scale is not None else layer.w2_weight_scale,
++        )
++        with torch.inference_mode(False), torch.no_grad():
++            out = self._op.forward(
++                hidden_states.contiguous(),
++                topk_weights.to(torch.float32).contiguous(),
++                topk_ids.to(torch.int32).contiguous(),
++                mask_invalid_slots=True,
++            )
++        # The operator's output buffer is shared by every layer it serves.
++        return out.clone()
+diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
+index aa8fd428f..f2164d5d5 100644
+--- a/atom/model_ops/moe.py
++++ b/atom/model_ops/moe.py
+@@ -2942,10 +2942,132 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
+         return views
+ 
+ 
+-def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
++class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
++    """MXFP4 MoE on aiter's ``MegaMoEInternode``: ``--moe-backend mega`` with
++    an expert-parallel group that spans nodes on gfx95x (see
++    ``flydsl_mega_internode``). The layer's own expert parameters are laid
++    out as the operator reads them; one operator serves every layer."""
++
++    @staticmethod
++    def mega_quant(moe: FusedMoEConfig | None = None) -> str:
++        # MegaMoEInternode runs MXFP4 activations only (gfx95x a4w4); the
++        # ATOM_MEGA_MOE_QUANT choice of the xGMI MegaMoEV2 does not apply.
++        return "a4w4"
++
++    @classmethod
++    def shared_stream_allowed(
++        cls, moe: FusedMoEConfig, layer: torch.nn.Module, *, model_dim, inter_dim
++    ) -> bool:
++        # One persistent kernel with every CTA resident, waiting on its peers:
++        # a shared-expert kernel holding CUs next to it would stall the group.
++        return False
++
++    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
++        # No MegaMoEV2 protocol slots: the internode operator keeps none.
++        Mxfp4MoEMethod.create_weights(self, layer, *args, **kwargs)
++
++    def _process_weight_layout_after_loading(self, layer) -> None:
++        from atom.model_ops.fused_moe.flydsl_mega_internode import (
++            activation_name,
++            build_internode_weights,
++            check_internode_layout,
++        )
++
++        pc = self.moe.moe_parallel_config
++        if not pc.use_all2all_kernels:
++            # Otherwise the DP gather would hand the operator every rank's rows.
++            raise ValueError(
++                "MegaMoEInternode takes each rank's own rows: it needs the "
++                "all2all MoE path (mori importable, --all2all-backend not "
++                "'none', ATOM_DISABLE_MORI_EP unset)"
++            )
++        check_internode_layout(
++            ep_size=pc.ep_size,
++            local_ep_size=pc.local_ep_size,
++            num_experts=layer.global_num_experts,
++            topk=layer.top_k,
++            num_fused_shared_experts=layer.num_fused_shared_experts,
++            gate_up_interleave=self.is_guinterleave,
++            hidden_pad=self.hidden_pad or 0,
++            intermediate_pad=self.intermediate_pad or 0,
++            has_bias=layer.w13_bias is not None or layer.w2_bias is not None,
++            activation_name=activation_name(layer.activation),
++        )
++        build_internode_weights(layer)
++        logger.info("Prepared MegaMoEInternode weights for fused MoE layer")
++
++    def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
++        # The operator reads the layer's parameters themselves.
++        return {}
++
++    def init_prepare_finalize(self, layer: torch.nn.Module):
++        from aiter.dist.parallel_state import get_ep_group
++
++        from atom.model_ops.fused_moe.flydsl_mega_internode import (
++            MegaInternodeFusedExperts,
++            activation_name,
++            get_or_build_internode_op,
++            internode_capacity,
++            situ_betas,
++        )
++        from atom.utils.tbo.ubatching import tbo_enabled
++
++        if tbo_enabled():
++            raise NotImplementedError(
++                "MegaMoEInternode runs one forward at a time per operator; "
++                "two-batch overlap is not supported with it"
++            )
++        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
++        ep = get_ep_group()
++        act = activation_name(layer.activation)
++        beta, linear_beta = situ_betas(
++            act,
++            getattr(layer, "activation_situ_beta", None),
++            getattr(layer, "activation_situ_linear_beta", None),
++        )
++        op = get_or_build_internode_op(
++            rank=ep.rank_in_group,
++            world_size=ep.world_size,
++            model_dim=self.hidden_size,
++            inter_dim=self.intermediate_size,
++            experts=layer.global_num_experts,
++            topk=layer.top_k,
++            mtpr=internode_capacity(self.moe.max_num_tokens),
++            act=act,
++            situ_beta=beta,
++            situ_linear_beta=linear_beta,
++            w1=layer.w13_weight,
++            w1_scale=layer.w13_weight_scale,
++            w2=layer.w2_weight,
++            w2_scale=layer.w2_weight_scale,
++            quant=self.mega_quant(self.moe),
++        )
++        self.fused_experts = MegaInternodeFusedExperts(layer, op)
++        # The operator quantizes the bf16 rows itself.
++        self.routed_rows_wire = None
++
++    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
++        raise NotImplementedError("EPLB is not wired for MegaMoEInternode")
++
++
++def _mega_spans_nodes(moe: FusedMoEConfig | None) -> bool:
++    """Whether ``moe``'s expert-parallel group crosses nodes on gfx95x, where
++    ``--moe-backend mega`` builds ``MegaMoEInternode`` instead of the
++    xGMI-only ``MegaMoEV2``."""
++    from atom.model_ops.fused_moe.flydsl_mega_internode import spans_nodes
++
++    pc = getattr(moe, "moe_parallel_config", None)
++    if pc is None or not pc.use_ep:
++        return False
++    return get_gfx().startswith("gfx95") and spans_nodes(pc.ep_size, pc.local_ep_size)
++
++
++def _mxfp4_moe_method_cls(moe: FusedMoEConfig | None = None) -> type[Mxfp4MoEMethod]:
+     # Without EP, `mega` runs SP / TP MegaMoE over the native weights instead.
+     config = get_current_atom_config()
+     if config.moe_backend == "mega" and config.enable_expert_parallel:
++        if _mega_spans_nodes(moe):
++            return MegaInternodeMxfp4MoEMethod
+         return MegaMxfp4MoEMethod
+     return Mxfp4MoEMethod
+ 
+@@ -2953,7 +3075,7 @@ def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:
+ def _make_mxfp4_moe_method(
+     quant_config: LayerQuantConfig, moe: FusedMoEConfig
+ ) -> Mxfp4MoEMethod:
+-    return _mxfp4_moe_method_cls()(quant_config, moe)
++    return _mxfp4_moe_method_cls(moe)(quant_config, moe)
+ 
+ 
+ # Refer to CompressedTensorsW8A8Fp8MoEMethod in vllm
+@@ -4230,8 +4352,9 @@ class FusedMoE(torch.nn.Module):
+         A model asks after it set the experts' ``swiglu_limit``, which decides
+         whether MegaMoE fuses them. Experts that quantize online into the Mega
+         method answer by it, not by the source method they hold until then."""
+-        if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
+-            return MegaMxfp4MoEMethod.shared_stream_allowed(
++        online_cls = self._online_quant_method_cls()
++        if isinstance(online_cls, type) and issubclass(online_cls, MegaMxfp4MoEMethod):
++            return online_cls.shared_stream_allowed(
+                 self.moe_config,
+                 self,
+                 model_dim=self.hidden_size,
+@@ -4251,7 +4374,7 @@ class FusedMoE(torch.nn.Module):
+             self.layer_quant_config.quant_type, self.params_dtype, online_quant_config
+         ):
+             return None
+-        return _mxfp4_moe_method_cls()
++        return _mxfp4_moe_method_cls(self.moe_config)
+ 
+     @property
+     def shared_expert_weight(self) -> float:
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 0a6ef9e96..4e9c491be 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -649,6 +649,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
+     .strip()
+     .lower(),
++    # Cross-node wire of MegaMoEInternode's node partials (`--moe-backend mega`
++    # with an EP group across nodes): fp8 (1x32 E8M0) or none (bf16).
++    "ATOM_MEGA_INTERNODE_COMM_QUANT": lambda: os.getenv(
++        "ATOM_MEGA_INTERNODE_COMM_QUANT", "fp8"
++    ).lower(),
+     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
+     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
+     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index c3d39af8a..d135700f4 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -331,6 +331,7 @@ combine knob as a quality/throughput tradeoff.
+ | **ATOM_MEGA_DECODE_COMBINE_QUANT** | bool | 0 (false) | Decode steps also combine on `ATOM_MEGA_COMBINE_WIRE` (e.g. `fp4`) instead of bf16. No effect when `ATOM_MEGA_COMBINE_WIRE=bf16`, or on decode steps run by the Triton experts, whose combine is bf16 only. |
+ | **ATOM_MEGA_DECODE_MTPR** | int | 128 | Capacity (rows per rank) of the small MegaMoEV2 instance that DP-unified decode / verify / draft passes reuse (`ATOM_MEGA_DECODE_FAST_PATH=1`); one of 128, 256, 512, 1024. A pass with more rows falls back to the instance sized for `max_num_batched_tokens`. Size it to cover the DP-padded decode graphs (`running_bs * (num_speculative_tokens + 1)` rows); above 128 the instance stays on aiter's fixed-slot path only if `AITER_MEGA_FIXED_SLOT_MAX_MTPR` admits it (511 / 1023 / 2047), otherwise it runs compact. |
+ | **ATOM_MEGA_MOE_QUANT** | str | `auto` | Activation x weight format of the MegaMoE (`--moe-backend mega`) routed experts on the non-SP path: `a8w4` (MXFP8 activations), `a4w4` (MXFP4 activations) or `auto`, the checkpoint's declared expert activation quant: `a4w4` where it declares MXFP4 activations (MiniMax-M3.1), else `a8w4`. An explicit `a8w4` / `a4w4` overrides the checkpoint. The MXFP4 expert weights and their MegaMoE layout are the same for every value; only the activations MegaMoE quantizes in its dispatch change, so `a4w4` roughly halves the dispatch bytes and runs GEMM1 as FP4 x FP4. GEMM2's input stays MXFP8 on AITER's fused small- and large-input routes; only the staged route runs GEMM2 on MXFP4. It also selects which fused routes AITER reports for the layout (`fused_layout_supported`). Read at model build; any other value fails there. It covers only the steps MegaMoE runs. DeepSeek-V4.1 mono decode steps that the mono MoE serves keep A8W4: the mono K2b MoE binds A8W4 (MXFP8 activations) only. Wider mono steps run their MoE on MegaMoE (`experts_mega`) and follow this variable. Each process reads its own environment, so it must be set the same on every rank/node: EP ranks built with different activation formats cannot exchange tokens. Validate accuracy for the model before serving with `a4w4`. Under Ulysses SP (`-sp > 1`) the experts run SP MegaMoE, which does not read this variable: a value other than `auto` is ignored there (not validated either) and logged once as a warning when SP MegaMoE is set up. |
++| **ATOM_MEGA_INTERNODE_COMM_QUANT** | str | `fp8` | `--moe-backend mega` with an expert-parallel group across nodes (gfx95x) runs aiter's `MegaMoEInternode`; this is its `comm_quant`: `fp8` quantizes the node partials to FP8 with 1x32 E8M0 scales (only the remote partial crosses the rail), `none` keeps them BF16. Must be the same on every rank (checked at startup, with the tune row aiter selected; `AITER_CONFIG_MEGAMOE_INTERNODE` points aiter at another tune table). |
+ | **ATOM_MORI_COMBINE_QUANT** | str | `none` | Combine-side codec passed into the MoRI config. `none` returns bf16; `fp8_blockwise` selects `EpCombineIntraNodeKernel_*_fp8bwq_*`; MoRI also accepts `fp8_direct_cast`. |
+ | **ATOM_MORI_V1_LL** | bool | 0 (false) | With `--all2all-backend low-latency`, run MoRI as vLLM's `mori_low_latency` does. Across nodes it uses `InterNodeV1LL`, launched at the geometry its handle was built with (no per-call block/warp override); aiter sizes that from `MORI_EP_BLOCK_NUM`, `MORI_EP_RDMA_BLOCK_NUM` and `MORI_EP_WARP_PER_BLOCK`, and vLLM uses 64 / 32 / 8 on gfx950. Within a node it uses the `IntraNode` kernel, as high-throughput does. Off keeps aiter's mapping, which picks `AsyncLL` within a node. |
+ 
+diff --git a/tests/test_mega_internode.py b/tests/test_mega_internode.py
+new file mode 100644
+index 000000000..d9c76f810
+--- /dev/null
++++ b/tests/test_mega_internode.py
+@@ -0,0 +1,331 @@
++# SPDX-License-Identifier: MIT
++"""`--moe-backend mega` across nodes: ATOM's side of aiter's MegaMoEInternode.
++
++Host-side only: the operator class and the EP all_gather are passed in, so
++these tests run without AITER and claim nothing about the kernel, the cco
++transport or graph replay. The weight-layout test runs where AITER imports.
++"""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from atom.model_ops.fused_moe import flydsl_mega_internode as mi
++
++
++@pytest.fixture(autouse=True)
++def _fresh_cache():
++    mi._OPS.clear()
++    mi._SETTINGS_AGREED.clear()
++    yield
++    mi._OPS.clear()
++    mi._SETTINGS_AGREED.clear()
++
++
++class FakeOperator:
++    """Records what ATOM hands the operator; forward returns the shared
++    output buffer the real operator returns (overwritten by the next call)."""
++
++    built = 0
++
++    def __init__(self, **kwargs):
++        FakeOperator.built += 1
++        self.kwargs = kwargs
++        self.world_size = kwargs["world_size"]
++        self.model_dim = kwargs["model_dim"]
++        self.inter_dim = kwargs["inter_dim"]
++        self.experts = kwargs["experts"]
++        self.topk = kwargs["topk"]
++        self.quant = kwargs["quant"]
++        self.mtpr = kwargs["max_tok_per_rank"]
++        self.comm_quant = kwargs["comm_quant"]
++        self.act = kwargs["act"]
++        self.situ_beta = kwargs["situ_beta"]
++        self.situ_linear_beta = kwargs["situ_linear_beta"]
++        self._s1_tile = {"split_local": True, "tile_group": 2}
++        self._s2_tuned = {"gemm2_bm": 64}
++        self.buffer_layout = "legacy"
++        self.bound = []
++        self.closed = False
++        self._output = torch.zeros(self.mtpr, self.model_dim)
++
++    def bind_weights(self, w1, w1_scale, w2, w2_scale):
++        self.bound.append((w1, w1_scale, w2, w2_scale))
++
++    def forward(self, x, wts, ids, *, mask_invalid_slots=None):
++        assert mask_invalid_slots is True
++        assert wts.dtype == torch.float32 and ids.dtype == torch.int32
++        rows = x.shape[0]
++        self._output[:rows] = x * float(len(self.bound))
++        return self._output[:rows]
++
++    def close(self):
++        self.closed = True
++
++
++def _build(gather=None, **overrides):
++    w = torch.zeros(4, dtype=torch.uint8)
++    args = dict(
++        rank=0,
++        world_size=16,
++        model_dim=3584,
++        inter_dim=3072,
++        experts=896,
++        topk=16,
++        mtpr=256,
++        act="situv2",
++        situ_beta=4.0,
++        situ_linear_beta=25.0,
++        w1=w,
++        w1_scale=w,
++        w2=w,
++        w2_scale=w,
++        comm_quant="fp8",
++        operator_cls=FakeOperator,
++        gather=gather or (lambda value: [value] * 16),
++    )
++    args.update(overrides)
++    return mi.get_or_build_internode_op(**args)
++
++
++@pytest.mark.parametrize(
++    "ep, local, spans",
++    [(16, 8, True), (32, 8, True), (8, 8, False), (8, 4, True), (1, 1, False)],
++)
++def test_spans_nodes(ep, local, spans):
++    assert mi.spans_nodes(ep, local) is spans
++
++
++@pytest.mark.parametrize(
++    "tokens, capacity", [(1, 1), (200, 256), (256, 256), (257, 512), (0, 1)]
++)
++def test_capacity_is_the_power_of_two_covering_the_batch(tokens, capacity):
++    assert mi.internode_capacity(tokens) == capacity
++
++
++def _layout(**overrides):
++    args = dict(
++        ep_size=16,
++        local_ep_size=8,
++        num_experts=896,
++        topk=16,
++        num_fused_shared_experts=0,
++        gate_up_interleave=False,
++        hidden_pad=0,
++        intermediate_pad=0,
++        has_bias=False,
++        activation_name="situv2",
++    )
++    args.update(overrides)
++    mi.check_internode_layout(**args)
++
++
++def test_kimi_k3_ep16_layout_is_accepted():
++    _layout()
++
++
++@pytest.mark.parametrize(
++    "overrides, match",
++    [
++        ({"local_ep_size": 4, "ep_size": 8}, "8 EP ranks per node"),
++        ({"ep_size": 48}, "spans"),
++        ({"num_experts": 900}, "do not split"),
++        ({"num_fused_shared_experts": 1}, "shared expert"),
++        ({"gate_up_interleave": True}, "ATOM_MOE_GU_ITLV"),
++        ({"hidden_pad": 256}, "unpadded"),
++        ({"has_bias": True}, "bias"),
++        ({"activation_name": "gelu"}, "SiLU or SiTUv2"),
++        ({"topk": 17}, "top-1..16"),
++    ],
++)
++def test_layouts_the_operator_cannot_run_are_refused(overrides, match):
++    with pytest.raises(ValueError, match=match):
++        _layout(**overrides)
++
++
++def test_activation_names_follow_aiter_enum_names():
++    assert mi.activation_name(SimpleNamespace(name="Situv2")) == "situv2"
++    assert mi.activation_name(SimpleNamespace(name="Silu")) == "silu"
++    assert mi.activation_name("ActivationType.Silu") == "silu"
++
++
++def test_situv2_needs_the_model_betas():
++    assert mi.situ_betas("situv2", 4.0, torch.tensor([25.0])) == (4.0, 25.0)
++    assert mi.situ_betas("silu", None, None) == (1.0, 1.0)
++    with pytest.raises(ValueError, match="activation_situ_beta"):
++        mi.situ_betas("situv2", None, 25.0)
++
++
++def test_one_operator_per_geometry_built_once():
++    FakeOperator.built = 0
++    first = _build()
++    second = _build(w1=torch.ones(4, dtype=torch.uint8))
++    assert first is second and FakeOperator.built == 1
++    assert first.kwargs["max_tok_per_rank"] == 256
++    assert first.kwargs["gpus_per_node"] == 8
++    assert (first.situ_beta, first.situ_linear_beta) == (4.0, 25.0)
++    assert _build(mtpr=512) is not first
++
++
++def test_comm_quant_comes_from_the_environment(monkeypatch):
++    monkeypatch.setenv("ATOM_MEGA_INTERNODE_COMM_QUANT", "none")
++    assert _build(comm_quant=None).comm_quant == "none"
++    monkeypatch.setenv("ATOM_MEGA_INTERNODE_COMM_QUANT", "fp4")
++    with pytest.raises(ValueError, match="ATOM_MEGA_INTERNODE_COMM_QUANT"):
++        _build(comm_quant=None, mtpr=512)
++
++
++def test_ranks_on_different_tune_rows_are_refused():
++    def gather(value):
++        other = list(value)
++        # Rank 9 read another tune table: its Stage-1 row differs.
++        other[11] = tuple(sorted({"split_local": False, "tile_group": 2}.items()))
++        return [value] * 9 + [tuple(other)] + [value] * 6
++
++    with pytest.raises(RuntimeError, match=r"ranks \[9\]"):
++        _build(gather=gather)
++    assert not mi._OPS, "a refused operator must not be cached"
++
++
++def test_agreement_is_checked_once_per_operator():
++    calls = []
++
++    def gather(value):
++        calls.append(value)
++        return [value] * 16
++
++    _build(gather=gather)
++    _build(gather=gather)
++    assert len(calls) == 1
++
++
++def test_fused_experts_bind_the_layers_own_weights_and_copy_the_output():
++    op = _build()
++    layers = [
++        SimpleNamespace(
++            w13_weight=torch.full((2,), i, dtype=torch.uint8),
++            w13_weight_scale=torch.full((2,), 10 + i, dtype=torch.uint8),
++            w2_weight=torch.full((2,), 20 + i, dtype=torch.uint8),
++            w2_weight_scale=torch.full((2,), 30 + i, dtype=torch.uint8),
++        )
++        for i in range(2)
++    ]
++    x = torch.ones(3, 3584)
++    weights = torch.rand(3, 16, dtype=torch.float64)
++    ids = torch.randint(0, 896, (3, 16), dtype=torch.int64)
++    outs = []
++    for layer in layers:
++        experts = mi.MegaInternodeFusedExperts(layer, op)
++        outs.append(
++            experts(hidden_states=x, topk_weights=weights, topk_ids=ids)
++        )
++    # Each call bound that layer's parameters, in w1, w1_scale, w2, w2_scale order.
++    assert [b[0][0].item() for b in op.bound] == [0, 1]
++    assert [b[3][0].item() for b in op.bound] == [30, 31]
++    # The first layer's result survives the second forward into the shared buffer.
++    assert outs[0][0, 0].item() == 1.0 and outs[1][0, 0].item() == 2.0
++
++
++def test_fused_experts_refuse_what_the_operator_cannot_do():
++    op = _build()
++    experts = mi.MegaInternodeFusedExperts(SimpleNamespace(), op)
++    x = torch.ones(1, 3584)
++    with pytest.raises(ValueError, match="top-8"):
++        experts(
++            hidden_states=x,
++            topk_weights=torch.ones(1, 8),
++            topk_ids=torch.zeros(1, 8, dtype=torch.int32),
++        )
++    with pytest.raises(NotImplementedError):
++        experts(
++            hidden_states=x,
++            topk_weights=torch.ones(1, 16),
++            topk_ids=torch.zeros(1, 16, dtype=torch.int32),
++            apply_router_weight_on_input=True,
++        )
++
++
++def test_close_closes_every_operator_and_forgets_them():
++    a = _build()
++    b = _build(mtpr=512)
++    mi.close_internode_ops()
++    assert a.closed and b.closed and not mi._OPS
++
++
++def test_weights_match_the_standard_gemm1_layout_and_a16w4_gemm2():
++    shuffle = pytest.importorskip("aiter.ops.shuffle")
++    experts, inter, hidden = 2, 256, 512
++    gen = torch.Generator().manual_seed(0)
++    raw = {
++        "w13_weight": torch.randint(
++            0, 255, (experts, 2 * inter, hidden // 2), dtype=torch.uint8, generator=gen
++        ),
++        "w13_weight_scale": torch.randint(
++            100, 130, (experts, 2 * inter, hidden // 32), dtype=torch.uint8, generator=gen
++        ),
++        "w2_weight": torch.randint(
++            0, 255, (experts, hidden, inter // 2), dtype=torch.uint8, generator=gen
++        ),
++        "w2_weight_scale": torch.randint(
++            100, 130, (experts, hidden, inter // 32), dtype=torch.uint8, generator=gen
++        ),
++    }
++    layer = SimpleNamespace(
++        local_num_experts=experts,
++        **{k: torch.nn.Parameter(v.clone(), requires_grad=False) for k, v in raw.items()},
++    )
++    mi.build_internode_weights(layer)
++    # GEMM1: what the standard MXFP4 method writes with gate/up interleave off.
++    assert torch.equal(
++        layer.w13_weight.data,
++        shuffle.moe_shuffle_weight(
++            raw["w13_weight"], experts, is_guinterleave=False, gate_up=True
++        ),
++    )
++    assert torch.equal(
++        layer.w13_weight_scale.data,
++        shuffle.moe_shuffle_scale(
++            raw["w13_weight_scale"].reshape(-1, hidden // 32),
++            experts,
++            is_guinterleave=False,
++            gate_up=True,
++        ),
++    )
++    # GEMM2: the A16W4 preshuffle aiter's internode test feeds the operator.
++    assert torch.equal(
++        layer.w2_weight.data, shuffle.shuffle_weight_a16w4(raw["w2_weight"], 16, False)
++    )
++    assert torch.equal(
++        layer.w2_weight_scale.data,
++        shuffle.shuffle_scale_a16w4(
++            raw["w2_weight_scale"].reshape(-1, inter // 32), experts, False
++        ),
++    )
++
++
++def test_mega_selects_the_internode_method_when_ep_spans_nodes(monkeypatch):
++    moe_mod = pytest.importorskip("atom.model_ops.moe")  # needs aiter
++    config = SimpleNamespace(moe_backend="mega")
++    monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
++    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: False)
++    monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx950")
++
++    def moe(ep, local, use_ep=True):
++        pc = SimpleNamespace(ep_size=ep, local_ep_size=local, use_ep=use_ep)
++        return SimpleNamespace(moe_parallel_config=pc)
++
++    internode = moe_mod.MegaInternodeMxfp4MoEMethod
++    assert moe_mod._mxfp4_moe_method_cls(moe(16, 8)) is internode
++    assert moe_mod._mxfp4_moe_method_cls(moe(8, 8)) is moe_mod.MegaMxfp4MoEMethod
++    assert moe_mod._mxfp4_moe_method_cls(moe(16, 8, use_ep=False)) is (
++        moe_mod.MegaMxfp4MoEMethod
++    )
++    assert moe_mod._mxfp4_moe_method_cls(None) is moe_mod.MegaMxfp4MoEMethod
++    monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx1250")
++    assert moe_mod._mxfp4_moe_method_cls(moe(16, 8)) is moe_mod.MegaMxfp4MoEMethod
++    config.moe_backend = "standard"
++    assert moe_mod._mxfp4_moe_method_cls(moe(16, 8)) is moe_mod.Mxfp4MoEMethod
++    # Still a Mega method for the backend checks; never next to a shared stream.
++    assert issubclass(internode, moe_mod.MegaMxfp4MoEMethod)
++    assert internode.shared_stream_allowed(None, None, model_dim=1, inter_dim=1) is False
+-- 
+2.43.0
+

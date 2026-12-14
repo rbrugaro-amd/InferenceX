@@ -2,7 +2,7 @@ From 6dbc379ada743ad0005895bace6fb903509924b5 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 05:39:41 +0000
-Subject: [PATCH 34/63] feat(kimi-k3): run the decode MoE on the akr chain
+Subject: [PATCH 34/92] feat(kimi-k3): run the decode MoE on the akr chain
  under ATOM_K3_AKR_MOE
 
 KimiSparseMoeBlock.forward takes the akr_moe chain for a bf16 step of 1 ..

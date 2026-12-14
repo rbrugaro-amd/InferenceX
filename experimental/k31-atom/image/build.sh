@@ -10,7 +10,7 @@ check_env_vars PUSH BASE_IMAGE BASE_TAG ATOM_BASE_COMMIT AITER_BASE_COMMIT AMD_K
 
 # Everything the image is built from must be committed; the tag names the last commit that changed any of it.
 CTX=$(cd "$HERE/.." && pwd)
-INPUTS="image/Dockerfile image/build.env image/patches image/scripts tuned"
+INPUTS="image/Dockerfile image/build.env image/patches image/scripts image/tools tuned"
 if [ -n "$(git -C "$CTX" status --porcelain -- $INPUTS)" ]; then echo "uncommitted changes in $INPUTS" >&2; exit 1; fi
 REV=$(git -C "$CTX" log -1 --format=%h --abbrev=9 -- $INPUTS)
 TAG="$REPO:infx-k31-atom-$BASE_TAG-$REV"

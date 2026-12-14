@@ -1,0 +1,223 @@
+From b21ba0fc00adc49849b2d8170919a691ab6ec57c Mon Sep 17 00:00:00 2001
+From: k31-onepass <k31-onepass@localhost>
+Date: Wed, 9 Dec 2026 03:04:31 +0000
+Subject: [PATCH 83/92] perf(conv1d): ATOM_CAUSAL_CONV1D_TILE selects the
+ varlen prefill causal_conv1d tile
+
+The prefill causal_conv1d kernel (KDA / GDN short conv) runs a fixed 8-token x
+256-channel tile. On the Kimi-K3.1 KDA prefill shape (36864 channels read from
+the fused in_proj slice, 8K-token chunks) that reaches ~2.0 TB/s on MI355X;
+ATOM_CAUSAL_CONV1D_TILE="<BLOCK_M>x<BLOCK_N>" picks another tile for the kernel
+and its program map together (a map built for another BLOCK_M is rebuilt).
+Every tile produces the same bits (outputs and conv states).
+
+MI355X, 36864 channels, width 4, initial state, us (default 8x256 -> 32x512):
+  1 x 8192 tokens 598 -> 453 (-24%), 4 x 2048 598 -> 451, 1 x 16384 1050 -> 822 (-22%).
+Default unchanged ("" = 8x256). A requested tile must divide the q/k/v widths
+and the APC block size (checked with a clear error).
+
+Tests: tests/model_ops/test_causal_conv1d_tile_gpu.py (bitwise vs the default
+tile for 5 tiles over varlen batches with and without initial states, a map
+built for the default BLOCK_M, bad specs).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f33686fe17335396b7953fc82b440807a875300b)
+---
+ atom/model_ops/mamba_ops/causal_conv1d.py     | 51 ++++++++++++--
+ atom/utils/envs.py                            |  4 ++
+ .../model_ops/test_causal_conv1d_tile_gpu.py  | 70 +++++++++++++++++++
+ 3 files changed, 121 insertions(+), 4 deletions(-)
+ create mode 100644 tests/model_ops/test_causal_conv1d_tile_gpu.py
+
+diff --git a/atom/model_ops/mamba_ops/causal_conv1d.py b/atom/model_ops/mamba_ops/causal_conv1d.py
+index 4deccb5d0..365bcd26d 100644
+--- a/atom/model_ops/mamba_ops/causal_conv1d.py
++++ b/atom/model_ops/mamba_ops/causal_conv1d.py
+@@ -13,6 +13,31 @@ import triton.language as tl
+ 
+ PAD_SLOT_ID = -1
+ 
++_DEFAULT_PREFILL_TILE = (8, 256)
++
++
++def prefill_tile() -> tuple[int, int]:
++    """(BLOCK_M, BLOCK_N) of the varlen prefill kernel and its program map:
++    ``ATOM_CAUSAL_CONV1D_TILE`` as "<BLOCK_M>x<BLOCK_N>" (default 8x256). The
++    output is the same bits for every tile; on MI355X the K3.1 KDA shape (36864
++    channels, 8K tokens) runs 598 us at 8x256 and 453 us at 32x512."""
++    from atom.utils import envs
++
++    spec = envs.ATOM_CAUSAL_CONV1D_TILE
++    if not spec:
++        return _DEFAULT_PREFILL_TILE
++    try:
++        block_m, block_n = (int(v) for v in spec.lower().split("x"))
++    except ValueError:
++        raise ValueError(
++            f"ATOM_CAUSAL_CONV1D_TILE={spec!r}: expected <BLOCK_M>x<BLOCK_N>, e.g. 32x512"
++        ) from None
++    if block_m not in (8, 16, 32, 64) or block_n not in (128, 256, 512, 1024):
++        raise ValueError(
++            f"ATOM_CAUSAL_CONV1D_TILE={spec!r}: BLOCK_M in 8/16/32/64, BLOCK_N in 128..1024"
++        )
++    return block_m, block_n
++
+ 
+ @triton.jit
+ def _causal_conv1d_metadata_kernel(
+@@ -66,7 +91,7 @@ def compute_causal_conv1d_metadata(query_start_loc_p: torch.Tensor, num_tokens:
+     surplus programs read PAD_SLOT_ID and return at once. `causal_conv1d_fn`
+     rebuilds the map if `num_tokens` is below the width of its `x`.
+     """
+-    BLOCK_M = 8  # must match causal_conv1d_fn's BLOCK_M
++    BLOCK_M = prefill_tile()[0]  # must match causal_conv1d_fn's BLOCK_M
+     num_seqs = query_start_loc_p.numel() - 1
+     num_programs = triton.cdiv(num_tokens, BLOCK_M) + num_seqs
+     out = torch.empty(
+@@ -688,8 +713,13 @@ def causal_conv1d_fn(
+     # the caller cannot get wrong. A precomputed map built for fewer tokens (or
+     # none at all) is rebuilt from it; vLLM's maps carry an exact `tot` and no
+     # "num_tokens", and are used as given.
++    BLOCK_M, BLOCK_N = prefill_tile()
+     nums_dict = None if metadata is None else metadata.nums_dict
+-    if nums_dict is None or nums_dict[8].get("num_tokens", x.shape[1]) < x.shape[1]:
++    if (
++        nums_dict is None
++        or BLOCK_M not in nums_dict
++        or nums_dict[BLOCK_M].get("num_tokens", x.shape[1]) < x.shape[1]
++    ):
+         nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
+             query_start_loc, x.shape[1]
+         )
+@@ -723,7 +753,15 @@ def causal_conv1d_fn(
+     key_dim_stride = key.stride(1)
+     value_dim_stride = value.stride(1)
+ 
+-    BLOCK_M = 8
++    # Each BLOCK_N slice must fall inside one of q / k / v (checked for a
++    # requested tile; the default launch is unchanged).
++    if (BLOCK_M, BLOCK_N) != _DEFAULT_PREFILL_TILE and (
++        k_dim_size % BLOCK_N or v_dim_size % BLOCK_N
++    ):
++        raise ValueError(
++            f"ATOM_CAUSAL_CONV1D_TILE: BLOCK_N={BLOCK_N} must divide "
++            f"k_dim_size={k_dim_size} and v_dim_size={v_dim_size}"
++        )
+     if conv_states is not None:
+         # extensions to support vLLM:
+         # 1. conv_states is used to replaced initial_states
+@@ -767,6 +805,11 @@ def causal_conv1d_fn(
+             ) == 0, "The mamba block size needs to be divisible by the BLOCK_M"
+         else:
+             block_size_to_align = BLOCK_M
++    if block_size_to_align and block_size_to_align % BLOCK_M:
++        raise ValueError(
++            f"block_size_to_align={block_size_to_align} is not a multiple of "
++            f"BLOCK_M={BLOCK_M} (ATOM_CAUSAL_CONV1D_TILE)"
++        )
+ 
+     def grid(META):
+         # The kernel takes `batch_ptr` / `token_chunk_offset_ptr` directly;
+@@ -832,7 +875,7 @@ def causal_conv1d_fn(
+         NP2_STATELEN=np2_statelen,
+         # launch_cooperative_grid=True
+         BLOCK_M=BLOCK_M,
+-        BLOCK_N=256,
++        BLOCK_N=BLOCK_N,
+         num_stages=2,
+     )
+     return query, key, value
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index d739f8c5a..21cdf8f88 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -909,6 +909,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # (~1.4 ms a step at 8K rows). 1: rows dealt XCD-major (the workgroups of an
+     # XCD run consecutive tokens together, for L2 reuse of shared top-k keys);
+     # 2: consecutive runs per workgroup, as aiter deals them; 0: aiter (default).
++    # Tile "<BLOCK_M>x<BLOCK_N>" of the varlen prefill causal_conv1d kernel (KDA / GDN
++    # short conv) and its program map; "" keeps 8x256. Same output bits for any tile;
++    # 32x512 is 24% faster on the K3.1 KDA prefill shape (MI355X).
++    "ATOM_CAUSAL_CONV1D_TILE": lambda: os.getenv("ATOM_CAUSAL_CONV1D_TILE", ""),
+     "ATOM_MLA_PREFILL_DEVICE_PLAN": lambda: int(
+         os.getenv("ATOM_MLA_PREFILL_DEVICE_PLAN", "0")
+     ),
+diff --git a/tests/model_ops/test_causal_conv1d_tile_gpu.py b/tests/model_ops/test_causal_conv1d_tile_gpu.py
+new file mode 100644
+index 000000000..792746791
+--- /dev/null
++++ b/tests/model_ops/test_causal_conv1d_tile_gpu.py
+@@ -0,0 +1,70 @@
++"""ATOM_CAUSAL_CONV1D_TILE: every prefill tile gives the default tile's bits (outputs and conv states)."""
++
++import pytest
++import torch
++
++if not torch.cuda.is_available():
++    pytest.skip("needs a GPU", allow_module_level=True)
++
++from atom.model_ops.mamba_ops.causal_conv1d import (
++    causal_conv1d_fn,
++    compute_causal_conv1d_metadata,
++    prefill_tile,
++)
++
++DEV = "cuda"
++LENS = [1, 7, 8, 9, 300, 1025, 33, 4]
++
++
++def _run(lens, kd, vd, metadata=None):
++    torch.manual_seed(0)
++    width, B, T = 4, len(lens), sum(lens)
++    dim = 2 * kd + vd
++    qsl = torch.tensor([0] + lens, dtype=torch.int32, device=DEV).cumsum(0).to(torch.int32)
++    # A strided view, as the KDA mixer passes a slice of its fused projection.
++    x = torch.randn(T, dim + 512, device=DEV, dtype=torch.bfloat16)[:, :dim].T
++    w = torch.randn(dim, width, device=DEV, dtype=torch.bfloat16)
++    states = torch.randn(B + 3, dim, width - 1, device=DEV, dtype=torch.bfloat16)
++    idx = torch.arange(B, dtype=torch.int32, device=DEV) + 2
++    has_init = torch.arange(B, device=DEV) % 2 == 0
++    q, k, v = causal_conv1d_fn(
++        x, w, None, activation="silu", conv_states=states, has_initial_state=has_init,
++        cache_indices=idx, query_start_loc=qsl, k_dim_size=kd, v_dim_size=vd, metadata=metadata,
++    )
++    return q, k, v, states
++
++
++@pytest.mark.parametrize("tile", ["16x512", "32x512", "64x256", "8x1024", "32x128"])
++def test_tile_matches_default(tile, monkeypatch):
++    kd = vd = 1024
++    monkeypatch.delenv("ATOM_CAUSAL_CONV1D_TILE", raising=False)
++    ref = _run(LENS, kd, vd)
++    monkeypatch.setenv("ATOM_CAUSAL_CONV1D_TILE", tile)
++    assert prefill_tile() == tuple(int(t) for t in tile.split("x"))
++    got = _run(LENS, kd, vd)
++    for name, a, b in zip(("q", "k", "v", "states"), ref, got):
++        assert torch.equal(a, b), f"{tile}: {name} differs"
++
++
++def test_tile_metadata_from_the_same_tile(monkeypatch):
++    # A program map built for another BLOCK_M is rebuilt, not reused.
++    lens = [300, 1025]
++    qsl = torch.tensor([0] + lens, dtype=torch.int32, device=DEV).cumsum(0).to(torch.int32)
++    monkeypatch.delenv("ATOM_CAUSAL_CONV1D_TILE", raising=False)
++    nums, bp, op = compute_causal_conv1d_metadata(qsl, sum(lens))
++
++    class Meta:
++        nums_dict, batch_ptr, token_chunk_offset_ptr = nums, bp, op
++
++    ref = _run(lens, 512, 512)
++    monkeypatch.setenv("ATOM_CAUSAL_CONV1D_TILE", "32x512")
++    got = _run(lens, 512, 512, metadata=Meta)
++    for a, b in zip(ref, got):
++        assert torch.equal(a, b)
++
++
++@pytest.mark.parametrize("spec", ["32", "7x512", "32x300", "axb"])
++def test_bad_tile_rejected(spec, monkeypatch):
++    monkeypatch.setenv("ATOM_CAUSAL_CONV1D_TILE", spec)
++    with pytest.raises(ValueError):
++        prefill_tile()
+-- 
+2.43.0
+

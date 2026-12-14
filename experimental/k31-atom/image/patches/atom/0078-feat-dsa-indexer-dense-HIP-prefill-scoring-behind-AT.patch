@@ -1,0 +1,630 @@
+From 450afa16df660064e120c091e65cf9cb45deb2e0 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Wed, 9 Dec 2026 07:25:09 +0000
+Subject: [PATCH 78/92] feat(dsa-indexer): dense HIP prefill scoring behind
+ ATOM_DSA_PREFILL_DENSE_HIP
+
+The FP8 DSA prefill indexer scores a step's rows packed end to end into the
+logits plane (`concat_passes` bands) and takes each row's top-k with the
+one-block per-row kernel, which reads a long row twice. On a single scoring
+rank (TP1 / PP stages, no DCP, no PCP split) every request's rows can instead
+be scored into a dense `[rows, keys]` view of the same plane, which is the
+shape aiter's HIP gfx950 `fp8_mqa_logits` (#7183, 32 heads x 128) and its
+sampled per-row top-k (`top_k_per_row_prefill_sampled`, one read of a wide
+row) take.
+
+With ATOM_DSA_PREFILL_DENSE_HIP=1 (default 0):
+- `concat_passes(dense=True)` also lists each pass's requests
+  (`ConcatPass.requests`: rows and keys within the pass); the packed plan is
+  still made, it is the fallback. The builder asks for it only with
+  dcp_world_size 1, no PCP split and an indexer shape the HIP kernel serves
+  (`score.dense_hip_supported`).
+- `score_topk` scores such passes request by request in whole 32-row bands of
+  the plane (`dense_band_rows`): the HIP kernel from
+  ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS keys (16384), the Triton kernel below;
+  the sampled top-k from ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS keys (131072),
+  `top_k_per_row_prefill` below. Ids stay request-local as on the packed path.
+- A stable top-k, a non-FP8 query or an aiter without the kernels keeps the
+  packed path.
+- ATOM_DSA_PREFILL_DENSE_HIP_CHECK=1 (debug) rescores each dense step on the
+  packed path and logs the recall of the dense selection.
+
+Flag off: the plan carries no requests and nothing changes (tested).
+
+Tests: CPU pass planning and band arithmetic; GPU dense vs full dense scoring
+for HIP/Triton logits x sampled/per-row top-k x request-local/global ids x
+ubatch prefix, stable falls back to packed, flag off plans packed, the check
+log.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 696212ac1843943b8d04232c96ac3c41473e49b3)
+---
+ atom/model_ops/attentions/aiter_mla.py        |  13 ++
+ atom/model_ops/indexer/score.py               | 153 +++++++++++++++++-
+ atom/model_ops/indexer/workspace.py           |  61 ++++++-
+ atom/utils/envs.py                            |  25 +++
+ docs/environment_variables.md                 |   4 +
+ tests/model_ops/test_indexer_packed_concat.py | 119 ++++++++++++++
+ tests/model_ops/test_indexer_workspace.py     |  60 +++++++
+ 7 files changed, 429 insertions(+), 6 deletions(-)
+
+diff --git a/atom/model_ops/attentions/aiter_mla.py b/atom/model_ops/attentions/aiter_mla.py
+index b9d54eb3f..2a4c82f32 100644
+--- a/atom/model_ops/attentions/aiter_mla.py
++++ b/atom/model_ops/attentions/aiter_mla.py
+@@ -3329,10 +3329,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+             self.index_logits_workspace.capacity,
+             self.dcp_rank,
+             self.dcp_world_size,
++            dense=self._dense_prefill_scored(pcp_split),
+         )
+         group.set_counts({name: len(row_ends)})
+         return passes
+ 
++    def _dense_prefill_scored(self, pcp_split: bool) -> bool:
++        """Whether this FP8 prefill's passes are planned for dense HIP scoring
++        (`ATOM_DSA_PREFILL_DENSE_HIP`): only with every row on this rank (no
++        DCP, no PCP split) and an indexer shape the HIP kernel serves. The
++        score side still falls back per pass (stable top-k)."""
++        if not envs.ATOM_DSA_PREFILL_DENSE_HIP or pcp_split or self.dcp_world_size != 1:
++            return False
++        from atom.model_ops.indexer import score
++
++        head_dim = getattr(self.model_runner.config.hf_config, "index_head_dim", None)
++        return score.dense_hip_supported(self.index_n_heads, head_dim)
++
+     def _dcp_shard_lengths(self, attn_metadata, bs, prefix):
+         """Each request's committed keys (`g_cu`, `g_lens`) and its shard,
+         padded to the interleave super-block (`lpad`, cumulated `cu_pad`)."""
+diff --git a/atom/model_ops/indexer/score.py b/atom/model_ops/indexer/score.py
+index 4e6f90210..8dcac7264 100644
+--- a/atom/model_ops/indexer/score.py
++++ b/atom/model_ops/indexer/score.py
+@@ -21,21 +21,35 @@ requests, which a token bucket does not fix. Everything else -- the bands, the
+ FP8 launch, the top-k -- follows the rows alone and is recorded.
+ """
+ 
++import functools
++import logging
++
+ import torch
+ from aiter import cp_gather_indexer_k_quant_cache, dtypes
+ from aiter.dist.parallel_state import get_tp_group
+ from aiter.jit.utils.chip_info import get_gfx
+ from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits, flydsl_pa_mqa_logits_fp4
+ from aiter.ops.topk import top_k_per_row_decode, top_k_per_row_prefill
++
++try:  # aiter's HIP gfx950 prefill logits (#7183) and sampled top-k
++    from aiter.ops.fp8_mqa_logits import fp8_mqa_logits as _hip_fp8_mqa_logits
++    from aiter.ops.fp8_mqa_logits import is_supported as _hip_fp8_mqa_supported
++    from aiter.ops.topk import top_k_per_row_prefill_sampled, topk_sampled_supports
++except ImportError:
++    _hip_fp8_mqa_logits = _hip_fp8_mqa_supported = None
++    top_k_per_row_prefill_sampled = topk_sampled_supports = None
+ from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
+ from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+ 
+ from atom.distributed.dcp_utils import get_dcp_group
+-from atom.utils import forward_context
++from atom.utils import envs, forward_context
+ from atom.utils.region_graph import eager_region
+ 
+ from .layout import MFMA, NATURAL
+ from .rows import IndexCache, IndexRows
++from .workspace import dense_band_rows
++
++logger = logging.getLogger("atom")
+ 
+ # gfx1250 scores the FP8 plane with FlyDSL's paged MQA logits (8-row pages
+ # included); it reads the same packed preshuffled pages as the Triton kernel
+@@ -98,7 +112,12 @@ def score_topk(
+     if out is None:
+         out = torch.empty(rows.out_rows, topk, dtype=torch.int32, device=weights.device)
+     if rows.passes is not None:
+-        _score_concat_passes(query, weights, cache, rows, topk, stable, out)
++        if stable or not _score_concat_passes_dense(
++            query, weights, cache, rows, topk, out
++        ):
++            _score_concat_passes(query, weights, cache, rows, topk, stable, out)
++        elif envs.ATOM_DSA_PREFILL_DENSE_HIP_CHECK:
++            _check_dense_selection(query, weights, cache, rows, topk, out)
+         if not request_local:  # places in the step's gathered run
+             n = rows.row_ends.shape[0]
+             picked, starts = out[:n], rows.concat.row_starts[:n].unsqueeze(1)
+@@ -315,6 +334,136 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
+             )
+ 
+ 
++def dense_hip_supported(heads, head_dim) -> bool:
++    """Whether aiter has the HIP prefill logits for this indexer on this GPU."""
++    if _hip_fp8_mqa_supported is None or top_k_per_row_prefill_sampled is None:
++        return False
++    try:
++        return bool(_hip_fp8_mqa_supported(heads, head_dim))
++    except Exception:  # noqa: BLE001 -- no device, an unbuilt module
++        return False
++
++
++@functools.lru_cache(maxsize=256)
++def _sampled_takes(rows, keys, k, device) -> bool:
++    return bool(topk_sampled_supports(rows, keys, k, device))
++
++
++def _dense_eligible(query, weights, rows):
++    """Planned dense (`ConcatPass.requests`) and in the HIP kernel's form."""
++    passes = rows.passes
++    return (
++        passes
++        and all(p.requests or p.lo == p.hi for p in passes)
++        and any(p.requests for p in passes)
++        and not isinstance(query, tuple)
++        and query.dtype == dtypes.fp8
++        and weights.dtype == torch.float32
++        and query.is_contiguous()
++        and weights.is_contiguous()
++        and rows.workspace is not None
++    )
++
++
++def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
++    """`ATOM_DSA_PREFILL_DENSE_HIP`: each request's rows scored into a dense
++    `[rows, keys]` view of the plane -- the HIP kernel on long requests, the
++    Triton/Gluon one on short ones -- then a per-row top-k over it (the sampled
++    selector on wide rows). Ids are request-local, as the packed path leaves
++    them. False (nothing done) when the step was not planned dense."""
++    if not _dense_eligible(query, weights, rows):
++        return False
++    min_keys = envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS
++    sampled_keys = envs.ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS
++    flat = rows.workspace.packed_logits()
++    capacity = flat.numel()
++    device = query.device
++    zeros = torch.zeros(
++        max(1, max(r1 - r0 for p in rows.passes for r0, r1, _, _ in p.requests)),
++        dtype=torch.int32,
++        device=device,
++    )
++    for p in rows.passes:
++        if not p.requests:
++            continue
++        k_fp8, k_scale = _gather_pass_keys(cache, rows.concat, p)
++        k_scale = k_scale.view(-1)
++        for r0, r1, c0, c1 in p.requests:
++            n = c1 - c0
++            if n <= 0:
++                out[r0:r1].fill_(-1)
++                continue
++            kv, kv_scale = k_fp8[c0:c1], k_scale[c0:c1]
++            band = dense_band_rows(r1 - r0, n, capacity)
++            for a in range(r0, r1, band):
++                b = min(a + band, r1)
++                m = b - a
++                plane = flat[: m * n].view(m, n)
++                starts, ends = zeros[:m], rows.row_ends[a:b]
++                if n >= min_keys:
++                    _hip_fp8_mqa_logits(
++                        query[a:b],
++                        kv,
++                        kv_scale,
++                        weights[a:b],
++                        starts,
++                        ends,
++                        clean_logits=False,
++                        out=plane,
++                    )
++                else:
++                    fp8_mqa_logits(
++                        Q=query[a:b],
++                        KV=kv,
++                        kv_scales=kv_scale,
++                        weights=weights[a:b],
++                        cu_starts=starts,
++                        cu_ends=ends,
++                        clean_logits=False,
++                        out=plane,
++                    )
++                if n >= sampled_keys and _sampled_takes(m, n, topk, device.index or 0):
++                    top_k_per_row_prefill_sampled(
++                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk
++                    )
++                else:
++                    top_k_per_row_prefill(
++                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk
++                    )
++    return True
++
++
++_dense_checks = 0
++
++
++def _check_dense_selection(query, weights, cache, rows, topk, out):
++    """Debug (`ATOM_DSA_PREFILL_DENSE_HIP_CHECK`): rescore the step on the
++    packed path and log how much of its selection the dense one kept."""
++    global _dense_checks
++    n = rows.row_ends.shape[0]
++    ref = torch.full_like(out[:n], -1)
++    _score_concat_passes(query, weights, cache, rows, topk, False, ref)
++    got = out[:n].sort(1).values
++    want = ref.sort(1).values
++    at = torch.searchsorted(want, got).clamp_max_(topk - 1)
++    hit = ((want.gather(1, at) == got) & (got >= 0)).sum(1)
++    valid = (want >= 0).sum(1)
++    recall = hit.float() / valid.clamp_min(1).float()
++    same = (valid == (got >= 0).sum(1)).all()
++    _dense_checks += 1
++    logger.info(
++        "DSA dense check %d: rows=%d keys<=%d recall mean=%.6f min=%.6f "
++        "rows<1=%d counts_equal=%s",
++        _dense_checks,
++        n,
++        rows.width,
++        float(recall.mean()),
++        float(recall.min()),
++        int((recall < 1).sum()),
++        bool(same),
++    )
++
++
+ def _gather_pass_keys(cache, keys, p):
+     """Pass `p`'s keys into the key workspace; under DCP each rank's shard via
+     its slot, all-gathered in place and put back in key order."""
+diff --git a/atom/model_ops/indexer/workspace.py b/atom/model_ops/indexer/workspace.py
+index 15debdc05..661773781 100644
+--- a/atom/model_ops/indexer/workspace.py
++++ b/atom/model_ops/indexer/workspace.py
+@@ -44,6 +44,19 @@ def band_offsets(visible, capacity, out):
+     return tuple(bands)
+ 
+ 
++def dense_band_rows(rows, keys, capacity):
++    """Rows of a `keys`-wide dense band within a `capacity`-element plane:
++    in whole 32-row tiles of the HIP kernel where more than one fits."""
++    band = capacity // keys
++    if band <= 0:
++        raise ValueError(
++            f"a {keys}-key request does not fit the {capacity}-element logits plane"
++        )
++    if band >= 32:
++        band = band // 32 * 32
++    return min(rows, band)
++
++
+ class ConcatKeyWorkspace:
+     """FP8 prefill keys gathered end to end (`ConcatKeys`) and, under DCP, the
+     rank shards they come from. Never grows: a larger step goes in passes."""
+@@ -121,7 +134,10 @@ def dcp_gather_index(ranges, g_cu, cu_pad, world, interleave):
+ class ConcatPass(NamedTuple):
+     """Requests `[first, end)` gathered together: keys `[key_base, +keys)` of the
+     step's run; rows from `row_base`, `stride` a slot of `world`, this rank's
+-    `[lo, hi)` in `bands`. `dcp`: the pass's key gather under DCP."""
++    `[lo, hi)` in `bands`. `dcp`: the pass's key gather under DCP.
++    `requests`: planned for dense scoring (ATOM_DSA_PREFILL_DENSE_HIP), each
++    request's `(row_lo, row_hi, key_lo, key_hi)` -- its rows in the step, its
++    keys within the pass's gathered keys; empty, the packed bands only."""
+ 
+     first: int
+     end: int
+@@ -135,14 +151,28 @@ class ConcatPass(NamedTuple):
+     hi: int
+     bands: tuple[tuple[int, int], ...]
+     dcp: DcpGather | None = None
++    requests: tuple[tuple[int, int, int, int], ...] = ()
+ 
+ 
+ def concat_passes(
+-    row_cu, key_cu, row_ends, offsets, key_capacity, plane_capacity, rank=0, world=1
++    row_cu,
++    key_cu,
++    row_ends,
++    offsets,
++    key_capacity,
++    plane_capacity,
++    rank=0,
++    world=1,
++    dense=False,
+ ):
+     """Consecutive requests whose keys (`key_cu`) fit `key_capacity`, their rows
+     (`row_cu`) split over the `world` ranks; this rank's packed into bands of
+-    `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike."""
++    `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike.
++    `dense` (one rank only) also lists each pass's requests
++    (`ConcatPass.requests`) for dense scoring; the packed plan is made either
++    way, the fallback."""
++    if dense and world != 1:
++        raise ValueError("dense indexer passes need every row on one rank")
+     passes, first, requests = [], 0, len(key_cu) - 1
+     while first < requests:
+         end = first + 1
+@@ -159,9 +189,32 @@ def concat_passes(
+         lo, hi = lo + row_base, hi + row_base
+         cuts = band_offsets(row_ends[lo:hi], plane_capacity, offsets[lo:hi])
+         bands = tuple((a + lo, b + lo) for a, b in cuts)
++        members = ()
++        if dense:
++            members = tuple(
++                (
++                    int(row_cu[r]),
++                    int(row_cu[r + 1]),
++                    int(key_cu[r]) - key_base,
++                    int(key_cu[r + 1]) - key_base,
++                )
++                for r in range(first, end)
++                if row_cu[r + 1] > row_cu[r]
++            )
+         passes.append(
+             ConcatPass(
+-                first, end, key_base, keys, row_base, stride, rank, world, lo, hi, bands
++                first,
++                end,
++                key_base,
++                keys,
++                row_base,
++                stride,
++                rank,
++                world,
++                lo,
++                hi,
++                bands,
++                requests=members,
+             )
+         )
+         first = end
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 38a6311c0..74e4071c0 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -837,6 +837,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
+         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
+     ),
++    # FP8 DSA prefill indexer (the packed concat passes): score each request's
++    # rows into a dense [rows, keys] view of the logits plane with aiter's HIP
++    # gfx950 `fp8_mqa_logits` (32 heads x 128) and take the top-k with
++    # `top_k_per_row_prefill_sampled` on wide rows. Only where every rank
++    # scores every row (no DCP, no PCP split), non-stable top-k, and the HIP
++    # kernel serves the shape; anything else keeps the packed path. Off: the
++    # packed path everywhere, as before.
++    "ATOM_DSA_PREFILL_DENSE_HIP": lambda: _flag_env("ATOM_DSA_PREFILL_DENSE_HIP", "0"),
++    # Under ATOM_DSA_PREFILL_DENSE_HIP: a request with fewer keys than this is
++    # scored by the Triton/Gluon kernel into the dense view instead (the HIP
++    # kernel loses on small shapes), with the per-row prefill top-k.
++    "ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS": lambda: int(
++        os.getenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", "16384")
++    ),
++    # Debug, under ATOM_DSA_PREFILL_DENSE_HIP: rescore every dense step on the
++    # packed path too and log the share of its selection the dense one kept.
++    "ATOM_DSA_PREFILL_DENSE_HIP_CHECK": lambda: _flag_env(
++        "ATOM_DSA_PREFILL_DENSE_HIP_CHECK", "0"
++    ),
++    # Under ATOM_DSA_PREFILL_DENSE_HIP: the row width from which the top-k is
++    # aiter's sampled selector (one read of the row) rather than the per-row
++    # prefill top-k; aiter measured it ahead from 131072 columns at k=2048.
++    "ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS": lambda: int(
++        os.getenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "131072")
++    ),
+     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
+     # top-ks only every TP-th query row (each against the full key set) and the
+     # [rows, topk] results are all-gathered back over TP. The indexer is
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 3f120f65e..129f671db 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -223,6 +223,10 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on
+ | **ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS** | int | 1048576 | Largest gathered KV, in rows (576 B each with fp8), a `kv` sparse prefill step may use: the step's padded rows (each request's context rounded up to whole local blocks, summed over the step's requests and DCP ranks). A larger step takes `q` (warned once with `kv`). Per layer a `kv` step allocates, and frees after it, the gathered rows (~0.56 GiB at the default), this rank's 1/DCP of them, the per-rank output and, when the kernel pads this rank's query heads (e.g. 8 → 16, 24 → 32), a copy of the padded query. The startup memory profile counts these at the cap with `kv`, and with `auto` at the most rows `auto` can take for a step of `max_num_batched_tokens` (~200K + k × those tokens + each request's block padding, capped); the `q` transport's buffers are not counted, as before. Must be >= 0. |
+ | **ATOM_DCP_SPARSE_PREFILL_NONPS** | bool | 1 (true) | DSA models under DCP: run `q`-transport sparse prefill steps on the non-persistent fp8 gqa64 MLA kernel, which needs no work metadata (a `kv` step keeps the dcp=1 kernel). Applies with fp8 q/KV, 64 gathered heads (tp4/dcp4, tp8/dcp8), gfx950, `ATOM_MLA_PAGE_SIZE=1` and `--max-num-batched-tokens` <= 32768 (each prefill token is one kernel row; a larger step budget logs a warning and keeps the default kernel). Needs an aiter that ships the kernel (ROCm/aiter#6132); with an older aiter set `0`, or the first sparse prefill past `index_topk` raises. |
+ | **ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB** | int | 2048 | Sparse (DSA) indexer dense fp32 logits budget, in MiB. Prefill scores query rows in bands within it. It also sizes the logits workspace (`LogitsWorkspace`, allocated once and counted in the KV budget): decode rows as wide as a request of `max_model_len` sees (a pooled indexer's pools of it), and FP8 prefill rows packed for a PCP/DCP rank's share of a step, each up to `max_model_len`. Lowering it saves memory but adds bands, so launches. `0` keeps only aiter's hard 2 GiB buffer-descriptor cap. |
++| **ATOM_DSA_PREFILL_DENSE_HIP** | bool | 0 (false) | FP8 DSA prefill indexer (packed concat passes): score each request's rows into a dense `[rows, keys]` view of the logits plane with aiter's HIP gfx950 `fp8_mqa_logits` (32 heads x 128) and take the top-k with aiter's `top_k_per_row_prefill_sampled` on wide rows. Taken only where this rank scores every row (no DCP, no PCP split), the top-k is not stable and aiter's HIP kernel serves the shape; anything else keeps the packed path. Selection may differ from the packed path in near-tie ids. |
++| **ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS** | int | 16384 | Under `ATOM_DSA_PREFILL_DENSE_HIP`: a request with fewer keys is scored by the Triton kernel into the dense view instead (the HIP kernel loses on small shapes). |
++| **ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS** | int | 131072 | Under `ATOM_DSA_PREFILL_DENSE_HIP`: the row width from which the top-k is aiter's sampled selector (one read of the row) instead of `top_k_per_row_prefill`. |
++| **ATOM_DSA_PREFILL_DENSE_HIP_CHECK** | bool | 0 (false) | Debug, under `ATOM_DSA_PREFILL_DENSE_HIP`: also rescore every dense step on the packed path and log the share of its selection the dense path kept (recall). Slow; validation only. |
+ | **ATOM_V4_INDEXER_QSPLIT** | bool | 1 (true) | DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and top-ks every TP-th query row, against the full compressed key set, and the selections are all-gathered back over the TP group. The rows are dealt round-robin because a row's cost grows with its position: contiguous shares would leave the last rank the most work. The indexer is replicated across TP, so off means every rank repeats the same scoring. Not applied with DP attention, TBO, PCP, DCP, simulated TP, plugin mode, the gfx1250 OPUS scorer or on a P/D (mooncake / moriio) decode instance (that connector's own `kv_role` `kv_consumer`, a `multi` sub-connector's included). A prefill step under `ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS` index logits is scored whole. It and `ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS` must be the same on every rank: a split step's ranks gather together. `0` restores full per-rank scoring. |
+ | **ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS** | int | 67108864 (2^26) | The fewest index logits at which `ATOM_V4_INDEXER_QSPLIT` splits a prefill step; a smaller step is scored whole, as it saves little scoring and still pays the per-layer gather. A step's logits are the keys its rows see in all: a request's new rows see up to its committed index keys (`ctx_len // 4` after the step), one fewer every 4 rows back, each request at its own width, unlike the plane `ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB` bounds. The default is a compromise set on one setup: TP8 MI355X, FP4 index, `--max-num-seqs 32`, 6 speculative tokens and a 1M `max_model_len` (these size the FP4 logits bands a single request's step is scored in, so they move the crossover), on prefix hits. FP8, TP4 and cold prompts use it uncalibrated. |
+ | **ATOM_DSV41_FUSE_WEIGHTS_PROJ** | bool | 1 (true) | DeepSeek-V4.1 gfx1250 FP4 indexer: fold the per-layer `weights_proj` projection into the query RoPE/MXFP4-quant launch (aiter `q_rope_mxfp4_quant`), so the head weights are not a separate bf16 GEMM launch. The kernel returns the weights as bf16 directly (`weights_dtype=bfloat16`), so the fused path is a single launch with no trailing cast. Applied only on the gfx1250-only FP4 NATURAL plane and for a step of at most 128 rows (the small, launch-bound decode and short-prefill chunks); a larger step keeps the standalone GEMM, which is not launch-bound there. `0` always runs the standalone GEMM. |
+diff --git a/tests/model_ops/test_indexer_packed_concat.py b/tests/model_ops/test_indexer_packed_concat.py
+index 32187ff45..651e93526 100644
+--- a/tests/model_ops/test_indexer_packed_concat.py
++++ b/tests/model_ops/test_indexer_packed_concat.py
+@@ -142,6 +142,125 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
+     torch.testing.assert_close(picked(actual), picked(expected), rtol=0, atol=0)
+ 
+ 
++@needs_gpu
++@pytest.mark.skipif(
++    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
++)
++@pytest.mark.parametrize("local", [False, True])
++@pytest.mark.parametrize("prefix", ["", "ubatch_0_"])
++@pytest.mark.parametrize(
++    "min_keys,sampled_keys", [(0, 0), (0, 1 << 30), (1 << 30, 1 << 30), (600, 600)]
++)
++@pytest.mark.parametrize("topk", [64, 512])
++def test_dense_hip_passes_match_dense(
++    monkeypatch, local, prefix, min_keys, sampled_keys, topk
++):
++    """ATOM_DSA_PREFILL_DENSE_HIP: the same two requests and passes as above,
++    each request's rows scored densely -- HIP or Triton logits, sampled or
++    per-row top-k, picked per request by the key thresholds -- select what dense
++    scoring of every key selects, in request-local ids or the gathered run's."""
++    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
++    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", str(min_keys))
++    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", str(sampled_keys))
++    torch.manual_seed(3043)
++    count = len(VISIBLE)
++    q = torch.randn(count, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
++    w = torch.rand(count, HEADS, device="cuda", dtype=torch.float32)
++    keys = torch.randn(1282, DIM, device="cuda", dtype=torch.bfloat16)
++    table = torch.randperm(2 * 13, device="cuda").to(torch.int32).view(2, 13)
++    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
++    vis = torch.tensor(VISIBLE, device="cuda", dtype=torch.int32)
++    cache, dense, expected = _expected(
++        q, w, keys, table, starts, vis, topk, False, local
++    )
++    plane = LogitsWorkspace(1536, "cuda")  # 2 rows of 769 keys a band: 2+ bands
++    storage = torch.full((plane.capacity + 34,), float("nan"), device="cuda")
++    plane._logits = storage[17:-17]
++    key_ws = ConcatKeyWorkspace(800, DIM, FP8, "cuda")
++    builder, var = _builder(0, 1, prefix, plane, key_ws)
++    builder.index_n_heads = HEADS
++    builder.model_runner.config = SimpleNamespace(
++        hf_config=SimpleNamespace(index_head_dim=DIM)
++    )
++    rows = _rows(builder, var, table, starts, False, prefix)
++    assert [p.requests for p in rows.passes] == [((0, 4, 0, 513),), ((4, 7, 0, 769),)]
++    actual = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
++    calls = []
++    real = score._score_concat_passes
++    monkeypatch.setattr(score, "_score_concat_passes", lambda *a: calls.append(a))
++    score.score_topk(
++        q, w, IndexCache(cache, None, BLOCK), rows,
++        topk=topk, stable=False, out=actual, request_local=local,
++    )  # fmt: skip
++    assert not calls  # the packed path did not run
++    assert torch.isnan(storage[:17]).all() and torch.isnan(storage[-17:]).all()
++    base = starts[:, None] if local else 0
++
++    def picked(ids):  # HIP and Triton logits may differ in the last bit
++        values = dense.gather(1, (ids + base).clamp_min(0).long())
++        return values.masked_fill(ids < 0, -float("inf")).sort(1).values
++
++    assert torch.equal((actual >= 0).sum(1), vis.clamp_max(topk).long())
++    torch.testing.assert_close(picked(actual), picked(expected), rtol=1e-5, atol=1e-6)
++    # Stable top-k keeps the packed path (the dense one is not stable).
++    monkeypatch.setattr(score, "_score_concat_passes", real)
++    stable = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
++    score.score_topk(
++        q, w, IndexCache(cache, None, BLOCK), rows,
++        topk=topk, stable=True, out=stable, request_local=local,
++    )  # fmt: skip
++    _, _, expected_stable = _expected(q, w, keys, table, starts, vis, topk, True, local)
++    torch.testing.assert_close(stable, expected_stable, rtol=0, atol=0)
++
++
++@needs_gpu
++@pytest.mark.skipif(
++    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
++)
++def test_dense_hip_check_logs_full_recall(monkeypatch, caplog):
++    """ATOM_DSA_PREFILL_DENSE_HIP_CHECK rescores on the packed path and logs the
++    dense selection's recall of it; the dense result is what is returned."""
++    for name, value in (("", "1"), ("_MIN_KEYS", "0"), ("_CHECK", "1")):
++        monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP" + name, value)
++    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "0")
++    torch.manual_seed(7)
++    q = torch.randn(7, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
++    w = torch.rand(7, HEADS, device="cuda", dtype=torch.float32)
++    keys = torch.randn(1282, DIM, device="cuda", dtype=torch.bfloat16)
++    table = torch.randperm(26, device="cuda").to(torch.int32).view(2, 13)
++    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
++    vis = torch.tensor(VISIBLE, device="cuda", dtype=torch.int32)
++    cache, _, _ = _expected(q, w, keys, table, starts, vis, 64, True, True)
++    plane = LogitsWorkspace(1536, "cuda")
++    builder, var = _builder(0, 1, "", plane, ConcatKeyWorkspace(800, DIM, FP8, "cuda"))
++    builder.index_n_heads = HEADS
++    builder.model_runner.config = SimpleNamespace(
++        hf_config=SimpleNamespace(index_head_dim=DIM)
++    )
++    rows = _rows(builder, var, table, starts, False, "")
++    out = torch.full((7, 64), -99, dtype=torch.int32, device="cuda")
++    with caplog.at_level("INFO", logger="atom"):
++        score.score_topk(q, w, IndexCache(cache, None, BLOCK), rows, topk=64, out=out)
++    line = [
++        r.getMessage() for r in caplog.records if "DSA dense check" in r.getMessage()
++    ]
++    assert len(line) == 1 and "rows=7" in line[0] and "counts_equal=True" in line[0]
++    assert "min=1.000000" in line[0]  # random keys: no near ties at k=64
++
++
++@needs_gpu
++def test_dense_hip_flag_off_plans_packed(monkeypatch):
++    """Off (the default) the plan carries no requests: the packed path runs."""
++    monkeypatch.delenv("ATOM_DSA_PREFILL_DENSE_HIP", raising=False)
++    plane = LogitsWorkspace(1536, "cuda")
++    key_ws = ConcatKeyWorkspace(800, DIM, FP8, "cuda")
++    builder, var = _builder(0, 1, "", plane, key_ws)
++    table = torch.arange(26, device="cuda", dtype=torch.int32).view(2, 13)
++    starts = torch.tensor([0] * 4 + [513] * 3, device="cuda", dtype=torch.int32)
++    rows = _rows(builder, var, table, starts, False, "")
++    assert all(p.requests == () for p in rows.passes)
++
++
+ @pytest.fixture(scope="module")
+ def dcp_process_group():
+     import torch.distributed as dist
+diff --git a/tests/model_ops/test_indexer_workspace.py b/tests/model_ops/test_indexer_workspace.py
+index 23eb2030c..af8ffa3a8 100644
+--- a/tests/model_ops/test_indexer_workspace.py
++++ b/tests/model_ops/test_indexer_workspace.py
+@@ -14,6 +14,7 @@ from atom.model_ops.indexer.workspace import (
+     aligned_spans,
+     concat_passes,
+     dcp_gather_index,
++    dense_band_rows,
+ )
+ 
+ 
+@@ -93,3 +94,62 @@ def test_passes_refuse_a_request_past_the_key_workspace():
+         concat_passes(
+             cu, np.array([0, 10, 410]), ends, np.zeros(2, np.int32), 300, 4096
+         )
++
++
++@pytest.mark.parametrize("key_capacity", [10**6, 700, 300])
++def test_dense_passes_list_each_requests_rows_and_pass_local_keys(key_capacity):
++    """ATOM_DSA_PREFILL_DENSE_HIP: every request with rows, in order, its rows
++    in the step and its keys relative to its pass; the packed plan unchanged."""
++    rows, keys, plane = [5, 0, 9, 3, 12], [300, 120, 260, 30, 290], 1024
++    row_cu = np.array([0, *itertools.accumulate(rows)])
++    key_cu = np.array([0, *itertools.accumulate(keys)])
++    ends = np.concatenate([np.arange(k - r, k) + 1 for r, k in zip(rows, keys)])
++    args = (row_cu, key_cu, ends)
++    packed = concat_passes(*args, np.zeros(29, np.int32), key_capacity, plane)
++    dense = concat_passes(
++        *args, np.zeros(29, np.int32), key_capacity, plane, dense=True
++    )
++    assert [p[:12] for p in dense] == [p[:12] for p in packed]
++    assert all(p.requests == () for p in packed)
++    listed = [req for p in dense for req in p.requests]
++    expect = [
++        (row_cu[r], row_cu[r + 1], key_cu[r], key_cu[r + 1])
++        for r in range(len(rows))
++        if rows[r]
++    ]
++    assert [(a, b) for a, b, _, _ in listed] == [(a, b) for a, b, _, _ in expect]
++    for p in dense:
++        for (a, b, c0, c1), r in zip(
++            p.requests, [r for r in range(p.first, p.end) if rows[r]]
++        ):
++            assert (c0 + p.key_base, c1 + p.key_base) == (key_cu[r], key_cu[r + 1])
++            assert 0 <= c0 < c1 <= p.keys
++            assert ends[a:b].max() <= c1 - c0  # a row sees only its request's keys
++
++
++def test_dense_passes_refuse_a_split_over_ranks():
++    cu = np.array([0, 2])
++    with pytest.raises(ValueError, match="dense indexer passes"):
++        concat_passes(
++            cu, np.array([0, 9]), np.array([8, 9], np.int32),
++            np.zeros(2, np.int32), 100, 4096, 0, 2, dense=True,
++        )  # fmt: skip
++
++
++@pytest.mark.parametrize(
++    "rows,keys,capacity,band",
++    [
++        (8192, 485_000, 384 << 20, 800),  # 830 fit, whole 32-row tiles
++        (8192, 1 << 20, 384 << 20, 384),
++        (100, 1000, 1 << 20, 100),  # the request in one band
++        (8192, 3000, 1 << 14, 5),  # fewer than a tile fit: as many as fit
++    ],
++)
++def test_dense_band_rows(rows, keys, capacity, band):
++    got = dense_band_rows(rows, keys, capacity)
++    assert got == band and got * keys <= capacity
++
++
++def test_dense_band_rows_refuses_a_row_wider_than_the_plane():
++    with pytest.raises(ValueError, match="does not fit"):
++        dense_band_rows(4, 5000, 4096)
+-- 
+2.43.0
+

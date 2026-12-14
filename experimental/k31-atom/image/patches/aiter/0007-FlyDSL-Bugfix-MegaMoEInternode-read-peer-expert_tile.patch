@@ -1,0 +1,169 @@
+From 2e0690833aa592399411c480fb98fdc3ff4d5707 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Wed, 2 Dec 2026 21:42:44 +0000
+Subject: [PATCH 07/17] [FlyDSL] [Bugfix] MegaMoEInternode: read peer
+ expert_tile_map slots with a system load
+
+Stage1's fanout resolves the physical base of an expert group that another
+source GPU claimed by spinning on the destination's expert_tile_map_ready
+slot and then reading expert_tile_map with a plain buffer_load. With
+uncached windows (L1S, the default) the spin ends in invalidate_l1
+(buffer_inv sc0). The slots of one expert are adjacent, so a CTA that
+resolves several groups of a hot expert across batches can already hold
+the slot's cache line; on gfx950 the plain load after the spin then
+returned the previous forward's group base. Rows and arrival counts land
+in the wrong group: wrong outputs for some tokens and, when the right
+group never reaches GROUP_ROWS, a hang (seen at 64 tokens per rank).
+
+Read the three peer map slots (P3 base resolution and the two
+middle-group reads) with load_i32_global_system_relaxed, the load the
+module already uses for its other peer-written words.
+
+Add --rotation-checks (default 16) to test_megamoe_internode.py: eager
+forwards that rotate every route's expert within its rank, so the hot
+experts and the group assignment change between forwards.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 80436ba222b1eca50252da3a78696fe71ecab1af)
+---
+ .../kernels/mega_moe_internode/stage1.py      | 41 ++++++++++---------
+ .../multigpu_tests/test_megamoe_internode.py  | 32 ++++++++++++++-
+ 2 files changed, 52 insertions(+), 21 deletions(-)
+
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py b/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
+index 1f82da0cf..08d738068 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
+@@ -603,6 +603,22 @@ def _compile_stage1(
+                 _acquire_fence()
+             gpu.barrier()
+ 
++        def _peer_map_load(dest, index):
++            """Read slot ``index`` of GPU ``dest``'s expert_tile_map with a system load.
++
++            Another source GPU publishes a group's slot while this CTA may already
++            hold its cache line from an earlier batch: the slots of one expert are
++            adjacent and a hot expert's groups are resolved over several batches.
++            With L1S, the map_ready spin ends in ``buffer_inv sc0``, and on gfx950 a
++            plain load after it can still return the line's previous value, i.e.
++            last forward's group base. The system load does not use that line.
++            """
++            return fx.Int32(
++                _pl32(
++                    _peer_addr(dest, "expert_tile_map") + fx.Int64(index) * fx.Int64(4)
++                )
++            )
++
+         def peer_local_addr(name, peer):
+             # RX/credit/request arrays omit this node; their full allocation
+             # stride includes all peers and both parities.
+@@ -1444,14 +1460,7 @@ def _compile_stage1(
+                                 + fx.Int64(m) * 8,
+                                 generation,
+                             )
+-                            ph = buffer_ops.buffer_load(
+-                                buffer_ops.create_buffer_resource_from_addr(
+-                                    _peer_addr(dest, "expert_tile_map")
+-                                ),
+-                                m,
+-                                vec_width=1,
+-                                dtype=T.i32,
+-                            )
++                            ph = _peer_map_load(dest, m)
+                         _gb_st(
+                             mo_j * fx.Int32(LOCAL_EXPERTS) + fx.Int32(_GB_PH) + mo_e,
+                             ph,
+@@ -1472,14 +1481,10 @@ def _compile_stage1(
+                     - fx.Int32(1)
+                 ) // fx.Int32(GROUP_ROWS)
+                 if (g_row > g_0) & (g_row < g_end):
+-                    pbase = buffer_ops.buffer_load(
+-                        buffer_ops.create_buffer_resource_from_addr(
+-                            _peer_addr(dest, "expert_tile_map")
+-                        ),
++                    pbase = _peer_map_load(
++                        dest,
+                         (le + fx.Int32(_EO)) * fx.Int32(max_tiles_per_expert)
+                         + g_row * fx.Int32(G),
+-                        vec_width=1,
+-                        dtype=T.i32,
+                     )
+                 grow = (pbase + (row_slot // fx.Int32(BM)) % fx.Int32(G)) * fx.Int32(
+                     BM
+@@ -1565,14 +1570,10 @@ def _compile_stage1(
+                             _gb_ld(fx.Int32(_GB_PH + LOCAL_EXPERTS) + tx),
+                         )
+                         if (tr_group > tr_g0) & (tr_group < tr_g1):
+-                            tr_ph = buffer_ops.buffer_load(
+-                                buffer_ops.create_buffer_resource_from_addr(
+-                                    _peer_addr(dest, "expert_tile_map")
+-                                ),
++                            tr_ph = _peer_map_load(
++                                dest,
+                                 (tx + fx.Int32(_EO)) * fx.Int32(max_tiles_per_expert)
+                                 + tr_group * fx.Int32(G),
+-                                vec_width=1,
+-                                dtype=T.i32,
+                             )
+                         tr_old = fx.Int32(
+                             comm.atomic_add_system(
+diff --git a/op_tests/multigpu_tests/test_megamoe_internode.py b/op_tests/multigpu_tests/test_megamoe_internode.py
+index 0217632e1..ff5e2e5f3 100644
+--- a/op_tests/multigpu_tests/test_megamoe_internode.py
++++ b/op_tests/multigpu_tests/test_megamoe_internode.py
+@@ -21,7 +21,9 @@ case runs in that process, largest TPR first:
+   check      fused eager output vs MORI dispatch/combine with the same weights
+              and activation quantization (A4: fused_moe; A8: PyTorch expert
+              arithmetic), then CUDA-graph replays vs eager, with changed
+-             inputs and swapped routing in between (--no-check skips all)
++             inputs and swapped routing in between, then --rotation-checks
++             eager forwards whose routes move to other experts of the same
++             rank (--no-check skips all)
+   total      GPU events around the full graph replay, including quantization
+              and communication; global minimum across all ranks and mean of
+              each rank's mean, both over the last 20 timed replays.
+@@ -184,6 +186,13 @@ def parse_args(argv=None):
+         help="skip the eager reference and the replay checks",
+     )
+     p.add_argument("--rel-l2-threshold", type=float, default=5e-2)
++    p.add_argument(
++        "--rotation-checks",
++        type=int,
++        default=16,
++        help="fused check: eager forwards that each rotate every route's expert "
++        "within its rank by 1..N (per-rank loads unchanged, hot experts move)",
++    )
+     p.add_argument("--warmup", type=int, default=10)
+     p.add_argument("--iters", type=int, default=40)
+     p.add_argument(
+@@ -2005,6 +2014,27 @@ class Runner:
+                 replay_vs("swapped_routing", ref_forward(), thr)
+                 shared.topk_ids.copy_(original_ids)
+                 replay_vs("restored_routing", eager, 1e-2)
++                # Eager forwards whose hot experts change from one forward to the
++                # next: each forward assigns the expert groups anew, so a group base
++                # read from a previous forward's map shows up as a wrong output.
++                epr = shape.local_experts
++                for shift in range(1, args.rotation_checks + 1):
++                    shared.topk_ids.copy_(
++                        torch.where(
++                            original_ids >= 0,
++                            original_ids // epr * epr + (original_ids + shift) % epr,
++                            original_ids,
++                        )
++                    )
++                    expected_rot = ref_forward()
++                    actual_rot = call().clone()
++                    torch.cuda.synchronize(device)
++                    checks.append(
++                        self.rel_l2(
++                            f"rotated_experts_{shift}", expected_rot, actual_rot, thr
++                        )
++                    )
++                shared.topk_ids.copy_(original_ids)
+             ok = all(c["ok"] for c in checks)
+             if ok:
+                 self.log("[FUSED_CHECK] initial checks passed; timing begin")
+-- 
+2.43.0
+

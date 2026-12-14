@@ -1,0 +1,163 @@
+From ca13dee475ec604e02586880e0ff3dd561c18c6c Mon Sep 17 00:00:00 2001
+From: rbrugaro <>
+Date: Mon, 7 Dec 2026 21:35:19 +0000
+Subject: [PATCH 75/92] feat(kimi-k3.1): P/D from a PP prefill with the DSA
+ indexer
+
+The base MLA builder already numbers a PP stage's DSA index rows for a PP=1
+peer; keep that placement for the index rows, place only the MLA rows and
+KDA slots in the hybrid, and check the two agree instead of refusing PP.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 57e9b408fc49091984896cbbe775c30063053d08)
+---
+ .../model_ops/attentions/kimi_mla_gdn_attn.py | 40 +++++++++------
+ tests/test_gdn_state_relocation.py            | 49 +++++++++++++++++--
+ 2 files changed, 69 insertions(+), 20 deletions(-)
+
+diff --git a/atom/model_ops/attentions/kimi_mla_gdn_attn.py b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+index 8bd895784..7d29b731a 100644
+--- a/atom/model_ops/attentions/kimi_mla_gdn_attn.py
++++ b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+@@ -267,16 +267,6 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
+             return tensors
+ 
+-        if config.pipeline_parallel_size > 1 and self.model_runner.has_mla_indexer:
+-            # A PP stage places its MLA rows and KDA slots by layer; a sparse
+-            # MLA model's indexer regions have no such placement.
+-            raise NotImplementedError(
+-                f"{model_type} disaggregated serving does not support pipeline "
+-                "parallelism with a sparse MLA indexer (pipeline_parallel_size="
+-                f"{config.pipeline_parallel_size}). Run the P and D instances "
+-                "with PP=1."
+-            )
+-
+         tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
+         ring_segments = self._ring_slot_tp_segments()
+         num_kda = len(tensors.slot_regions) - len(ring_segments)
+@@ -311,10 +301,30 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             # g * (peer regions / groups) + start_layer + l. The MLA rows and
+             # KDA slots are each numbered over their own kind only, so that
+             # placement would write one layer's KV or state over another's.
++            # A sparse MLA model (Kimi-K3.1's DSA) publishes its index rows after
++            # the MLA rows; the base builder already numbers both in the PP=1
++            # peer's order, so its MLA half must equal the placement here.
++            num_mla = len(self.pool_rows.get(MLA_ROWS, {}))
++            indexer = self.model_runner.has_mla_indexer
+             mla, slots = self._pp_consumer_region_indices(
+-                len(tensors.block_regions), len(tensors.slot_regions)
++                num_mla if indexer else len(tensors.block_regions),
++                len(tensors.slot_regions),
+             )
+-            tensors.block_region_consumer_indices = mla
++            if indexer:
++                base = tensors.block_region_consumer_indices
++                if (
++                    base is None
++                    or len(base) != len(tensors.block_regions)
++                    or list(base[:num_mla]) != mla
++                ):
++                    raise RuntimeError(
++                        "PP disaggregation: the MLA builder's consumer indices "
++                        f"{None if base is None else list(base[:num_mla])} disagree "
++                        f"with the hybrid's MLA placement {mla} over "
++                        f"{len(tensors.block_regions)} PAGE regions"
++                    )
++            else:
++                tensors.block_region_consumer_indices = mla
+             tensors.slot_region_consumer_indices = slots
+         return tensors
+ 
+@@ -369,9 +379,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         layers, group by group (conv, SSM, then ReplaySSM's records and its
+         one cursor), the same order `state_slot_regions` publishes here.
+ 
+-        Only dense MLA rows are placed, as Kimi-K3 has: `get_kv_transfer_tensors`
+-        refuses a sparse MLA model (`has_mla_indexer`, e.g. `glm5_next_text`)
+-        under PP before this.
++        Only MLA rows are placed; a sparse MLA model's index rows keep the
++        base builder's placement (`AiterMLAMetadataBuilder.get_kv_transfer_tensors`),
++        which numbers them after every KV row of the peer.
+         """
+         runner = self.model_runner
+         num_hidden_layers = runner.config.hf_config.num_hidden_layers
+diff --git a/tests/test_gdn_state_relocation.py b/tests/test_gdn_state_relocation.py
+index 6fb9ac354..d1d939128 100644
+--- a/tests/test_gdn_state_relocation.py
++++ b/tests/test_gdn_state_relocation.py
+@@ -366,7 +366,28 @@ SECOND_STAGE_ROWS = {
+ }
+ 
+ 
+-def kimi_builder(kv_transfer_config, pp_size=1, replayssm=False):
++class _SparseMLABase:
++    """`AiterMLAMetadataBuilder` for a DSA model on the second PP stage: its MLA
++    row, then its index row, numbered for the PP=1 peer (2 MLA rows, so the
++    index rows start at 2; the stage's index layer is the peer's second)."""
++
++    BLOCKS = 7
++    CONSUMER_INDICES = [1, 3]
++
++    def get_kv_transfer_tensors(self):
++        tensors = KVTransferTensors(
++            pages=[
++                PageRegion(KVTransferRegion(0x1000, 64 * self.BLOCKS, 64)),
++                PageRegion(KVTransferRegion(0x9000, 16 * self.BLOCKS, 16)),
++            ],
++            slot_regions=[],
++            block_region_consumer_indices=list(self.CONSUMER_INDICES),
++        )
++        tensors.set_block_count(self.BLOCKS)
++        return tensors
++
++
++def kimi_builder(kv_transfer_config, pp_size=1, replayssm=False, base=_MLABase):
+     """A K3 builder over the relocation fixture's caches.
+ 
+     Concrete rather than a `SimpleNamespace` because the method under test
+@@ -374,7 +395,7 @@ def kimi_builder(kv_transfer_config, pp_size=1, replayssm=False):
+     answer is the base class's to give.
+     """
+ 
+-    class _Builder(K3._KimiMLAGDNCommon, _MLABase):
++    class _Builder(K3._KimiMLAGDNCommon, base):
+         def __init__(self):  # the real one wants a live ModelRunner
+             pass
+ 
+@@ -492,11 +513,29 @@ def test_moriio_keeps_refusing_pp():
+         builder.get_kv_transfer_tensors()
+ 
+ 
+-def test_a_sparse_mla_model_keeps_refusing_pp():
+-    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2)
++def test_a_sparse_mla_pp_stage_keeps_the_base_index_placement():
++    """Kimi-K3.1's DSA index rows follow the MLA rows; the base builder numbers
++    them for the peer, and the hybrid places only the MLA row and the KDA slots."""
++    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2, base=_SparseMLABase)
++    builder.model_runner.has_mla_indexer = True
++
++    tensors = builder.get_kv_transfer_tensors()
++
++    assert tensors.block_region_consumer_indices == [1, 3]
++    assert tensors.slot_region_consumer_indices == [3, 4, 5, 9, 10, 11]
++
++
++def test_a_sparse_mla_pp_stage_refuses_a_base_placement_that_disagrees():
++    """Base and hybrid both place the MLA row by layer number; if they differ,
++    a transfer would write one layer's KV over another's."""
++
++    class _Shifted(_SparseMLABase):
++        CONSUMER_INDICES = [0, 3]
++
++    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2, base=_Shifted)
+     builder.model_runner.has_mla_indexer = True
+ 
+-    with pytest.raises(NotImplementedError, match="sparse MLA indexer"):
++    with pytest.raises(RuntimeError, match="disagree"):
+         builder.get_kv_transfer_tensors()
+ 
+ 
+-- 
+2.43.0
+

@@ -3,7 +3,7 @@
 Applied in file order by `image/Dockerfile`: amd_kernels over b0f594c, aiter over `/app/aiter-test` (641abec0c), then
 ATOM over `/app/ATOM` (4677a6122), then the Mooncake diff over the base's Mooncake 206d6340 tree. Sources:
 `rbrugaro-amd/aiter` `infx/v2/aiter-rocm10`, `rbrugaro-amd/ATOM` `infx/v2/bundle2-lin` (= `infx/v2/k31-rocm10` +
-`infx/v2/tier-state` + `infx/v2/handoff` + `infx/v2/decode`, as `infx/v2/bundle3-lin`), amd-kernels `infx/v2/akr-decode`. Every behaviour change is behind an env flag unless the row says "always"; the recipe sets the flags.
+`infx/v2/tier-state` + `infx/v2/handoff` + `infx/v2/decode`, as `infx/v2/bundle3-lin`; PP8/DP16 on top: `infx/v2/ep-on-bundle3`; aiter PP8/DP16: `infx/v2/aiter-ep`), amd-kernels `infx/v2/akr-decode`. Every behaviour change is behind an env flag unless the row says "always"; the recipe sets the flags.
 
 Upstream status checked 2026-12-14. Candidate = worth proposing upstream (generic, measured or clearly correct).
 
@@ -55,6 +55,28 @@ Dropped as dead experiments: stream priority, `DEFER_SYNC_SCHEDULE`, `ANCHOR_TIE
 | 0061, 0063 | supersede keeps each chain's last two state images (siblings and rewritten tails resume from the older one) | `OFFLOAD_STATE_SUPERSEDE_LAG` | prefill | local | with 0043 |
 | 0062 | `[TIER-LOOKUP]` carries the server request id | with `ATOM_TIER_LOOKUP_LOG` | prefill | local | with 0046 |
 | 0064 | GPU memory held back from the KV budget for post-sizing allocations (RCCL scratch) | `ATOM_KV_EXTRA_RESERVE_GB` | any | local | yes |
+| 0065, 0072 | PP mailbox (+ prefix bank) | `ATOM_PP_MAILBOX` | PP8 prefill | port of #3949 | is upstream PR |
+| 0066 | per-stage checkpoint store, PP compile factor | `ATOM_PP_STATE_CHECKPOINT_SLOTS` | PP8 prefill | local (endpoints 0103) | yes |
+| 0067, 0073, 0075-0077 | PP aux capture for the GQA draft, KV-ready event, P/D from PP with the DSA indexer, ring under PP, drafterless stages | PP only | PP8 prefill | local | yes |
+| 0068 | `num_accepted_tokens` copy mode | `ATOM_K3_NUM_ACC_ASYNC` | DP16 decode | local | maybe |
+| 0069 | routed MXFP4 | `ATOM_K3_ROUTED_MXFP4` | DP16 decode | local | yes |
+| 0070-0071 | state segments; offload pool scale per PP stage | `ATOM_K3_STATE_SEGMENTS`, `ATOM_OFFLOAD_POOL_SCALE` | PP8 prefill | local | yes |
+| 0074, 0091 | DEMOTE_FIRST_RESTORE on #3700's LRU (+ test) | `ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE` | PP8 prefill | local | after a run |
+| 0078-0080 | dense HIP DSA prefill scoring | `ATOM_DSA_PREFILL_DENSE_HIP` | prefill | ROCm/ATOM#4373 head (ours, open) | is upstream PR |
+| 0081-0082 | device sparse-MLA prefill plan | `ATOM_MLA_PREFILL_DEVICE_PLAN` | prefill | local | yes |
+| 0083 | conv1d tile | `ATOM_CAUSAL_CONV1D_TILE` | prefill | local | yes |
+| 0084 | offload stream priority | `ATOM_OFFLOAD_STREAM_PRIORITY` | prefill | local | after ROCm 10 check |
+| 0085 | MegaMoEInternode backend (two-node EP) | `--moe-backend mega` across nodes | DP16/EP16 decode | local | yes |
+| 0086 | DP-padded verify gives each request q keys | dense non-DCP verify | DP16 decode | local | yes (fix) |
+| 0087-0088 | DP decode load placement | `--dp-decode-ctx-tokens-per-request` | DP16 decode | ROCm/ATOM#4107 head (open) | is upstream PR |
+| 0089-0090 | KDA f_a strided; fused ring prep | `ATOM_K3_KDA_F_A_STRIDED`, `ATOM_K3_DSPARK_FUSED_RING_PREP` | decode | local | yes |
+| 0092 | opus flat-row MLA decode on aiter `mla_flat` (declines DSA layers, so inert for K3.1) | `ATOM_OPUS_MLA` | dense-MLA decode | ROCm/ATOM#2961 net diff (open) | is upstream PR |
+
+aiter 0007-0017 (PP8 / DP16-EP16): 0007 MegaMoEInternode stale-L1 fix (ROCm/aiter#9157, ours, open); 0008-0012
+MegaMoEInternode test options, skip empty experts, live-row rail, deferred reap (`AITER_MEGAMOE_INTERNODE_*`, local);
+0013 tgemm row-strided A (local); 0014 MXMOE GEMM1 `_ps` names (port of open #8641); 0015-0017 `mla_flat` helpers
+(port of open #9178, needed by ATOM 0092). Triage of the 128 old PP8/DP16 commits:
+`/shared_nfs/rbrugaro/infx_k31_atom_v2/triage/EP_TRIAGE.md`.
 
 ## amd_kernels (over b0f594c)
 

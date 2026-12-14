@@ -72,7 +72,8 @@ RUN --mount=type=bind,source=image/patches/aiter,target=/tmp/patches \
     GPU_ARCHS="${GPU_ARCH_LIST}" python3 /tmp/scripts/aiter_prebuild_module.py module_quick_reduce_scatter; \
     rm -rf /app/aiter-test/aiter/jit/build/module_quick_reduce_scatter/build; \
     python3 -c "from aiter.dist.device_communicators import quick_rs_ag as q; import aiter.ops.quick_reduce_scatter, \
-aiter.ops.topk_decode_gate; assert hasattr(q, 'QuickRsAg')"
+aiter.ops.topk_decode_gate; assert hasattr(q, 'QuickRsAg')"; \
+    python3 -c "from aiter.ops.opus.mla_flat import OpusMlaFlatDecode, min_batch, unsupported_reason, supports"
 
 RUN --mount=type=bind,source=image/patches/atom,target=/tmp/patches \
     set -eux; cd /app/ATOM; \
@@ -91,6 +92,31 @@ RUN set -eux; \
     python3 -c "from aiter.jit.core import AITER_CONFIGS as C; print(C.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE)"; \
     rm -rf /tmp/aiter_configs
 
+# PP8 prefill + DP16/EP16 decode tables. aiter raises on the first lookup when two tables share a shape key, so the
+# config import is the build-time duplicate check. hipBLASLt rows are left out: their solution indices are ROCm-build
+# specific.
+COPY tuned/ep/ ${INFX_ROOT}/tuned-ep/
+RUN set -eux; \
+    cp -v ${INFX_ROOT}/tuned-ep/prefill/*.csv ${INFX_ROOT}/tuned-ep/decode/*.csv ${INFX_ROOT}/tuned-ep/endpoints/*.csv \
+          /app/aiter-test/aiter/configs/model_configs/; \
+    python3 -c "from aiter.jit.core import AITER_CONFIGS as C; print(C.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE, \
+C.AITER_CONFIG_GEMM_BF16_FILE, C.AITER_CONFIG_FMOE_FILE)"; \
+    rm -rf /tmp/aiter_configs
+
+RUN --mount=type=bind,source=image/scripts,target=/tmp/scripts \
+    set -eux; cd /app/aiter-test; \
+    for m in module_gemm_a8w8_bpreshuffle module_gemm_a8w8_bpreshuffle_cktile; do \
+      [ -f aiter/jit/$m.so ] || GPU_ARCHS="${GPU_ARCH_LIST}" CU_NUM=256 python3 /tmp/scripts/aiter_prebuild_module.py $m; \
+      rm -rf aiter/jit/build/$m/build; \
+    done
+
+# MegaMoEInternode's MoRI NIC rings must sit in pinned host memory for GPU-direct RDMA on these VFs; the DP16/EP16
+# decode recipe preloads it (LD_PRELOAD=/opt/infx/lib/ringshim3.so RINGSHIM_MODE=lib).
+RUN --mount=type=bind,source=image/tools,target=/tmp/tools \
+    set -eux; mkdir -p ${INFX_ROOT}/lib; \
+    gcc -O2 -shared -fPIC -o ${INFX_ROOT}/lib/ringshim3.so /tmp/tools/ringshim3.c -ldl -lpthread; \
+    nm -D ${INFX_ROOT}/lib/ringshim3.so | grep -q ' T hipExtMallocWithFlags'
+
 RUN --mount=type=bind,source=.,target=/tmp/ctx \
     set -eux; \
     { echo "base ${BASE_IMAGE}"; \
@@ -98,4 +124,4 @@ RUN --mount=type=bind,source=.,target=/tmp/ctx \
       echo "aiter $(git -C /app/aiter-test rev-parse HEAD) over ${AITER_BASE_COMMIT}"; \
       echo "amd_kernels ${AMD_KERNELS_COMMIT}"; \
       echo "mooncake ${MOONCAKE_REF}"; } > ${INFX_ROOT}/MANIFEST; \
-    (cd /tmp/ctx && find image/patches tuned -type f | sort | xargs sha256sum) > ${INFX_ROOT}/SHA256SUMS
+    (cd /tmp/ctx && find image/patches image/tools tuned -type f | sort | xargs sha256sum) > ${INFX_ROOT}/SHA256SUMS

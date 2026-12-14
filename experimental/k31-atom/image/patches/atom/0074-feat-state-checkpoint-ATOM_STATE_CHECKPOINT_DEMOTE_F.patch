@@ -1,0 +1,80 @@
+From 688bbe080fd2422ff3047d2b91aad06bb332dac3 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 16:50:08 +0000
+Subject: [PATCH 74/92] feat(state-checkpoint):
+ ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE spends a read anchor first
+
+Endpoints b79a25533 (with its 0103 REFRESH_FIRST_RESTORE=0 prerequisite),
+re-done on upstream's one-LRU checkpoint store (#3700): on an image's first
+restore the store puts it at the cold end (time -inf, as demote() does) instead
+of the warm end. Upstream already demotes a predecessor once its successor is
+restored; this spends it one turn earlier. Default off. The upstream PR with
+the same env names, ROCm/ATOM#3697, predates #3700 and no longer applies.
+
+(cherry picked from commit b79a25533a5322ab5b93b67f9e9e10255831b581, re-implemented)
+---
+ atom/model_engine/page_unit_checkpoint.py | 12 ++++++++++--
+ atom/utils/envs.py                        | 10 ++++++++++
+ docs/environment_variables.md             |  1 +
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/atom/model_engine/page_unit_checkpoint.py b/atom/model_engine/page_unit_checkpoint.py
+index b8db5d132..4c8a8f9fd 100644
+--- a/atom/model_engine/page_unit_checkpoint.py
++++ b/atom/model_engine/page_unit_checkpoint.py
+@@ -699,8 +699,16 @@ class PageUnitCheckpointStore:
+         record = self.records[checkpoint_id]
+         record.pin_count += 1
+         record.restores += 1
+-        self._lru.move_to_end(checkpoint_id)
+-        self._lru[checkpoint_id] = monotonic()
++        if record.restores == 1 and envs.ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE:
++            # A session's prompt-end anchor is read once, by its next turn,
++            # which files the anchor that supersedes it: spend it first rather
++            # than wait for the successor's restore to demote it
++            # (`rerank_checkpoints`). Read again, it is shared and kept warm.
++            self._lru.move_to_end(checkpoint_id, last=False)
++            self._lru[checkpoint_id] = float("-inf")
++        else:
++            self._lru.move_to_end(checkpoint_id)
++            self._lru[checkpoint_id] = monotonic()
+         op = CheckpointRestoreOp(
+             dst_slot=dst_slot,
+             unit_ids=record.unit_ids,
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 37299a34c..38a6311c0 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -723,6 +723,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
+         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
+     ),
++    # Set to 1 so that a PAGE-backed state checkpoint's first restore moves it
++    # to the cold end of the store's LRU instead of the warm end: a session's
++    # prompt-end anchor, read by its next turn (which files the anchor that
++    # supersedes it), is then spent before every image not yet read, rather
++    # than when its successor is restored (`rerank_checkpoints`, #3700). An
++    # image restored again is shared and refreshed as before. Kimi-K3.1 PP8
++    # P/D prefill (endpoints, pre-#3700): computed tokens 18.4% -> 4.6%.
++    "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE": lambda: _flag_env(
++        "ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE"
++    ),
+     # Kimi-K3 latent MoE: quantize `routed_expert_{up,down}_proj` (stored BF16
+     # in the checkpoint) to MXFP4 after load, as before #2776 made a layer the
+     # checkpoint stores unquantized stay BF16. ~7 GB/rank of replicated weight
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 5494c9a06..3f120f65e 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -582,6 +582,7 @@ flag below. Details in the state-checkpoint section of the
+ | Variable | Type | Default | Description |
+ |----------|------|---------|-------------|
+ | **ATOM_STATE_CHECKPOINT_DEMAND** | bool | 1 (true) | Set to `0` to stop a prefix hit that was refused for want of a checkpoint from placing a rung of its own, leaving the prompt-end anchor as the only placement. Overrides `--state-checkpoint-demand`, so the policy can be A/B'd without editing a launch script. The rung is most of the checkpoint write traffic and little of the read-back, and every write evicts something — `StateSlotPool.mark_speculative` carries the measurement. |
++| **ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE** | bool | 0 | `1` moves a PAGE-backed state checkpoint to the cold end of the store's LRU on its first restore: a session's prompt-end anchor, read by its next turn, is spent first instead of when its successor is restored (`rerank_checkpoints`). An image restored again is shared and kept warm. Kimi-K3.1 PP8 P/D prefill (pre-#3700 base) measured computed tokens 18.4% -> 4.6%. |
+ | **ATOM_STATE_CHECKPOINT_END_MARGIN** | int | 0 | Minimum number of prompt tokens left after the prompt-end anchor. The anchor goes on the last hash-block boundary at least `max(successor room, min final prefill rows, margin)` tokens before the prompt end: the largest of the three, not their sum. A chat template can re-render the tail of a prompt when the next user turn is appended: Qwen3.5's generation prompt ends in `<think>\n`, which the next turn drops, so the next prompt diverges at P-2 and an anchor whose last block covers P-2 (every prompt with P % 16 == 1) is never matched again. Set it to the template's generation-prompt length (`5` for Qwen3.5) to keep the anchor before that suffix. `0` keeps the old placement. Cost when the next turn does resend the prompt verbatim: the anchor moves back by up to `ceil((margin - room) / block)` hash blocks of recompute, where room is the larger of the other two terms: at most one block while the margin exceeds the room by no more than one block (Qwen3.5: margin 5, PAGE room 0, block 16), several for a larger margin. A prompt shorter than `margin + one block` keeps no anchor at all. |
+ | **ATOM_SCHED_RETAIN_WAITING_PREFIX** | bool | 0 (false) | Queue-aware eviction: free cached KV blocks and PAGE checkpoints whose hash is in the prompt chain of one of the first 64 waiting requests are spent after all other reusable content, the request furthest back in the queue first. Under FIFO admission plain LRU spends the queue head's prefix first. Order only: nothing is pinned. |
+ | **ATOM_SCHED_DROP_SUPERSEDED_CKPT** | bool | 0 (false) | Release an earlier turn's PAGE prompt-end anchor once a deeper image on the same prompt chain is READY, instead of keeping it until the LRU reaches it. Rungs and decode images are kept; an image being offloaded is released once its store settles. An anchor a waiting request claims (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) is kept unless the first waiting request that claims it also reaches the deeper image. It can still release an image another request would use (perf only, output unchanged: that request reloads or recomputes the prefix): requests with identical prompts (n > 1 sampling, retries) share one anchor, and a forked session landing deeper releases its parent's unless the parent's next turn is already waiting. With a chat template that re-renders its generation-prompt tail (Qwen3.5), set `ATOM_STATE_CHECKPOINT_END_MARGIN`: otherwise a turn that diverges inside the newer anchor's block loses the fallback to the older anchor. |
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From b30be6c3d493bfd3d097f6959513c2fc887eb3f6 Mon Sep 17 00:00:00 2001
 From: Yi <hyi@amd.com>
 Date: Sun, 6 Dec 2026 20:55:40 +0800
-Subject: [PATCH 08/63] docs(offload): say that dense metadata uploads are
+Subject: [PATCH 08/92] docs(offload): say that dense metadata uploads are
  ordered on the preparation stream
 
 The uploads now only enqueue on the current stream, so the kernels have to

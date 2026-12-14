@@ -1,0 +1,189 @@
+From 27b56a79682d9bb1bddbd949dc3aa1ad6bc2661c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 16:47:07 +0000
+Subject: [PATCH 68/92] feat(gdn): ATOM_K3_NUM_ACC_ASYNC=blocking publishes
+ num_accepted_tokens with one blocking copy
+
+Squash of endpoints k3pd 0204 (8e00f1df7, blocking copy) and 0210 (8edf030c3, the
+switch), with the default flipped back to upstream: unset or "1" keeps #2590's
+non-blocking copy, "blocking" is the endpoints decode behaviour (DSpark acceptance
+collapsed ~20 min into a PP8 P/D C128 run on ROCm 7.2.4 without it), "0" the
+pre-#2590 per-request stores. One image serves the TP8/DCP8 layout unchanged.
+
+(cherry picked from commit 8e00f1df7851233d379988ba2a5314f87de1d9af)
+(cherry picked from commit 8edf030c37ccd154325bb4577e588f25f8b1328e)
+---
+ atom/model_ops/attentions/gdn_attn.py | 21 ++++++
+ atom/utils/envs.py                    |  9 +++
+ tests/test_gdn_num_acc_async.py       | 92 +++++++++++++++++++++++++++
+ 3 files changed, 122 insertions(+)
+ create mode 100644 tests/test_gdn_num_acc_async.py
+
+diff --git a/atom/model_ops/attentions/gdn_attn.py b/atom/model_ops/attentions/gdn_attn.py
+index 2408bd4c9..90305dbc1 100644
+--- a/atom/model_ops/attentions/gdn_attn.py
++++ b/atom/model_ops/attentions/gdn_attn.py
+@@ -86,6 +86,10 @@ def _log_no_decode_checkpoints() -> None:
+         "beyond conv and SSM that a decode boundary's image does not rebuild."
+     )
+ 
++# How `prepare_num_accepted_tokens` publishes the row (ATOM_K3_NUM_ACC_ASYNC,
++# read once): unset/"1" = one non-blocking copy (upstream), "blocking" = one
++# blocking copy, "0" = reset plus per-request stores. See the envs entry.
++_NUM_ACC_ASYNC = envs.ATOM_K3_NUM_ACC_ASYNC
+ 
+ _GDN_SSM_DTYPES = {
+     "fp32": torch.float32,
+@@ -1605,6 +1609,15 @@ class GDNStateMixin(PoolRowsMixin):
+         `CpuGpuBuffer` is not used: its GPU half would be per PP ring slot,
+         while this destination is one tensor shared by every slot.
+         """
++        if _NUM_ACC_ASYNC == "0":
++            # ATOM_K3_NUM_ACC_ASYNC=0: reset plus one blocking scalar store
++            # per request (the pre-#2590 path Kimi-K3 C1 was verified with).
++            self.num_accepted_tokens.fill_(1)
++            if self.model_runner.tokenID_processor.num_bonus is None:
++                return
++            for idx, nb in enumerate(self.model_runner.tokenID_processor.num_bonus):
++                self.num_accepted_tokens[idx] = nb + 1
++            return
+         num_bonus = self.model_runner.tokenID_processor.num_bonus
+         if num_bonus is None:
+             self.num_accepted_tokens.fill_(1)
+@@ -1612,6 +1625,14 @@ class GDNStateMixin(PoolRowsMixin):
+         num_bonus = np.asarray(num_bonus, dtype=np.int32)
+         host = np.ones(self.num_accepted_tokens.shape, dtype=np.int32)
+         host[: num_bonus.shape[0]] = num_bonus + 1
++        if _NUM_ACC_ASYNC == "blocking":
++            # ATOM_K3_NUM_ACC_ASYNC=blocking: one blocking copy. With the
++            # non-blocking one, Kimi-K3 DSpark acceptance collapsed ~20 min
++            # into a PP8 P/D C128 run on ROCm 7.2.4 (3.0 -> 1.5 toks/fwd), i.e.
++            # the pageable source was read after it was gone or rewritten.
++            self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=False)
++            return
++        # Default (unset, or "1"): #2590's non-blocking copy.
+         self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=True)
+ 
+     def prepare_gdn_metadata(
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 2290f0e84..c48413487 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -723,6 +723,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
+         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
+     ),
++    # How the GDN/KDA `num_accepted_tokens` row (num_bonus + 1 per request, 1
++    # elsewhere) reaches the GPU each spec-decode step, kept as the raw string.
++    # Unset or "1": one non-blocking pageable copy (#2590, upstream default).
++    # "blocking": one blocking whole-row copy; the PP8 P/D DP16 decode ran it
++    # (at C128 on ROCm 7.2.4 the non-blocking copy collapsed DSpark acceptance
++    # ~20 min in, 3.0 -> 1.5 toks/fwd). "0": reset plus one blocking scalar
++    # store per request (the pre-#2590 path). Read once, when gdn_attn is
++    # imported.
++    "ATOM_K3_NUM_ACC_ASYNC": lambda: os.getenv("ATOM_K3_NUM_ACC_ASYNC", ""),
+     # Tokens kept between the prompt-end state checkpoint and the prompt end,
+     # at least; the backend's own successor room still applies when it is
+     # larger. A chat template rewrites the tail of an assistant turn when the
+diff --git a/tests/test_gdn_num_acc_async.py b/tests/test_gdn_num_acc_async.py
+new file mode 100644
+index 000000000..9025a805c
+--- /dev/null
++++ b/tests/test_gdn_num_acc_async.py
+@@ -0,0 +1,92 @@
++# SPDX-License-Identifier: MIT
++"""ATOM_K3_NUM_ACC_ASYNC picks how `prepare_num_accepted_tokens` writes the row.
++
++Unset (or "1") keeps upstream's one non-blocking copy; "blocking" is one
++blocking copy; "0" is the reset plus per-request stores. All must publish the
++same values into the same storage. CPU only, like test_gdn_num_accepted_tokens.
++"""
++
++import os
++
++import pytest
++import torch
++from torch.utils._python_dispatch import TorchDispatchMode
++
++from test_gdn_num_accepted_tokens import (
++    STEPS,
++    gdn_attn,
++    make_builder,
++    per_element_reference,
++)
++
++
++class CopyCalls(TorchDispatchMode):
++    """Record (op, non_blocking) for in-place writes into one storage."""
++
++    def __init__(self, storage_ptr):
++        super().__init__()
++        self.storage_ptr = storage_ptr
++        self.writes = []
++
++    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
++        kwargs = kwargs or {}
++        name = func._schema.name
++        target = args[0] if args else None
++        if (
++            name.endswith("_")
++            and isinstance(target, torch.Tensor)
++            and target.untyped_storage().data_ptr() == self.storage_ptr
++        ):
++            nb = kwargs.get("non_blocking", args[2] if len(args) > 2 else False)
++            self.writes.append((name, bool(nb)))
++        return func(*args, **kwargs)
++
++
++@pytest.mark.skipif(
++    "ATOM_K3_NUM_ACC_ASYNC" in os.environ, reason="flag set in the environment"
++)
++def test_unset_flag_reads_empty():
++    assert gdn_attn._NUM_ACC_ASYNC == ""
++
++
++@pytest.mark.parametrize("mode", ["", "0", "1", "2", "blocking"])
++def test_values_match_on_every_path(monkeypatch, mode):
++    monkeypatch.setattr(gdn_attn, "_NUM_ACC_ASYNC", mode)
++    builder = make_builder(None)
++    ptr = builder.num_accepted_tokens.data_ptr()
++    oracle = torch.ones(builder.num_accepted_tokens.shape, dtype=torch.int32)
++    for num_bonus in STEPS:
++        builder.model_runner.tokenID_processor.num_bonus = num_bonus
++        builder.prepare_num_accepted_tokens(batch=None)
++        per_element_reference(oracle, num_bonus)
++        assert builder.num_accepted_tokens.tolist() == oracle.tolist(), num_bonus
++        assert builder.num_accepted_tokens.data_ptr() == ptr
++
++
++@pytest.mark.parametrize(
++    "mode, expected",
++    [
++        ("", [("aten::copy_", True)]),
++        ("2", [("aten::copy_", True)]),
++        ("1", [("aten::copy_", True)]),
++        ("blocking", [("aten::copy_", False)]),
++    ],
++)
++def test_copy_paths_issue_one_copy(monkeypatch, mode, expected):
++    monkeypatch.setattr(gdn_attn, "_NUM_ACC_ASYNC", mode)
++    builder = make_builder([1, 0, 3])
++    rec = CopyCalls(builder.num_accepted_tokens.untyped_storage().data_ptr())
++    with rec:
++        builder.prepare_num_accepted_tokens(batch=None)
++    assert rec.writes == expected
++
++
++def test_store_path_resets_then_stores_per_request(monkeypatch):
++    monkeypatch.setattr(gdn_attn, "_NUM_ACC_ASYNC", "0")
++    builder = make_builder([1, 0, 3])
++    rec = CopyCalls(builder.num_accepted_tokens.untyped_storage().data_ptr())
++    with rec:
++        builder.prepare_num_accepted_tokens(batch=None)
++    names = [n for n, _ in rec.writes]
++    assert names[0] == "aten::fill_"
++    assert len(names) == 1 + 3
+-- 
+2.43.0
+

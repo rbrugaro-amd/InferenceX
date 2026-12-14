@@ -1,0 +1,68 @@
+From f56e9cf71d02d52102b15b6f67afc3ce7966ad9e Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Tue, 8 Dec 2026 23:03:52 +0000
+Subject: [PATCH 82/92] fix(mla): build the device plan's pinned host table on
+ the CPU under a CUDA default device
+
+The model runner can run the metadata builder inside a CUDA default-device
+context; a device-less torch.tensor() then lands on the GPU and pin_memory()
+raises 'cannot pin torch.cuda.IntTensor'. Seen on the first serving start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4a865b7b1fac44aa63243f0a03a81ee608c42b07)
+(cherry picked from commit 837d739943f89c9672e39380391f15d210fd3867)
+---
+ atom/model_ops/sparse_mla_work_plan.py |  5 ++++-
+ tests/test_mla_prefill_device_plan.py  | 18 ++++++++++++++++++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/atom/model_ops/sparse_mla_work_plan.py b/atom/model_ops/sparse_mla_work_plan.py
+index 545c94bf6..3440c3b82 100644
+--- a/atom/model_ops/sparse_mla_work_plan.py
++++ b/atom/model_ops/sparse_mla_work_plan.py
+@@ -149,8 +149,11 @@ class WholeRowPlanner:
+         ikey = (rows, num_workers, str(device))
+         indptr = self._indptr.get(ikey)
+         if indptr is None:
++            # Explicitly on the host: the model runner may run under a CUDA
++            # default-device context, where a device-less torch.tensor() would
++            # land on the GPU and cannot be pinned.
+             indptr = torch.tensor(
+-                whole_row_work_indptr(rows, lanes), dtype=torch.int32
++                whole_row_work_indptr(rows, lanes), dtype=torch.int32, device="cpu"
+             ).pin_memory()
+             if len(self._indptr) > 64:
+                 self._indptr.clear()
+diff --git a/tests/test_mla_prefill_device_plan.py b/tests/test_mla_prefill_device_plan.py
+index 2c6e659f4..fbc16ff3b 100644
+--- a/tests/test_mla_prefill_device_plan.py
++++ b/tests/test_mla_prefill_device_plan.py
+@@ -64,6 +64,24 @@ def _python_items(rows, kv_indptr, lanes):
+ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+ 
+ 
++@gpu
++def test_plan_under_cuda_default_device():
++    # The model runner can run under a CUDA default-device context; the planner's
++    # pinned host table must still be built on the CPU.
++    dev = torch.device("cuda")
++    rows, w = 64, 256
++    kv_indptr = torch.arange(0, rows + 1, dtype=torch.int32, device=dev) * 16
++    work = {
++        "work_meta_data": torch.zeros(2, dtype=torch.int64, device=dev),
++        "work_indptr": torch.zeros(w + 1, dtype=torch.int32, device=dev),
++        "work_info_set": torch.zeros((rows, 8), dtype=torch.int32, device=dev),
++        "reduce_indptr": torch.ones(w + 1, dtype=torch.int32, device=dev),
++    }
++    with torch.device("cuda"):
++        WholeRowPlanner(xcd_order=True).plan(kv_indptr, rows, work)
++    torch.cuda.synchronize()
++    assert work["work_indptr"].tolist() == whole_row_work_indptr(rows, whole_row_lanes(w, True))
++
+ @gpu
+ @pytest.mark.parametrize("xcd", [True, False])
+ def test_device_items_match_reference(xcd):
+-- 
+2.43.0
+

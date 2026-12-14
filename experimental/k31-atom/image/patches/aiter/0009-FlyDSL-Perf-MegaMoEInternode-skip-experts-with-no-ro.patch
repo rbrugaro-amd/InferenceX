@@ -1,0 +1,240 @@
+From 60663396ed19dafd7442a7c15fd2aa7ec6c58937 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Tue, 8 Dec 2026 21:03:23 +0000
+Subject: [PATCH 09/17] [FlyDSL] [Perf] MegaMoEInternode: skip experts with no
+ routes on the unsplit path
+
+On the unsplit Stage1 path (split_local=0, every K3 row up to TPR 256)
+each local expert owns a static tile group, and an expert that receives no
+route still had that group padded, queued for GMM1 and visited by GEMM2.
+Every forward therefore streamed all local experts' W1 and W2 -- 56 x 16.9
+MB per rank for Kimi-K3 at EP16 -- however few rows it carried. A decode
+step (5-40 live rows per rank, often fewer than 16 experts hit per rank)
+paid the full-load GEMM time.
+
+With skip_empty_experts (new constructor argument, default True) an empty
+expert keeps its static group in the allocator, but:
+- consumer 0 does not complete its arrival count, so it is never queued;
+- the sealer leaves it out of the sorted view (num_valid, the GEMM2
+  permutation, tile_row padding) and stores the queued-group count into
+  tile_alloc before publishing h1_queue_eos, which is the bound GMM1
+  consumers exit on.
+The split path (split_local=1) never allocated groups for empty experts and
+is unchanged. The kernel name gains "_se".
+
+Two-node EP16 (2 x 8 MI355X, Pollara), K3 a4w4 situv2, comm_quant fp8,
+TPR 64, us per forward (GPU events, mean of rank means, 20 replays):
+
+  live rows/rank   eplb before/after   random before/after
+  1                285 / 187           288 / 185
+  5                290 / 230           289 / 216
+  10               289 / 288           292 / 250
+  20               290 / 292           291 / 279
+  40               293 / 293           295 / 296
+  64 (full)        297 / 297           304 / 307
+  5 rows on 3 of 16 ranks (eplb): 284 / 194
+  TPR 256, 1 row/rank: 445 / 279
+
+All test checks pass (eager vs MoRI, replays, changed input, swapped
+routing, variable rows, all-empty rows) on eplb/random/permuted/zipf-1.0/
+hot-rank0, and 336 graph replays with routing that changes every call and
+concentrates on 16..896 experts match the MoRI reference row by row (worst
+row relL2 0.029) at TPR 32/64/256. The test gains --no-skip-empty for A/B.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d742cbb19e1232f0ac6766e128afa10980148a93)
+---
+ .../mega_moe_internode/mega_moe_internode.py  |  9 +++-
+ .../kernels/mega_moe_internode/stage1.py      | 46 +++++++++++++++++--
+ .../multigpu_tests/test_megamoe_internode.py  |  7 +++
+ 3 files changed, 57 insertions(+), 5 deletions(-)
+
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py b/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
+index dd1d32a21..391bf636a 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
+@@ -294,6 +294,11 @@ class MegaMoEInternode:
+       Above ``max_tok_per_rank`` 1024 the rail regions are packed into MRs of
+       at most 1 GiB; a capacity whose single region exceeds that is rejected.
+     * ``gpus_per_node``: must be 8.
++    * ``skip_empty_experts`` (default True): on the unsplit Stage1 path
++      (``split_local=0``) an expert that receives no route this forward is
++      neither computed by GMM1 nor visited by GEMM2, so a decode-size call
++      streams only the weights of the experts it hits. False restores the
++      fully padded group every local expert used to run.
+ 
+     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
+     unused slot.  Other values are not checked and their routes are dropped.
+@@ -323,7 +328,7 @@ class MegaMoEInternode:
+         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
+         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
+         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+-        gpus_per_node: int = GPUS_PER_NODE):
++        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True):
+     # fmt: on
+         if mega_scheme != "fixedslot":
+             raise ValueError("mega_scheme must be 'fixedslot'")
+@@ -356,6 +361,7 @@ class MegaMoEInternode:
+         self.epr = self.experts // self.world_size
+         self.topk = int(topk)
+         self.mtpr = int(max_tok_per_rank)
++        self.skip_empty_experts = bool(skip_empty_experts)
+         self.swiglu_limit = float(swiglu_limit)
+         self.activation = str(activation)
+         self.act = self.activation
+@@ -449,6 +455,7 @@ class MegaMoEInternode:
+                 stage2_window_offset=self.layout.stage2_offset,
+                 fanout_ctas_per_dest=int(self._s1_tile["fanout_ctas_per_dest"]),
+                 split_local=bool(self._s1_tile["split_local"]),
++                skip_empty=self.skip_empty_experts,
+                 activation=self.activation,
+                 swiglu_limit=(self.swiglu_limit or None),
+                 situ_beta=self.situ_beta,
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py b/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
+index 08d738068..31c1c5dd6 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
+@@ -112,6 +112,7 @@ def _compile_stage1(
+     gda_peer_stride: int = 1,
+     gda_peer_lane: int = 0,
+     gda_physical_width: int = 0,
++    skip_empty: bool = False,
+ ):
+     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
+ 
+@@ -155,6 +156,10 @@ def _compile_stage1(
+     fan2_shards = 16 if split_local else 0
+     extra_consumers = split_local
+     static_g0 = not split_local
++    # skip_empty (unsplit only): an expert with no routes keeps its static group
++    # but the group is neither queued for GMM1 nor part of Stage2's sorted view,
++    # so a small decode step streams only the weights of experts it hits.
++    skip_empty = bool(skip_empty) and static_g0
+     # Unsplit groups publish row counts only after their batch stores retire.
+     # Reservation completion fixes the final row counts before consumers pad tails.
+     # Metadata/payload writes use system write-through, so publication needs no
+@@ -457,6 +462,7 @@ def _compile_stage1(
+         + (f"_tg{G}" if G != 1 else "")
+         + (f"_fos{fanout_ctas_per_dest}" if fanout_ctas_per_dest != 1 else "")
+         + ("_slg" if split_local else "_nsl")
++        + ("_se" if skip_empty else "")
+         + f"_w{WAVES}"
+         + ("_gr_sg" if group_ready else "")
+         + ("_f2d" if F2_DYN else "")
+@@ -1079,7 +1085,10 @@ def _compile_stage1(
+                     )
+                     pd_k = pd_c // fx.Int32(GROUP_ROWS)
+                     pd_r = pd_c - pd_k * fx.Int32(GROUP_ROWS)
+-                    if (pd_r != fx.Int32(0)) | (pd_c == fx.Int32(0)):
++                    pd_need = pd_r != fx.Int32(0)
++                    if const_expr(not skip_empty):
++                        pd_need = pd_need | (pd_c == fx.Int32(0))
++                    if pd_need:
+                         pd_ph = pd_e * fx.Int32(G)
+                         if pd_k != fx.Int32(0):
+                             pd_mi = pd_e * fx.Int32(
+@@ -1119,6 +1128,14 @@ def _compile_stage1(
+                 n = (n < fx.Int32(G)).select(fx.Int32(G), n)
+             return n
+ 
++        def _sorted_tiles_for(count):
++            """Tiles an expert contributes to the sealed (sorted) view: none for an
++            empty expert under skip_empty, else its allocated tiles."""
++            n = _alloc_tiles_for(count)
++            if const_expr(skip_empty):
++                n = (count == fx.Int32(0)).select(fx.Int32(0), n)
++            return n
++
+         def _claim_tile_group(dest, map_index, local_expert, map_ready):
+             """Claim G adjacent physical tiles, publish G map slots, and return the base.
+ 
+@@ -1608,7 +1625,7 @@ def _compile_stage1(
+                 count = buffer_ops.buffer_load(
+                     expert_count, pe + fx.Int32(EO), vec_width=1, dtype=T.i32
+                 )
+-                alloc_tiles = _alloc_tiles_for(count)
++                alloc_tiles = _sorted_tiles_for(count)
+                 first_pad_tile = count // fx.Int32(BM)
+                 tile_map_res = buffer_ops.create_buffer_resource_from_addr(
+                     local_addr("expert_tile_map")
+@@ -1741,7 +1758,7 @@ def _compile_stage1(
+                         c = buffer_ops.buffer_load(
+                             counts_res, fx.Int32(so + e), vec_width=1, dtype=T.i32
+                         )
+-                        n = _alloc_tiles_for(c)
++                        n = _sorted_tiles_for(c)
+                         my_base = my_base + (fx.Int32(e) < pe).select(n, fx.Int32(0))
+                         all_tiles = all_tiles + n
+                 # Sum ceil(ceil(count/BM)/G)*G over all segments must equal tile_alloc.
+@@ -1764,7 +1781,7 @@ def _compile_stage1(
+                 for si in range_constexpr(len(segs)):
+                     so = segs[si]
+                     map0 = (pe + fx.Int32(so)) * fx.Int32(max_tiles_per_expert)
+-                    my_tiles = _alloc_tiles_for(
++                    my_tiles = _sorted_tiles_for(
+                         buffer_ops.buffer_load(
+                             counts_res, pe + fx.Int32(so), vec_width=1, dtype=T.i32
+                         )
+@@ -2232,6 +2249,27 @@ def _compile_stage1(
+                     vec_width=1,
+                     dtype=T.i32,
+                 )
++                if const_expr(skip_empty):
++                    se_counts = buffer_ops.create_buffer_resource_from_addr(
++                        local_addr("expert_count")
++                    )
++                    for se_e in range_constexpr(LOCAL_EXPERTS):
++                        se_c = buffer_ops.buffer_load(
++                            se_counts, fx.Int32(se_e), vec_width=1, dtype=T.i32
++                        )
++                        tiles = tiles - (se_c == fx.Int32(0)).select(
++                            fx.Int32(G), fx.Int32(0)
++                        )
++                    # Claims are complete (all comm_eos acquired): the allocator word
++                    # now carries the queued-group bound the GMM1 consumers read
++                    # after h1_queue_eos.
++                    buffer_ops.buffer_store(
++                        tiles,
++                        buffer_ops.create_buffer_resource_from_addr(
++                            local_addr("tile_alloc")
++                        ),
++                        fx.Int32(0),
++                    )
+                 fx.ptr_store(Vec.from_elements([tiles], fx.Int32), finish_scratch)
+             gpu.barrier()
+             tiles = Vec(fx.make_view(finish_scratch, fx.make_layout(1, 1)).load())[0]
+diff --git a/op_tests/multigpu_tests/test_megamoe_internode.py b/op_tests/multigpu_tests/test_megamoe_internode.py
+index d07446057..c56b2bceb 100644
+--- a/op_tests/multigpu_tests/test_megamoe_internode.py
++++ b/op_tests/multigpu_tests/test_megamoe_internode.py
+@@ -246,6 +246,11 @@ def parse_args(argv=None):
+         "disables the kernel-name guard",
+     )
+     p.add_argument("--seed", type=int, default=123)
++    p.add_argument(
++        "--no-skip-empty",
++        action="store_true",
++        help="fused: build the operator with skip_empty_experts=False (A/B)",
++    )
+     p.add_argument(
+         "--input-rows",
+         type=int,
+@@ -1927,6 +1932,7 @@ class Runner:
+                 comm_quant=args.comm_quant,
+                 communicator=self.comm,
+                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
++                skip_empty_experts=not args.no_skip_empty,
+             )
+             need = MegaMoEInternode.required_vmm_bytes(
+                 **vmm_args, max_tok_per_rank=shape.tokens
+@@ -1971,6 +1977,7 @@ class Runner:
+             "mori_kernel": args.mori_kernel,
+             "mori_config": reference.mori_config if reference is not None else None,
+             "stage1_kernel": op.stage1_kernel_name,
++            "skip_empty_experts": op.skip_empty_experts,
+             "stage1_tile": dict(op._s1_tile),
+             "stage2_tile": stage2_tile(
+                 self.net,
+-- 
+2.43.0
+

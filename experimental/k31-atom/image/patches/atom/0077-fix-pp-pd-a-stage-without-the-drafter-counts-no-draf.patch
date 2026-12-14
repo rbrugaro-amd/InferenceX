@@ -1,0 +1,75 @@
+From 2c3538f7dacedfb790bd3d5d5f614975401a81b0 Mon Sep 17 00:00:00 2001
+From: rbrugaro <>
+Date: Mon, 7 Dec 2026 22:57:16 +0000
+Subject: [PATCH 77/92] fix(pp-pd): a stage without the drafter counts no draft
+ MLA rows for a pool-owning draft
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 23e424bc5990b8e90ce02f5da17f24626d4a746f)
+---
+ atom/model_ops/attentions/aiter_mla.py | 12 +++++++++--
+ tests/test_gdn_state_relocation.py     | 28 ++++++++++++++++++++++++++
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/atom/model_ops/attentions/aiter_mla.py b/atom/model_ops/attentions/aiter_mla.py
+index ddca95bad..b9d54eb3f 100644
+--- a/atom/model_ops/attentions/aiter_mla.py
++++ b/atom/model_ops/attentions/aiter_mla.py
+@@ -454,8 +454,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+         spec_config = getattr(runner.config, "speculative_config", None)
+         # A draft with a pool of its own is owned by `draft_kv_builder`. Only
+         # draft layers that share the target MLA pool belong in this pool's
+-        # global KV/index-cache layout.
+-        if spec_config is None or hasattr(runner, "draft_kv_builder"):
++        # global KV/index-cache layout. Asked of the config too: under PP only
++        # the last stage builds the drafter, and every stage must number the
++        # peer's regions the same way.
++        from atom.spec_decode.draft_kv import draft_owns_kv_pool
++
++        if (
++            spec_config is None
++            or hasattr(runner, "draft_kv_builder")
++            or draft_owns_kv_pool(runner.config)
++        ):
+             return 0
+         draft_hf_config = spec_config.draft_model_hf_config
+         # Every PP stage sees the whole draft stack: a draft is not split, so
+diff --git a/tests/test_gdn_state_relocation.py b/tests/test_gdn_state_relocation.py
+index acb21a665..84528496e 100644
+--- a/tests/test_gdn_state_relocation.py
++++ b/tests/test_gdn_state_relocation.py
+@@ -724,3 +724,31 @@ def test_a_stage_without_the_draft_keeps_no_window_ring(monkeypatch):
+     )
+     assert K3._stage_runs_draft(SimpleNamespace(pipeline_parallel_size=2)) is True
+     assert K3._stage_runs_draft(SimpleNamespace(pipeline_parallel_size=1)) is True
++
++
++    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2)
++
++    assert K3._window_ring(builder) is None
++
++
++def test_a_pp_stage_without_the_drafter_counts_no_draft_rows_for_a_pool_owning_draft(monkeypatch):
++    """Only the last PP stage builds the drafter; a stage without it must still
++    see that a draft with its own pool (K3.1's ring) adds no MLA rows, or it
++    numbers the peer's index regions past the end."""
++    from atom.model_ops.attentions import aiter_mla
++    from atom.spec_decode import draft_kv
++
++    monkeypatch.setattr(draft_kv, "draft_owns_kv_pool", lambda config: True)
++    builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
++    builder.model_runner = SimpleNamespace(
++        config=SimpleNamespace(
++            speculative_config=SimpleNamespace(
++                draft_model_hf_config=SimpleNamespace(num_hidden_layers=5),
++                use_dspark_with_draft=lambda: True,
++            )
++        )
++    )
++
++    assert builder._global_num_draft_layers() == 0
++    monkeypatch.setattr(draft_kv, "draft_owns_kv_pool", lambda config: False)
++    assert builder._global_num_draft_layers() == 5
+-- 
+2.43.0
+

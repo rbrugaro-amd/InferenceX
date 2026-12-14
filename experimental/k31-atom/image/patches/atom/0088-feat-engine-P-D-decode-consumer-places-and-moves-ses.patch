@@ -1,0 +1,379 @@
+From 48eac78d50311c4733efc7af8c3c4a259f2b49b7 Mon Sep 17 00:00:00 2001
+From: XiaobingSuper <xiaobingzhangupc@gmail.com>
+Date: Wed, 2 Dec 2026 19:06:35 +0800
+Subject: [PATCH 88/92] feat(engine): P/D decode consumer places and moves
+ sessions by decode load
+
+Under DP attention the decode ranks step in lockstep, so the busiest rank sets
+every step. On a P/D decode consumer a rank's decode cost is its in-flight
+requests plus the context they attend to, and moving a session's next turn to
+another rank costs only the producer's push of its prompt -- yet SessionPolicy
+kept every session on its owner (moves existed only for shared KV pools, by
+request counts).
+
+- --dp-decode-ctx-tokens-per-request C (Config.dp_decode_ctx_tokens_per_request,
+  default unset): a consumer rank's decode load is requests + context / C
+  (CoreManager._rank_decode_loads); new sessions go to the least decode load.
+- --dp-session-move-margin M (default unset: strict, as before) and
+  --dp-session-move-cooldown S (60 s): a session moves to the least-loaded rank
+  when its owner's decode load exceeds it by more than M, at most once per S
+  seconds a session (SessionPolicy._move, counted as affinity_spill_total).
+  The shared-pool rule (connector session_migrate_margin) is unchanged and
+  takes precedence.
+- C is the deployment's per-request over per-context-token decode step cost;
+  SessionPolicy's docstring says how to fit it (regress the decode step on the
+  busiest rank's requests and context tokens).
+
+Evidence (C4 equivalent, dp_balance.py, MiniMax-M3.1 1P1D P = e15-09, D = e15-06,
+AgentX C192, C = 491520, M = 1 vs the old 65536 / 2): interactivity P90 +5.8 %,
+TTFT p90 -12 %, tok/s/chip +1.7 %, mean busiest-minus-mean running -29 %, peak
+step 17.0 -> 15.3 ms, no extra KV push. Defaults leave behaviour unchanged.
+
+(cherry picked from commit 9fabd17473ef31ce2c28125d4c0bf57adea8c656)
+---
+ atom/config.py                           | 12 ++++
+ atom/model_engine/arg_utils.py           | 29 +++++++++
+ atom/model_engine/dp_routing/policies.py | 40 +++++++++++-
+ atom/model_engine/engine_core_mgr.py     | 41 ++++++++++++-
+ tests/test_dp_load_balance.py            | 77 ++++++++++++++++++++++++
+ 5 files changed, 197 insertions(+), 2 deletions(-)
+
+diff --git a/atom/config.py b/atom/config.py
+index 432554cf9..3eb3c8397 100644
+--- a/atom/config.py
++++ b/atom/config.py
+@@ -2672,6 +2672,18 @@ class Config:
+     # Store, instead of the backlog rule. Off by default; its costs were fitted
+     # on DeepSeek-V4.1-Flash DEP8.
+     dp_share_cache_lockstep: bool = False
++    # P/D decode consumer under DP attention (engine_core_mgr.py,
++    # dp_routing/policies.py:SessionPolicy): weigh a rank's in-flight context in
++    # its decode load as this many tokens a request -- the deployment's
++    # per-request over per-context-token decode step cost (fit it as
++    # SessionPolicy says). None: requests only.
++    dp_decode_ctx_tokens_per_request: int | None = None
++    # P/D decode consumer with session affinity: a session moves to the rank with
++    # the least decode load when its owner's exceeds that by more than this many
++    # request-equivalents, at most once per dp_session_move_cooldown seconds.
++    # None: sessions stay on their owner.
++    dp_session_move_margin: float | None = None
++    dp_session_move_cooldown: float = 60.0
+     # MoE expert-parallel layout policy. When True, MoE EP computes ranks in the
+     # flattened DP x TP device space (and shared-expert fusion is disabled,
+     # because the fused shared expert assumes the per-DP MoE layout). The vLLM
+diff --git a/atom/model_engine/arg_utils.py b/atom/model_engine/arg_utils.py
+index 7fdb9d110..7fd24780e 100644
+--- a/atom/model_engine/arg_utils.py
++++ b/atom/model_engine/arg_utils.py
+@@ -203,6 +203,9 @@ class EngineArgs:
+     enable_dp_attention: bool = False
+     dp_load_balance: str = DP_LB_DEFAULT
+     dp_share_cache_lockstep: bool = False
++    dp_decode_ctx_tokens_per_request: int | None = None
++    dp_session_move_margin: float | None = None
++    dp_session_move_cooldown: float = 60.0
+     enable_tbo: str | None = None
+     all2all_backend: str | None = None
+     moe_backend: str = "standard"
+@@ -521,6 +524,32 @@ class EngineArgs:
+             "Store; other models and tiers are unvalidated, and other tiers "
+             "and P/D engines keep the backlog rule. Off by default.",
+         )
++        parser.add_argument(
++            "--dp-decode-ctx-tokens-per-request",
++            type=int,
++            default=None,
++            help="P/D decode consumer under DP attention: weigh a rank's "
++            "in-flight context in its decode load as this many tokens a request "
++            "(the deployment's per-request over per-context-token step cost, "
++            "fitted from decode steps; 491520 for MiniMax-M3.1 DP4 on MI455X). "
++            "Places new sessions, and with --dp-session-move-margin moves them. "
++            "Default: requests only.",
++        )
++        parser.add_argument(
++            "--dp-session-move-margin",
++            type=float,
++            default=None,
++            help="P/D decode consumer with session affinity: move a session to "
++            "the rank with the least decode load when its owner's exceeds that "
++            "by more than this many request-equivalents (the producer pushes the "
++            "moved turn's prompt). Default: sessions stay on their owner.",
++        )
++        parser.add_argument(
++            "--dp-session-move-cooldown",
++            type=float,
++            default=EngineArgs.dp_session_move_cooldown,
++            help="Seconds a moved session stays put (--dp-session-move-margin).",
++        )
+         parser.add_argument(
+             "--enable-tbo",
+             nargs="?",
+diff --git a/atom/model_engine/dp_routing/policies.py b/atom/model_engine/dp_routing/policies.py
+index 30923745d..8dbaf36a1 100644
+--- a/atom/model_engine/dp_routing/policies.py
++++ b/atom/model_engine/dp_routing/policies.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import time
+ from collections.abc import Callable
+ from typing import Any
+ 
+@@ -48,6 +49,16 @@ class SessionPolicy(LoadPolicy):
+     more requests than the mean while that one runs at least as many fewer.
+     Under DP-attention every rank waits for the busiest one's step, and the
+     move costs only the copy of its history from the old rank's pool.
++
++    With `rank_load` -- given on a P/D decode consumer, where a moved turn costs
++    only the producer's push of its prompt -- a session moves to the rank with
++    the least decode load when its owner's exceeds that by more than
++    `move_margin` request-equivalents, at most once per `move_cooldown` seconds
++    a session. `rank_load` is in-flight requests plus their context in request
++    units (`CoreManager._rank_decode_loads`, --dp-decode-ctx-tokens-per-request).
++    To fit that ratio for a deployment: regress each decode step's time on the
++    busiest rank's in-flight requests and context tokens; tokens per request =
++    the request coefficient over the token coefficient.
+     """
+ 
+     stateful = True
+@@ -62,6 +73,10 @@ class SessionPolicy(LoadPolicy):
+         parent_ignored: Callable[[], None],
+         rank_reqs: Callable[[], list[int]] | None = None,
+         margin: float = 0.1,
++        rank_load: Callable[[], list[float]] | None = None,
++        move_margin: float = 1.0,
++        move_cooldown: float = 60.0,
++        clock: Callable[[], float] = time.monotonic,
+     ) -> None:
+         super().__init__(lightest)
+         self.select_session = select_session
+@@ -71,6 +86,11 @@ class SessionPolicy(LoadPolicy):
+         self.parent_ignored = parent_ignored
+         self.rank_reqs = rank_reqs
+         self.margin = margin
++        self.rank_load = rank_load
++        self.move_margin = move_margin
++        self.move_cooldown = move_cooldown
++        self.clock = clock
++        self.moved_at: dict = {}  # session -> time of its last decode-load move
+ 
+     def _relieve(self, owner: int) -> int | None:
+         """The rank a session on crowded `owner` moves to, or None."""
+@@ -84,6 +104,18 @@ class SessionPolicy(LoadPolicy):
+             return None
+         return target
+ 
++    def _move(self, owner: int, session: str) -> int | None:
++        """The rank a session on `owner` moves to by decode load, or None."""
++        loads = self.rank_load()[: self.rank_count]
++        target = min(range(len(loads)), key=lambda r: (loads[r], r))
++        if target == owner or loads[owner] - loads[target] <= self.move_margin:
++            return None
++        now = self.clock()
++        if now - self.moved_at.get(session, float("-inf")) < self.move_cooldown:
++            return None
++        self.moved_at[session] = now
++        return target
++
+     def select(self, seq: Any, explicit_rank: int | None) -> Route:
+         session = getattr(seq, "dp_session_id", None)
+         if not session:
+@@ -101,7 +133,12 @@ class SessionPolicy(LoadPolicy):
+                 self.parent_ignored()
+         else:
+             decision = "affinity_owner_hit_total"
+-            target = None if self.rank_reqs is None else self._relieve(owner)
++            if self.rank_reqs is not None:
++                target = self._relieve(owner)
++            elif self.rank_load is not None:
++                target = self._move(owner, session)
++            else:
++                target = None
+             if target is not None:
+                 owner = target
+                 decision = "affinity_spill_total"
+@@ -117,6 +154,7 @@ class SessionPolicy(LoadPolicy):
+     def reset(self) -> None:
+         self.owners.clear()
+         self.prompts.clear()
++        self.moved_at.clear()
+ 
+ 
+ class PrefixPolicy(LoadPolicy):
+diff --git a/atom/model_engine/engine_core_mgr.py b/atom/model_engine/engine_core_mgr.py
+index 73a8b0147..2c71ca523 100644
+--- a/atom/model_engine/engine_core_mgr.py
++++ b/atom/model_engine/engine_core_mgr.py
+@@ -335,6 +335,10 @@ class CoreManager:
+     _backlog = None
+     # No session moves unless a pool-sharing connector sets a margin.
+     _session_migrate_margin = None
++    # P/D decode consumer placement by decode load (set in __init__ from
++    # --dp-decode-ctx-tokens-per-request / --dp-session-move-margin).
++    _decode_ctx_per_req = None
++    _session_move = None
+     _bp_offline_batch = False
+     _bp_dispatch_paused = False
+     _input_send_lock = Lock()
+@@ -480,6 +484,23 @@ class CoreManager:
+         self._session_migrate_margin = (
+             sharing.get("session_migrate_margin") if sharing else None
+         )
++        # A P/D decode consumer holds each request's whole context while it
++        # decodes, and a turn moved to another rank costs only the producer's
++        # push of its prompt. There, --dp-decode-ctx-tokens-per-request weighs a
++        # rank's context in its decode load, and --dp-session-move-margin lets a
++        # session leave a rank that much heavier than the lightest one.
++        from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
++
++        if disaggregated_kv_role(config) == "kv_consumer":
++            self._decode_ctx_per_req = getattr(
++                config, "dp_decode_ctx_tokens_per_request", None
++            )
++            move_margin = getattr(config, "dp_session_move_margin", None)
++            if move_margin is not None and move_margin >= 0:
++                self._session_move = (
++                    float(move_margin),
++                    float(getattr(config, "dp_session_move_cooldown", 60.0)),
++                )
+         # The ledger holds each rank's reported prefill backlog and the charges
+         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
+         self._backlog = (
+@@ -1712,6 +1733,16 @@ class CoreManager:
+         """The `least_tokens` score: queued prefill plus decode slots."""
+         return self._rank_tokens[rank] + self._dp_lb_req_equiv * self._rank_reqs[rank]
+ 
++    def _rank_decode_loads(self) -> list[float]:
++        """Each rank's decode load in request-equivalents: its in-flight
++        requests, plus their context at --dp-decode-ctx-tokens-per-request
++        tokens a request when that is set. Caller holds _lb_lock."""
++        n = self._routable_engine_count
++        per_req = self._decode_ctx_per_req
++        if not per_req:
++            return [float(r) for r in self._rank_reqs[:n]]
++        return [self._rank_reqs[r] + self._rank_ctx[r] / per_req for r in range(n)]
++
+     def _stable_session_rank(self, session_id: str) -> int:
+         """Map a session to a stable rank with rendezvous hashing.
+ 
+@@ -1746,8 +1777,11 @@ class CoreManager:
+         best_rank = 0
+         best_load = None
+         best_hash = -1
++        # A P/D consumer with a decode cost places by decode load: its queued
++        # "prefill" is only KV landing from the producer.
++        decode = self._rank_decode_loads() if self._decode_ctx_per_req else None
+         for rank in range(self._routable_engine_count):
+-            load = self._rank_load(rank)
++            load = decode[rank] if decode is not None else self._rank_load(rank)
+             tie_hash = int.from_bytes(
+                 hashlib.blake2b(
+                     session_key + rank.to_bytes(4, "little"), digest_size=8
+@@ -1834,6 +1868,8 @@ class CoreManager:
+                 # along: the ranks share their pools, and a margin was set.
+                 margin = self._session_migrate_margin
+                 migrate = margin is not None
++                # Elsewhere, a P/D consumer moves a turn by decode load.
++                move = None if migrate else self._session_move
+                 policy = SessionPolicy(
+                     self._select_dp_rank_locked,
+                     self._select_new_session_rank_locked,
+@@ -1843,6 +1879,9 @@ class CoreManager:
+                     self._record_ignored_parent,
+                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
+                     margin=margin if migrate else 0.1,
++                    rank_load=self._rank_decode_loads if move else None,
++                    move_margin=move[0] if move else 1.0,
++                    move_cooldown=move[1] if move else 60.0,
+                 )
+         elif policy is None or type(policy) is not LoadPolicy:
+             policy = LoadPolicy(self._select_dp_rank_locked)
+diff --git a/tests/test_dp_load_balance.py b/tests/test_dp_load_balance.py
+index e7ca95000..c1e96e871 100644
+--- a/tests/test_dp_load_balance.py
++++ b/tests/test_dp_load_balance.py
+@@ -2675,3 +2675,80 @@ def test_without_a_shared_pool_a_crowded_session_stays():
+     )
+     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
+     assert mgr._dp_route_counters["affinity_spill_total"] == 0
++
++
++# ── P/D decode consumer: placement and moves by decode load ────────────────
++def _consumer_mgr(n_ranks=2, ctx_per_req=100_000, move=(1.0, 60.0)):
++    """A session-affinity manager as a P/D decode consumer builds it."""
++    mgr = _make_mgr(n_ranks, session_affinity=True)
++    mgr._decode_ctx_per_req = ctx_per_req
++    mgr._session_move = move
++    return mgr
++
++
++def _pin(mgr, seq_id, rank, tokens=1_000):
++    """Charge an in-flight request on `rank` (an explicit placement)."""
++    _route(mgr, [_FakeSeq(seq_id, tokens, data_parallel_rank=rank)])
++
++
++def test_pd_consumer_new_session_goes_to_the_least_decode_load():
++    mgr = _consumer_mgr(ctx_per_req=100_000)
++    _pin(mgr, "long", 0, tokens=300_000)  # rank 0: 1 + 3.0
++    _pin(mgr, "s1", 1)
++    _pin(mgr, "s2", 1)  # rank 1: 2 + 0.02
++    rank = _route(mgr, [_FakeSeq("new", 100, dp_session_id="new-session")])[0]
++    assert rank == 1  # by requests alone rank 0 (1 request) would win
++
++
++def test_pd_consumer_session_stays_within_the_margin():
++    mgr = _consumer_mgr()
++    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
++    mgr._release_seq("t1")
++    _pin(mgr, "x", owner, tokens=0)  # owner 1.0 vs 0: not past a margin of 1
++    assert _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])[0] == owner
++    assert mgr._dp_route_counters["affinity_spill_total"] == 0
++
++
++def test_pd_consumer_session_moves_past_the_margin_then_cools_down():
++    mgr = _consumer_mgr()
++    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
++    now = [100.0]
++    mgr._get_dp_policy().clock = lambda: now[0]
++    mgr._release_seq("t1")
++    for i in range(2):
++        _pin(mgr, f"p{i}", owner)  # owner 2.02 vs 0: past 1
++    moved = _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])[0]
++    assert moved != owner and mgr._dp_session_owners["s"] == moved
++    assert mgr._dp_route_counters["affinity_spill_total"] == 1
++    mgr._release_seq("t2")
++    for i in range(2):
++        mgr._release_seq(f"p{i}")
++        _pin(mgr, f"q{i}", moved)  # now the new owner is the crowded one
++    now[0] += 59.0
++    assert _route(mgr, [_FakeSeq("t3", 1_000, dp_session_id="s")])[0] == moved
++    mgr._release_seq("t3")
++    now[0] += 1.0
++    assert _route(mgr, [_FakeSeq("t4", 1_000, dp_session_id="s")])[0] == owner
++    assert mgr._dp_route_counters["affinity_spill_total"] == 2
++
++
++def test_pd_consumer_without_a_move_margin_keeps_sessions_strict():
++    mgr = _consumer_mgr(move=None)
++    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
++    mgr._release_seq("t1")
++    for i in range(4):
++        _pin(mgr, f"p{i}", owner)
++    assert _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])[0] == owner
++    assert mgr._dp_route_counters["affinity_spill_total"] == 0
++
++
++def test_pd_consumer_reset_forgets_the_move_times():
++    mgr = _consumer_mgr()
++    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
++    mgr._release_seq("t1")
++    for i in range(2):
++        _pin(mgr, f"p{i}", owner)
++    _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])
++    assert mgr._get_dp_policy().moved_at
++    mgr._get_dp_policy().reset()
++    assert not mgr._get_dp_policy().moved_at
+-- 
+2.43.0
+

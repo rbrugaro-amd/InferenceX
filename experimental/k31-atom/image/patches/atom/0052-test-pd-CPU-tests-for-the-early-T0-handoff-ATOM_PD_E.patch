@@ -2,7 +2,7 @@ From bd5133db0ab8024155961d5667ff4a49c2800721 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:45:54 +0000
-Subject: [PATCH 52/63] test(pd): CPU tests for the early T0 handoff
+Subject: [PATCH 52/92] test(pd): CPU tests for the early T0 handoff
  (ATOM_PD_EARLY_T0_HANDOFF)
 
 Scheduler: which held requests an early T0 may finish (handoff, no

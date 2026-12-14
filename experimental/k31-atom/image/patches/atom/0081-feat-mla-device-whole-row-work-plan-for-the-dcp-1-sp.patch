@@ -1,0 +1,433 @@
+From a84630e4ca3b25186ddc6a71f3537d6df08f8f5a Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Tue, 8 Dec 2026 19:21:31 +0000
+Subject: [PATCH 81/92] feat(mla): device whole-row work plan for the dcp=1
+ sparse prefill (ATOM_MLA_PREFILL_DEVICE_PLAN)
+
+Behind ATOM_MLA_PREFILL_DEVICE_PLAN (default 0): the dcp=1 sparse MLA prefill's
+persistent work plan -- one unsplit item a query row, nothing to reduce -- is
+written by one small Triton kernel instead of aiter's get_mla_metadata_v1
+(~1.4 ms a step at 8K rows on gfx950). Mode 1 deals rows XCD-major so the
+workgroups sharing an XCD's L2 run consecutive tokens together (their top-k
+keys overlap); mode 2 keeps aiter's consecutive runs. Ported from ROCm/ATOM#4061
+plan_whole_rows (DCP), generalised to rows of any length and a dealt order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 66705fca155f67f96c7c7aeffde02d8ce2596f88)
+---
+ atom/model_ops/attentions/aiter_mla.py |  33 +++++
+ atom/model_ops/sparse_mla_work_plan.py | 129 ++++++++++++++++++
+ atom/utils/envs.py                     |   8 ++
+ tests/test_mla_prefill_device_plan.py  | 178 +++++++++++++++++++++++++
+ tests/test_sparse_mla_plan_dispatch.py |   2 +
+ 5 files changed, 350 insertions(+)
+ create mode 100644 tests/test_mla_prefill_device_plan.py
+
+diff --git a/atom/model_ops/attentions/aiter_mla.py b/atom/model_ops/attentions/aiter_mla.py
+index 7816f3865..adf6044bb 100644
+--- a/atom/model_ops/attentions/aiter_mla.py
++++ b/atom/model_ops/attentions/aiter_mla.py
+@@ -131,6 +131,27 @@ from .token_layout.slots import slot_mapping
+ 
+ logger = logging.getLogger("atom")
+ 
++
++def device_whole_row_planner(builder):
++    """ATOM_MLA_PREFILL_DEVICE_PLAN's whole-row planner for ``builder``'s dcp=1
++    sparse prefill, or None when aiter plans. Built once per builder."""
++    if not envs.ATOM_MLA_PREFILL_DEVICE_PLAN:
++        return None
++    planner = getattr(builder, "_whole_row_planner", False)
++    if planner is False:
++        mode = envs.ATOM_MLA_PREFILL_DEVICE_PLAN
++        planner = None
++        if mode in (1, 2) and builder.is_sparse and builder.dcp_world_size <= 1:
++            from atom.model_ops.sparse_mla_work_plan import WholeRowPlanner
++
++            planner = WholeRowPlanner(xcd_order=mode == 1)
++            logger.info(
++                "sparse MLA prefill: device whole-row work plan (%s order)",
++                "XCD-major" if mode == 1 else "consecutive",
++            )
++        builder._whole_row_planner = planner
++    return planner
++
+ # The step's per-token index buffers a TBO decode micro-batch reads its own
+ # copy of (`_ubatch_decode_token_rows`), where the step allocated them.
+ _UBATCH_INDEX_TOKEN_ROWS = (
+@@ -2623,6 +2644,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+         if self.dcp_sparse_prefill_nonps and not local_heads:
+             return
+         work = self._sparse_prefill_work_views(prefix, num_heads)
++        planner = device_whole_row_planner(self)
++        if planner is not None and self.dcp_world_size <= 1 and not local_heads:
++            # dcp=1: every row is one unsplit item (index_topk keys at most), so
++            # the plan is written on the device rather than by aiter's planner.
++            planner.plan(
++                attn_metadata.sparse_kv_indptr,
++                attn_metadata.sparse_kv_indptr.shape[0] - 1,
++                work,
++            )
++            for name, buffer in work.items():
++                setattr(attn_metadata, f"sparse_prefill_{name}", buffer)
++            return
+         get_mla_metadata_v1(
+             attn_metadata.sparse_cu_seqlens_q,
+             attn_metadata.sparse_kv_indptr,
+diff --git a/atom/model_ops/sparse_mla_work_plan.py b/atom/model_ops/sparse_mla_work_plan.py
+index e1074b415..545c94bf6 100644
+--- a/atom/model_ops/sparse_mla_work_plan.py
++++ b/atom/model_ops/sparse_mla_work_plan.py
+@@ -52,3 +52,132 @@ def patch_work_kv_ranges(
+     _patch_work_kv_ranges[(-(-rows // BLOCK),)](
+         work_info_set, work_indptr[-1:], kv_indptr, BLOCK=BLOCK
+     )
++
++
++# ---------------------------------------------------------------------------
++# Device whole-row plan for the dcp=1 sparse prefill (ATOM_MLA_PREFILL_DEVICE_PLAN)
++# ---------------------------------------------------------------------------
++# aiter's get_mla_metadata_v1 plans a dcp=1 sparse prefill (one query row per
++# token, at most index_topk keys a row) as one unsplit work item a row, dealt in
++# consecutive runs to the persistent workgroups -- and spends ~1.4 ms of GPU
++# time a step doing it at 8K rows. Here the same items (one whole row each, no
++# partials, nothing to reduce) are written by one small kernel. With the XCD
++# order, workgroup g (dispatched to XCD g % NUM_XCD) takes rows
++# k * W + lane(g), lane(g) = (g % NUM_XCD) * (W / NUM_XCD) + g // NUM_XCD, so
++# the W / NUM_XCD workgroups sharing an XCD's L2 run consecutive tokens at the
++# same time, and those tokens share most of their selected keys. Every row is
++# still attended in one pass by one workgroup, so the output does not depend on
++# the order.
++
++NUM_XCD = 8  # gfx950 (MI355X)
++
++
++def whole_row_lanes(num_workers: int, xcd_order: bool) -> list[int]:
++    """lane[g]: the row offset workgroup ``g`` takes in each round of
++    ``num_workers`` rows."""
++    if not xcd_order or num_workers % NUM_XCD:
++        return list(range(num_workers))
++    per = num_workers // NUM_XCD
++    return [(g % NUM_XCD) * per + g // NUM_XCD for g in range(num_workers)]
++
++
++def whole_row_work_indptr(rows: int, lanes: list[int]) -> list[int]:
++    """work_indptr of the whole-row plan: workgroup g holds the rows
++    ``lane[g] + k * W`` below ``rows``."""
++    w = len(lanes)
++    q, r = divmod(rows, w)
++    indptr = [0]
++    for lane in lanes:
++        indptr.append(indptr[-1] + q + (1 if lane < r else 0))
++    return indptr
++
++
++@triton.jit
++def _plan_whole_rows_dealt(
++    work_info,
++    work_indptr,
++    lane_to_wg,
++    kv_indptr,
++    rows,
++    W,
++    BLOCK: tl.constexpr,
++):
++    r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    live = r < rows
++    k = r // W
++    g = tl.load(lane_to_wg + (r % W), mask=live, other=0)
++    pos = tl.load(work_indptr + g, mask=live, other=0) + k
++    first = tl.load(kv_indptr)
++    kv_start = tl.load(kv_indptr + r, mask=live, other=0) - first
++    kv_end = tl.load(kv_indptr + r + 1, mask=live, other=0) - first
++    # MlaWorkInfo (csrc/include/mla.h): batch_idx, partial_qo_loc, qo_start,
++    # qo_end, kv_start, kv_end, kv_offset, padding.
++    f = tl.arange(0, 8)[None, :]
++    rr = r[:, None]
++    info = tl.where(f == 0, rr, 0)
++    info = tl.where(f == 1, -1, info)
++    info = tl.where(f == 2, rr, info)
++    info = tl.where(f == 3, rr + 1, info)
++    info = tl.where(f == 4, kv_start[:, None], info)
++    info = tl.where(f == 5, kv_end[:, None], info)
++    tl.store(work_info + pos[:, None] * 8 + f, info, mask=live[:, None])
++
++
++class WholeRowPlanner:
++    """Writes the whole-row plan into aiter's six persistent work buffers.
++
++    Host work per step is a ``W + 1`` int32 upload (work_indptr) that depends
++    only on the row count; the per-row items are written on the device from
++    ``kv_indptr``, so the planner never reads the row lengths back."""
++
++    def __init__(self, xcd_order: bool = True):
++        self.xcd_order = xcd_order
++        self._lane_to_wg: dict[tuple, torch.Tensor] = {}
++        self._indptr: dict[tuple, torch.Tensor] = {}
++        self._meta: dict[tuple, torch.Tensor] = {}
++
++    def _tables(self, rows: int, num_workers: int, device) -> tuple:
++        key = (num_workers, str(device))
++        inv = self._lane_to_wg.get(key)
++        lanes = whole_row_lanes(num_workers, self.xcd_order)
++        if inv is None:
++            table = [0] * num_workers
++            for g, lane in enumerate(lanes):
++                table[lane] = g
++            inv = torch.tensor(table, dtype=torch.int32, device=device)
++            self._lane_to_wg[key] = inv
++        ikey = (rows, num_workers, str(device))
++        indptr = self._indptr.get(ikey)
++        if indptr is None:
++            indptr = torch.tensor(
++                whole_row_work_indptr(rows, lanes), dtype=torch.int32
++            ).pin_memory()
++            if len(self._indptr) > 64:
++                self._indptr.clear()
++            self._indptr[ikey] = indptr
++        return inv, indptr
++
++    def plan(self, kv_indptr: torch.Tensor, rows: int, work: dict) -> None:
++        work_indptr = work["work_indptr"]
++        info = work["work_info_set"]
++        assert info.dtype == torch.int32 and info.shape[-1] == 8, (
++            "aiter's MlaWorkInfo layout changed: work_info_set is "
++            f"{tuple(info.shape)} {info.dtype}, the planner writes [*, 8] int32"
++        )
++        num_workers = work_indptr.numel() - 1
++        assert info.shape[0] >= rows, (info.shape, rows)
++        inv, host_indptr = self._tables(rows, num_workers, work_indptr.device)
++        work_indptr.copy_(host_indptr, non_blocking=True)
++        work["reduce_indptr"].zero_()
++        # work_meta_data holds the two buffers' addresses (as aiter writes it).
++        meta = work["work_meta_data"].view(torch.int64)
++        mkey = (work_indptr.data_ptr(), info.data_ptr(), meta.data_ptr())
++        ptrs = self._meta.get(mkey)
++        if ptrs is None:
++            ptrs = torch.tensor(mkey[:2], dtype=torch.int64, device=meta.device)
++            self._meta[mkey] = ptrs
++        meta[:2].copy_(ptrs)
++        if rows > 0:
++            _plan_whole_rows_dealt[(-(-rows // BLOCK),)](
++                info, work_indptr, inv, kv_indptr, rows, num_workers, BLOCK=BLOCK
++            )
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 92c01d341..d739f8c5a 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -904,6 +904,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # "kv" skips the first condition and warns when it cannot be taken. The cap
+     # counts gathered rows (each request padded to whole local blocks), >= 0.
+     "ATOM_DCP_SPARSE_PREFILL": lambda: os.getenv("ATOM_DCP_SPARSE_PREFILL", "auto"),
++    # dcp=1 sparse MLA prefill: write the persistent kernel's whole-row work plan
++    # with one small device kernel instead of aiter's get_mla_metadata_v1
++    # (~1.4 ms a step at 8K rows). 1: rows dealt XCD-major (the workgroups of an
++    # XCD run consecutive tokens together, for L2 reuse of shared top-k keys);
++    # 2: consecutive runs per workgroup, as aiter deals them; 0: aiter (default).
++    "ATOM_MLA_PREFILL_DEVICE_PLAN": lambda: int(
++        os.getenv("ATOM_MLA_PREFILL_DEVICE_PLAN", "0")
++    ),
+     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
+         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
+     ),
+diff --git a/tests/test_mla_prefill_device_plan.py b/tests/test_mla_prefill_device_plan.py
+new file mode 100644
+index 000000000..2c6e659f4
+--- /dev/null
++++ b/tests/test_mla_prefill_device_plan.py
+@@ -0,0 +1,178 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""ATOM_MLA_PREFILL_DEVICE_PLAN: the dcp=1 sparse prefill's device whole-row plan.
++
++CPU: the deal (lanes, per-workgroup counts). GPU (gfx950, aiter): every row is
++one unsplit item with aiter's KV range, and the persistent MLA kernels (asm and
++Opus) give the same bytes under the device plan as under aiter's plan.
++"""
++
++import os
++import subprocess
++import sys
++
++import pytest
++import torch
++
++from atom.model_ops.sparse_mla_work_plan import (
++    NUM_XCD,
++    WholeRowPlanner,
++    whole_row_lanes,
++    whole_row_work_indptr,
++)
++
++
++@pytest.mark.parametrize("w", [8, 64, 256])
++def test_lanes_are_a_permutation_and_xcd_major(w):
++    lanes = whole_row_lanes(w, xcd_order=True)
++    assert sorted(lanes) == list(range(w))
++    per = w // NUM_XCD
++    for x in range(NUM_XCD):
++        # The workgroups dispatched to XCD x (g % 8 == x) take one consecutive run.
++        mine = sorted(lanes[g] for g in range(w) if g % NUM_XCD == x)
++        assert mine == list(range(x * per, (x + 1) * per))
++
++
++def test_lanes_fall_back_to_identity():
++    assert whole_row_lanes(12, xcd_order=True) == list(range(12))
++    assert whole_row_lanes(256, xcd_order=False) == list(range(256))
++
++
++@pytest.mark.parametrize("rows", [0, 1, 100, 255, 256, 257, 8192, 8191, 16383])
++@pytest.mark.parametrize("xcd", [True, False])
++def test_work_indptr_counts(rows, xcd):
++    w = 256
++    lanes = whole_row_lanes(w, xcd)
++    indptr = whole_row_work_indptr(rows, lanes)
++    assert indptr[0] == 0 and indptr[-1] == rows and len(indptr) == w + 1
++    for g, lane in enumerate(lanes):
++        want = len(range(lane, rows, w))
++        assert indptr[g + 1] - indptr[g] == want
++
++
++def _python_items(rows, kv_indptr, lanes):
++    """Reference deal: workgroup g's items in order."""
++    w = len(lanes)
++    out = []
++    for g in range(w):
++        for r in range(lanes[g], rows, w):
++            out.append((r, -1, r, r + 1, kv_indptr[r] - kv_indptr[0], kv_indptr[r + 1] - kv_indptr[0]))
++    return out
++
++
++gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++
++
++@gpu
++@pytest.mark.parametrize("xcd", [True, False])
++def test_device_items_match_reference(xcd):
++    dev = torch.device("cuda")
++    rows, w = 1000, 256
++    lens = torch.randint(1, 2049, (rows,))
++    lens[:300] = torch.arange(1, 301)  # a new request's ramp
++    kv_indptr = torch.zeros(rows + 1, dtype=torch.int32)
++    kv_indptr[1:] = torch.cumsum(lens, 0)
++    work = {
++        "work_meta_data": torch.zeros(2, dtype=torch.int64, device=dev),
++        "work_indptr": torch.zeros(w + 1, dtype=torch.int32, device=dev),
++        "work_info_set": torch.full((rows + 7, 8), 7, dtype=torch.int32, device=dev),
++        "reduce_indptr": torch.ones(w + 1, dtype=torch.int32, device=dev),
++        "reduce_final_map": torch.zeros(4, dtype=torch.int32, device=dev),
++        "reduce_partial_map": torch.zeros(4, dtype=torch.int32, device=dev),
++    }
++    WholeRowPlanner(xcd_order=xcd).plan(kv_indptr.to(dev), rows, work)
++    torch.cuda.synchronize()
++    lanes = whole_row_lanes(w, xcd)
++    assert work["work_indptr"].tolist() == whole_row_work_indptr(rows, lanes)
++    got = [tuple(x[:6]) for x in work["work_info_set"][:rows].tolist()]
++    assert got == _python_items(rows, kv_indptr.tolist(), lanes)
++    assert work["work_info_set"][:rows, 6:].abs().sum().item() == 0
++    assert work["reduce_indptr"].abs().sum().item() == 0
++    meta = work["work_meta_data"].tolist()
++    assert meta == [work["work_indptr"].data_ptr(), work["work_info_set"].data_ptr()]
++
++
++_KERNEL_SCRIPT = r"""
++import sys, torch, aiter
++from aiter import dtypes
++from aiter.mla import mla_decode_fwd
++from atom.model_ops.sparse_mla_work_plan import WholeRowPlanner
++torch.manual_seed(0)
++dev = torch.device("cuda"); FP8 = dtypes.fp8; R, DV, H = 576, 512, 96
++rows = int(sys.argv[1]); pool = 300_000
++lens = torch.full((rows,), 2048); lens[: min(rows, 400)] = torch.arange(1, min(rows, 400) + 1)
++kv_indptr = torch.zeros(rows + 1, dtype=torch.int32); kv_indptr[1:] = torch.cumsum(lens, 0)
++kv_indptr = kv_indptr.to(dev)
++idx = torch.randint(0, pool, (int(kv_indptr[-1]),), dtype=torch.int32, device=dev)
++qo = torch.arange(rows + 1, dtype=torch.int32, device=dev)
++last = torch.ones(rows, dtype=torch.int32, device=dev)
++kv = (torch.randn(pool, R, device=dev) * 0.5).to(FP8).view(-1, 1, 1, R)
++q = (torch.randn(rows, H, R, device=dev) * 0.5).to(FP8)
++one = torch.ones(1, dtype=torch.float32, device=dev)
++names = ["work_meta_data", "work_indptr", "work_info_set", "reduce_indptr", "reduce_final_map", "reduce_partial_map"]
++def bufs():
++    info = aiter.get_mla_metadata_info_v1(rows, 1, H, FP8, FP8, is_sparse=True, fast_mode=True)
++    return dict(zip(names, [torch.empty(s, dtype=d, device=dev) for s, d in info]))
++def run(w):
++    o = torch.empty(rows, H, DV, dtype=torch.bfloat16, device=dev)
++    mla_decode_fwd(q, kv, o, qo, kv_indptr, idx, last, 1, page_size=1, num_kv_splits=16, sm_scale=0.072,
++                   q_scale=one, kv_scale=one, **w)
++    return o
++a = bufs()
++aiter.get_mla_metadata_v1(qo, kv_indptr, last, H, 1, True, a["work_meta_data"], a["work_info_set"],
++    a["work_indptr"], a["reduce_indptr"], a["reduce_final_map"], a["reduce_partial_map"], page_size=1,
++    kv_granularity=16, max_seqlen_qo=1, uni_seqlen_qo=1, fast_mode=True, max_split_per_batch=-1,
++    dtype_q=FP8, dtype_kv=FP8)
++n_items = int(a["work_indptr"][-1])
++split = n_items != rows
++ref = run(a)
++for xcd in (True, False):
++    d = bufs(); WholeRowPlanner(xcd_order=xcd).plan(kv_indptr, rows, d)
++    out = run(d)
++    same = torch.equal(out.view(torch.int16), ref.view(torch.int16))
++    diff = (out.float() - ref.float()).abs().max().item()
++    print(f"rows={rows} xcd={xcd} aiter_items={n_items} bitwise={same} maxdiff={diff:.3e}")
++    assert same or (split and diff < 2e-2), "device plan changed the output"
++print("OK")
++"""
++
++
++@gpu
++@pytest.mark.parametrize("backend", ["asm", "opus"])
++@pytest.mark.parametrize("rows", [1000, 8192])
++def test_kernel_output_matches_aiter_plan(backend, rows):
++    env = dict(os.environ)
++    env.pop("AITER_MLA_USE_OPUS", None)
++    if backend == "opus":
++        env["AITER_MLA_USE_OPUS"] = "1"
++    r = subprocess.run(
++        [sys.executable, "-c", _KERNEL_SCRIPT, str(rows)],
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=900,
++    )
++    print(r.stdout[-2000:])
++    assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-3000:]
++
++
++@pytest.mark.parametrize(
++    "mode,dcp,sparse,want",
++    [(0, 1, True, None), (1, 1, True, True), (2, 1, True, False), (1, 8, True, None), (1, 1, False, None)],
++)
++def test_builder_gate(monkeypatch, mode, dcp, sparse, want):
++    from types import SimpleNamespace
++
++    from atom.model_ops.attentions.aiter_mla import device_whole_row_planner
++    from atom.utils import envs
++
++    monkeypatch.setattr(envs, "ATOM_MLA_PREFILL_DEVICE_PLAN", mode, raising=False)
++    fake = SimpleNamespace(is_sparse=sparse, dcp_world_size=dcp)
++    planner = device_whole_row_planner(fake)
++    if want is None:
++        assert planner is None
++    else:
++        assert isinstance(planner, WholeRowPlanner) and planner.xcd_order is want
++    # cached on the builder
++    assert device_whole_row_planner(fake) is planner
+diff --git a/tests/test_sparse_mla_plan_dispatch.py b/tests/test_sparse_mla_plan_dispatch.py
+index 379512c1f..442d0ec38 100644
+--- a/tests/test_sparse_mla_plan_dispatch.py
++++ b/tests/test_sparse_mla_plan_dispatch.py
+@@ -473,6 +473,8 @@ def test_work_plan_preserves_transport_granularity(
+         "PERSISTENT_WORK_BUFFERS": PERSISTENT_WORK_BUFFERS,
+         "_MLA_SPLIT_BUDGET_AUTO": -1,
+         "get_mla_metadata_v1": lambda *a, **k: plans.append(k["kv_granularity"]),
++        # ATOM_MLA_PREFILL_DEVICE_PLAN off: aiter plans.
++        "device_whole_row_planner": lambda builder: None,
+     }
+     exec(  # noqa: S102 - execute the production initializer field and plan builder
+         compile(
+-- 
+2.43.0
+

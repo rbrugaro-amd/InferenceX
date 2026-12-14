@@ -1,0 +1,162 @@
+From 64d75c0ea9dd129a01a35316d0a98d6b94b037b1 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 16:51:21 +0000
+Subject: [PATCH 76/92] feat(kimi-k3.1): the DSpark window ring under PP
+
+Endpoints ac49481fe re-done on upstream #4102's final structure (window_ring /
+ring_planner set in _KimiMLAGDNCommon.__init__): the PP refusal in
+_check_window_ring is lifted; only the last stage, which runs the draft, keeps a
+ring (_stage_runs_draft); its ring planes follow its KDA regions in the P/D slot
+list and are placed after the peer's KDA groups and cursor
+(_pp_consumer_region_indices). The per-stage checkpoint store takes stages of
+different image sizes.
+
+(cherry picked from commit ac49481fec95524b60781ea9657e5627052075ff, re-implemented)
+---
+ .../model_ops/attentions/kimi_mla_gdn_attn.py | 32 ++++++++++++++-----
+ tests/test_dspark_window_ring.py              | 10 ++++++
+ tests/test_gdn_state_relocation.py            | 27 ++++++++++++++++
+ 3 files changed, 61 insertions(+), 8 deletions(-)
+
+diff --git a/atom/model_ops/attentions/kimi_mla_gdn_attn.py b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+index 7d29b731a..09396420f 100644
+--- a/atom/model_ops/attentions/kimi_mla_gdn_attn.py
++++ b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+@@ -41,6 +41,16 @@ from .triton_mla import TritonMLAMetadataBuilder
+ MIDSTEP_SCRATCH_SLOTS = 4
+ 
+ 
++def _stage_runs_draft(config) -> bool:
++    """Whether this PP stage runs the draft: the last one, as the runner builds
++    the drafter only there (`ModelRunner.__init__`)."""
++    if int(getattr(config, "pipeline_parallel_size", 1) or 1) == 1:
++        return True
++    from aiter.dist.parallel_state import get_pp_group
++
++    return get_pp_group().is_last_rank
++
++
+ class KimiMLAGDNBackend(AttentionBackend):
+     @staticmethod
+     def get_name() -> str:
+@@ -65,6 +75,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+ 
+     def __init__(self, model_runner):
+         ring = dspark_window_ring(model_runner.config)
++        # Under PP only the last stage runs the draft, so only it keeps the ring.
++        if ring is not None and not _stage_runs_draft(model_runner.config):
++            ring = None
+         if ring is not None:
+             self.window_ring = ring
+             self.ring_planner = WindowRingPlanner(ring)
+@@ -108,9 +121,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         """Refuse a deployment where the ring would not follow the request.
+ 
+         It lives in the committed state slot and travels as a PAGE checkpoint
+-        plane, so it needs the PAGE path, one slot per request (a rollback
+-        slot set would leave it behind), and neither PP nor PCP, which no ring
+-        path covers. P/D over Mooncake moves it with the KDA state
++        plane, so it needs the PAGE path and one slot per request (a rollback
++        slot set would leave it behind); no ring path covers PCP. Under PP only
++        the last stage, which runs the draft, keeps a ring. P/D over Mooncake moves it with the KDA state
+         (`state_slot_regions`); MoRIIO registers its own pools and has no ring.
+         """
+         from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
+@@ -122,8 +135,6 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             problems.append("no PAGE checkpoints (RapidServe)")
+         if self.slots_per_req() != 1:
+             problems.append(f"{self.slots_per_req()} state slots per request")
+-        if cfg.pipeline_parallel_size != 1:
+-            problems.append(f"PP {cfg.pipeline_parallel_size}")
+         if cfg.prefill_context_parallel_size != 1:
+             problems.append(f"PCP {cfg.prefill_context_parallel_size}")
+         connector = resolve_pd_backend(cfg.kv_transfer_config)
+@@ -133,7 +144,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             raise ValueError(
+                 "the released Kimi-K3.1 DSpark draft keeps its window in the "
+                 "Kimi-K3 KDA state slot, which needs PAGE checkpoints, ReplaySSM "
+-                "(one slot per request), PP=1, PCP=1 and P/D only over Mooncake; "
++                "(one slot per request), PCP=1 and P/D only over Mooncake; "
+                 "this deployment has " + ", ".join(problems)
+             )
+ 
+@@ -429,15 +440,20 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         # KDA layer publishes no per-layer group, only ReplaySSM's cursor.
+         groups = len(slot_indexed_caches(runner, self.replayssm))
+         cursor = int(bool(self.replayssm))
+-        if num_slot_regions != groups * len(kda) + cursor:
++        # The last stage's window ring planes follow its KDA regions, as they
++        # follow the peer's (`state_slot_regions`).
++        ring = len(self._ring_slot_tp_segments())
++        if num_slot_regions != groups * len(kda) + cursor + ring:
+             raise RuntimeError(
+                 f"{num_slot_regions} slot regions over {len(kda)} KDA rows "
+                 f"(replayssm={self.replayssm}) are not {groups} per-layer "
+-                f"groups of {len(kda)} plus {cursor} cursor"
++                f"groups of {len(kda)} plus {cursor} cursor and {ring} ring planes"
+             )
+         slots = [g * len(kda_pos) + pos for g in range(groups) for pos in kda]
+         if cursor:
+             slots.append(groups * len(kda_pos))
++        base = groups * len(kda_pos) + cursor
++        slots += range(base, base + ring)
+         return mla, slots
+ 
+     # Every PP stage scatters its own layers' state into the unit ids the head
+diff --git a/tests/test_dspark_window_ring.py b/tests/test_dspark_window_ring.py
+index e1e3dbf84..4004809d6 100644
+--- a/tests/test_dspark_window_ring.py
++++ b/tests/test_dspark_window_ring.py
+@@ -920,3 +920,13 @@ def test_the_ring_follows_mooncake_pd_but_not_moriio(monkeypatch):
+     Common, builder, _, _ = _pd_builder(monkeypatch, connector="moriio")
+     with pytest.raises(ValueError, match="P/D over moriio"):
+         Common._check_window_ring(builder)
++
++
++def test_the_ring_is_allowed_under_pp(monkeypatch):
++    """PP keeps the ring on the drafting stage; only PCP and non-Mooncake P/D refuse."""
++    Common, builder, _, runner = _pd_builder(monkeypatch, connector="mooncake")
++    runner.config.pipeline_parallel_size = 8
++    Common._check_window_ring(builder)
++    runner.config.prefill_context_parallel_size = 2
++    with pytest.raises(ValueError, match="PCP 2"):
++        Common._check_window_ring(builder)
+diff --git a/tests/test_gdn_state_relocation.py b/tests/test_gdn_state_relocation.py
+index d1d939128..acb21a665 100644
+--- a/tests/test_gdn_state_relocation.py
++++ b/tests/test_gdn_state_relocation.py
+@@ -697,3 +697,30 @@ def test_no_slot_regions_still_skips():
+         )
+         is True
+     )
++
++
++def test_the_drafting_pp_stage_places_its_window_ring_after_the_kda_regions():
++    """Kimi-K3.1's DSpark ring planes follow a stage's KDA regions as they follow
++    the peer's, so they land after the peer's every KDA group and cursor."""
++    builder = kimi_builder({"kv_connector": "mooncake"}, pp_size=2, replayssm=True)
++    builder._ring_slot_tp_segments = lambda: [((4,), False)] * 2 + [(None, True)]
++
++    mla, slots = builder._pp_consumer_region_indices(1, 3 * 3 + 1 + 3)
++
++    # Three per-layer groups over the peer's 6 KDA layers, its cursor at 18,
++    # then the three ring planes.
++    assert slots[-4:] == [18, 19, 20, 21]
++
++
++def test_a_stage_without_the_draft_keeps_no_window_ring(monkeypatch):
++    from aiter.dist import parallel_state
++
++    monkeypatch.setattr(
++        parallel_state, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False)
++    )
++    assert K3._stage_runs_draft(SimpleNamespace(pipeline_parallel_size=2)) is False
++    monkeypatch.setattr(
++        parallel_state, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
++    )
++    assert K3._stage_runs_draft(SimpleNamespace(pipeline_parallel_size=2)) is True
++    assert K3._stage_runs_draft(SimpleNamespace(pipeline_parallel_size=1)) is True
+-- 
+2.43.0
+

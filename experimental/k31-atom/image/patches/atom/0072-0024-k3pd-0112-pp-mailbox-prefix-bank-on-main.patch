@@ -1,0 +1,30 @@
+From 3eac5e7ea1cc649eee5f692069f376c4aaaea3a8 Mon Sep 17 00:00:00 2001
+From: rbrugaro <>
+Date: Mon, 7 Dec 2026 20:11:17 +0000
+Subject: [PATCH 72/92] 0024-k3pd-0112-pp-mailbox-prefix-bank-on-main
+
+(cherry picked from commit f77d70af26a8af83b66792f80645491880223689)
+---
+ atom/distributed/pp_mailbox.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/atom/distributed/pp_mailbox.py b/atom/distributed/pp_mailbox.py
+index 23ae3080d..280be913c 100644
+--- a/atom/distributed/pp_mailbox.py
++++ b/atom/distributed/pp_mailbox.py
+@@ -536,7 +536,11 @@ class PPMailbox:
+             fabric=fabric_options_from_env(),
+             trim_nccl_bank=envs.ATOM_PP_TRIM_BANK,
+             check=envs.ATOM_PP_MAILBOX_CHECK,
+-            full_bank=hasattr(inner, "block_bank"),
++            # A model with `block_bank` (main since #3577) allocates the full bank
++            # itself and takes only the preceding stages' prefix: hand it the
++            # closed blocks, not a full-size bank, or `block_bank` rejects the shape
++            # ("received block prefix does not match this PP stage").
++            full_bank=not hasattr(inner, "block_bank"),
+         )
+ 
+     # -- mailbox hops -------------------------------------------------------------------------------------------------
+-- 
+2.43.0
+

@@ -2,7 +2,7 @@ From 93e8103ff18603dc543b606cda6f2e3b5db6e2c6 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 10:39:16 +0000
-Subject: [PATCH 63/63] test(state-offload): the immediate-release supersede
+Subject: [PATCH 63/92] test(state-offload): the immediate-release supersede
  tests clear OFFLOAD_STATE_SUPERSEDE_LAG
 
 Exported for a run, the lag leaked into the tests that pin mode 1's immediate release.

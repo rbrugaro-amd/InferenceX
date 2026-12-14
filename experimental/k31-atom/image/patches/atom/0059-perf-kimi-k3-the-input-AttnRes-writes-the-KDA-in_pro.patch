@@ -2,7 +2,7 @@ From 1552165004aa5f6f383973e6b5bf53bef4f75beb Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 08:07:28 +0000
-Subject: [PATCH 59/63] perf(kimi-k3): the input AttnRes writes the KDA
+Subject: [PATCH 59/92] perf(kimi-k3): the input AttnRes writes the KDA
  in_proj's FP8 input (ATOM_K3_AKR_ATTNRES_INPUT_FP8, default off)
 
 With ATOM_K3_AKR_ATTNRES_INPUT the fused all-reduce + AttnRes + RMSNorm

@@ -1,7 +1,8 @@
 From 299093ac4050068256e5361143bae4b8b40a2ed3 Mon Sep 17 00:00:00 2001
 From: "pei.zhang" <pei.zhang@amd.com>
 Date: Thu, 3 Dec 2026 20:09:59 +0000
-Subject: [PATCH 2/6] [HIP] QuickReduce reduce-scatter: limit 8 ranks to gfx950
+Subject: [PATCH 02/17] [HIP] QuickReduce reduce-scatter: limit 8 ranks to
+ gfx950
 
 On 8x MI308X (gfx942), 8-rank reduce-scatter loses to RCCL from 4096
 tokens (hidden 7168). Reject 8 ranks on other architectures; 4 ranks are

@@ -1,0 +1,2110 @@
+From 2f913576c4489cbe7a2447fca0a9d5b6b458389c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 18:01:14 +0000
+Subject: [PATCH 92/92] perf(mla): opt-in opus flat-row decode on aiter's
+ mla_flat (ATOM_OPUS_MLA, port of ROCm/ATOM#2961)
+
+Net diff of ROCm/ATOM#2961 (open, head 05cb1d5ba, over 47da54aeb) applied on
+this tree without conflicts: MTP target decode on aiter.ops.opus.mla_flat
+(ROCm/aiter#7415, in 641abec0c), DCP8 and DCP1, off by default, the eligibility
+taken from aiter's min_batch/unsupported_reason (ROCm/aiter#9178, open; carried
+in the aiter series). Replaces the endpoints opus-mla hook + private
+atom_opus_mla.py module (mlperf-endpoints opus_src), which the PP8/DP16 best runs
+enabled but never engaged: K3.1's MLA builder is sparse (DSA), which both hooks
+skip, and the decode logs carry no [opus-mla] line.
+
+(net diff of ROCm/ATOM#2961 47da54aeb..05cb1d5ba)
+---
+ atom/model_ops/attention_mla.py        |  84 ++-
+ atom/model_ops/attentions/aiter_mla.py | 103 ++++
+ atom/model_ops/opus_mla.py             | 320 ++++++++++
+ atom/utils/envs.py                     |   5 +
+ atom/utils/forward_context.py          |   5 +
+ docs/environment_variables.md          |   1 +
+ tests/model_ops/test_opus_mla_gpu.py   | 802 +++++++++++++++++++++++++
+ tests/test_lmcache_mp_builder_views.py |   3 +
+ tests/test_opus_mla_dispatch.py        | 443 ++++++++++++++
+ tests/test_opus_mla_kv_bound.py        | 161 +++++
+ 10 files changed, 1899 insertions(+), 28 deletions(-)
+ create mode 100644 atom/model_ops/opus_mla.py
+ create mode 100644 tests/model_ops/test_opus_mla_gpu.py
+ create mode 100644 tests/test_opus_mla_dispatch.py
+ create mode 100644 tests/test_opus_mla_kv_bound.py
+
+diff --git a/atom/model_ops/attention_mla.py b/atom/model_ops/attention_mla.py
+index 81c50de16..d0096c953 100644
+--- a/atom/model_ops/attention_mla.py
++++ b/atom/model_ops/attention_mla.py
+@@ -71,6 +71,7 @@ from atom.distributed.pcp_utils import (
+     pcp_allgather_rerange_many,
+     pcp_is_enabled,
+ )
++from atom.model_ops import opus_mla
+ from atom.model_ops.attentions.sparse_mla_head_groups import (
+     PERSISTENT_WORK_BUFFERS,
+     sparse_prefill_kv_granularity,
+@@ -235,6 +236,9 @@ fused_bf16_bmm_cat_quant_pad_mla = mark_trace(
+     torch_compile=False,
+ )
+ mla_decode_fwd = mark_trace(mla_decode_fwd, prefix="mla_decode", torch_compile=False)
++opus_mla_decode = mark_trace(
++    opus_mla.decode, prefix="mla_decode_opus", torch_compile=False
++)
+ 
+ # Paged Triton decode supports both interleaved and shuffled KV caches.
+ triton_mla_decode_fwd = mark_trace(
+@@ -3569,34 +3573,58 @@ class MLAAttention(nn.Module):
+                 )
+ 
+             seg_kv_buffer_4d = kv_buffer.view(-1, page_size, 1, q.shape[-1])
+-            _, final_lse = mla_decode_fwd(
+-                q,
+-                seg_kv_buffer_4d,
+-                o,
+-                paged_cu_seqlens_q,
+-                paged_kv_indptr,
+-                paged_kv_indices,
+-                paged_kv_last_page_lens,
+-                max_q_len,
+-                page_size=page_size,
+-                # The seg/asm decode path runs with a single kv split; the
+-                # page_size=1 persistent path keeps 16 splits (metadata-derived).
+-                num_kv_splits=None if self.use_seg_mla else num_kv_splits,
+-                sm_scale=self.scale,
+-                work_meta_data=work_meta_data,
+-                work_indptr=work_indptr,
+-                work_info_set=work_info_set,
+-                reduce_indptr=reduce_indptr,
+-                reduce_final_map=reduce_final_map,
+-                reduce_partial_map=reduce_partial_map,
+-                q_scale=self._q_scale,
+-                kv_scale=self._k_scale,
+-                return_lse=return_lse,
+-                g_kv_indptr=g_kv_indptr,
+-                cp_world_size=cp_world_size,
+-                cp_rank=cp_rank,
+-                causal=causal,
+-            )
++            # The builder published an opus flat-row plan for this decode
++            # bucket (`opus_mla`): run it where this call is the decode it was
++            # built for. A drafter reuses the step's metadata for its own.
++            opus_plan = getattr(attn_metadata, "opus_plan", None)
++            if opus_plan is not None and opus_plan.serves(
++                q, seg_kv_buffer_4d, max_q_len, causal
++            ):
++                lse = opus_mla_decode(
++                    opus_plan,
++                    q,
++                    seg_kv_buffer_4d,
++                    o,
++                    paged_cu_seqlens_q,
++                    paged_kv_indptr,
++                    paged_kv_indices,
++                    sm_scale=self.scale,
++                    q_scale=self._q_scale,
++                    kv_scale=self._k_scale,
++                    g_kv_indptr=g_kv_indptr,
++                    cp_world_size=cp_world_size,
++                    cp_rank=cp_rank,
++                )
++                final_lse = lse if return_lse else None
++            else:
++                _, final_lse = mla_decode_fwd(
++                    q,
++                    seg_kv_buffer_4d,
++                    o,
++                    paged_cu_seqlens_q,
++                    paged_kv_indptr,
++                    paged_kv_indices,
++                    paged_kv_last_page_lens,
++                    max_q_len,
++                    page_size=page_size,
++                    # The seg/asm decode path runs with a single kv split; the
++                    # page_size=1 persistent path keeps 16 splits (metadata-derived).
++                    num_kv_splits=None if self.use_seg_mla else num_kv_splits,
++                    sm_scale=self.scale,
++                    work_meta_data=work_meta_data,
++                    work_indptr=work_indptr,
++                    work_info_set=work_info_set,
++                    reduce_indptr=reduce_indptr,
++                    reduce_final_map=reduce_final_map,
++                    reduce_partial_map=reduce_partial_map,
++                    q_scale=self._q_scale,
++                    kv_scale=self._k_scale,
++                    return_lse=return_lse,
++                    g_kv_indptr=g_kv_indptr,
++                    cp_world_size=cp_world_size,
++                    cp_rank=cp_rank,
++                    causal=causal,
++                )
+ 
+         o = self._restore_decode_query_heads(o, num_heads_q)
+         if final_lse is not None:
+diff --git a/atom/model_ops/attentions/aiter_mla.py b/atom/model_ops/attentions/aiter_mla.py
+index fa964fa9a..7ddb8c68d 100644
+--- a/atom/model_ops/attentions/aiter_mla.py
++++ b/atom/model_ops/attentions/aiter_mla.py
+@@ -49,6 +49,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
+ from atom.kv_transfer.disaggregation.pd_producer import mooncake_pd_producer_configured
+ from atom.kv_transfer.disaggregation.sharded_transfer import DCPShardPlan
+ from atom.model_engine.scheduler import ScheduledBatch
++from atom.model_ops import opus_mla
+ from atom.model_ops.attention_mla import (
+     _MLA_SPLIT_BUDGET_AUTO,
+     MLAAttention,
+@@ -467,6 +468,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+     # field, as tests do.
+     _indexer_fp4 = False
+     mtp_keeps_selection = False
++    opus_decode: opus_mla.OpusMla | None = None
+     kv_format = None
+ 
+     def _global_num_draft_layers(self) -> int:
+@@ -763,6 +765,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+             )
+ 
+         max_seqlen_qo = getattr(model_runner, "num_spec_tokens", 0) + 1
++        self.opus_decode = self._build_opus_mla(max_seqlen_qo)
+         (
+             (work_meta_data_size, work_meta_data_type),
+             (work_indptr_size, work_indptr_type),
+@@ -3715,6 +3718,91 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+             row_ends=staged[mtp_ends]
+         )
+ 
++    def _build_opus_mla(self, max_q_len: int) -> opus_mla.OpusMla | None:
++        """This rank's opus flat-row decode (``ATOM_OPUS_MLA``) for decodes of
++        up to ``max_q_len`` query tokens a request, or None; `opus_mla.build`
++        logs why not. Here, not on first use: its partial buffers are in place
++        before the KV pool is sized, and outside graph capture."""
++        if not envs.ATOM_OPUS_MLA:
++            return None
++        return opus_mla.build(
++            kv_dtype=self.dtype_kv,
++            page_size=self.block_size,
++            sparse=self.is_sparse,
++            triton=envs.ATOM_USE_TRITON_MLA,
++            kv_shuffled=self.kv_shuffled,
++            # The width a target layer's query reaches the decode kernel at:
++            # this rank's own padded heads, or under DCP the group's gathered
++            # ones -- which `persistent_num_heads` is only where aiter has a
++            # persistent kernel that wide.
++            dcp_gathered=self.dcp_world_size == 1
++            or self.persistent_num_heads
++            >= self.num_attention_heads * self.dcp_world_size,
++            num_heads=self.persistent_num_heads,
++            cp_world_size=self.dcp_world_size,
++            max_bs=self.max_bs,
++            max_q_len=max_q_len,
++            device=self.device,
++            kv_format=self.model_runner.config.mla_kv_format,
++            kv_bytes=self._kv_layer_bytes_bound(),
++        )
++
++    def _kv_layer_bytes_bound(self) -> int:
++        """The most one layer of this rank's KV pool can take. The pool is sized
++        after the builder, from ``gpu_memory_utilization`` of the device less
++        what is in use then, which is at least what is in use now (memory
++        torch holds cached but unallocated is counted as free, and so is what
++        a weight cache daemon holds beside the weights, as sizing leaves it
++        out)."""
++        from atom.model_loader.weight_cache.client import daemon_load_extra
++
++        free, total = torch.cuda.mem_get_info(self.device)
++        cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(
++            self.device
++        )
++        in_use = total - free - cached - daemon_load_extra()
++        budget = int(total * self.model_runner.config.gpu_memory_utilization) - in_use
++        pool = self._declare_kv_pool()
++        # the walk counted the modules as built so far; sizing walks again
++        self.invalidate_pool_rows()
++        if budget <= 0:
++            return 0
++        kv = pool.cache_fields[0]
++        return (
++            budget
++            // pool.entry_bytes
++            * pool.block_size
++            * pool.entry_dim
++            * kv.dtype.itemsize
++        )
++
++    def _opus_mla_for(
++        self, bs: int, max_q_len: int, split: bool
++    ) -> opus_mla.OpusMla | None:
++        """The opus flat-row decode when a decode bucket of ``bs`` running
++        requests of ``max_q_len`` query tokens runs it, else None.
++
++        `build_for_cudagraph_capture` and `finish_decode` both ask here, so a
++        replayed graph always finds a plan for the kernel it recorded. A
++        ``split`` (TBO) bucket keeps ``mla_decode_fwd``: each micro-batch
++        decodes its own requests on metadata of its own, and the one plan
++        buffer holds one plan a step."""
++        opus = self.opus_decode
++        if opus is None or split or not opus.takes(bs, max_q_len):
++            return None
++        pool = self.kv_pool
++        # Once, on the first bucket after the pool exists; every layer's slice
++        # is the same size.
++        if (
++            not opus.kv_checked
++            and pool is not None
++            and pool.cache is not None
++            and not opus.check_kv(pool.layer("kv", 0))
++        ):
++            self.opus_decode = None
++            return None
++        return opus
++
+     def stage_decode(
+         self,
+         batch: ScheduledBatch,
+@@ -4058,6 +4146,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+                     "the persistent MLA decode", lengths, max_seqlen_q
+                 )
+             ctx_mla_ps_sparse = {}
++            opus = self._opus_mla_for(
++                running_bs, max_seqlen_q, attn_metadata.ubatches is not None
++            )
++            if opus is not None:
++                # Planned over the scheduled requests, as the cprr metadata
++                # above, each at its own query length; the bucket was decided
++                # on running_bs, the graph's size.
++                attn_metadata.opus_plan = opus.plan(
++                    self.model_runner.forward_vars["kv_indptr"].np[: scheduled_bs + 1],
++                    lengths,
++                    max_seqlen_q,
++                )
+         for name, value in (*ctx_mla_ps.items(), *ctx_mla_ps_sparse.items()):
+             setattr(attn_metadata, name, value)
+         self._build_token_block_tables(attn_metadata, running_tokens, max_seqlen_q)
+@@ -4206,6 +4306,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+         attn_metadata.g_kv_indptr = (
+             var["g_kv_indptr"].gpu[: bs + 1] if self.dcp_world_size > 1 else None
+         )
++        opus = self._opus_mla_for(bs, max_q_len, bool(decode_ubatch_slices))
++        if opus is not None:
++            attn_metadata.opus_plan = opus.capture_plan(max_q_len)
+         if ctx_mla_ps_sparse is not None:
+             for k, v in ctx_mla_ps_sparse.items():
+                 setattr(attn_metadata, k, v)
+diff --git a/atom/model_ops/opus_mla.py b/atom/model_ops/opus_mla.py
+new file mode 100644
+index 000000000..0552137e9
+--- /dev/null
++++ b/atom/model_ops/opus_mla.py
+@@ -0,0 +1,320 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""MTP target decode on aiter's opus flat-row MLA kernel (``ATOM_OPUS_MLA``).
++
++``aiter.ops.opus.mla_flat.OpusMlaFlatDecode`` runs a decode step off a plan the
++host builds from the step's ``kv_indptr``: one stage-1 launch over every
++workgroup, then a bf16 merge. The plan and partial buffers keep their
++addresses, so a CUDA graph recorded around the call replays with each later
++step's plan.
++
++The metadata builder owns the rank's decoder (:func:`build`, at construction)
++and decides which decode buckets run it (:meth:`OpusMla.takes`, the same answer
++at graph capture and on every step). A step of such a bucket publishes its plan
++in ``finish_decode`` and hangs it on ``attn_metadata.opus_plan``;
++``MLAAttention._forward_decode`` runs the plan it finds there (:func:`decode`)
++and ``mla_decode_fwd`` otherwise.
++
++What the kernel can run and where it is the faster one are aiter's
++(``unsupported_reason``, ``min_batch``); this module adds what only ATOM
++knows: the backend, the cache layout and the width a layer decodes at.
++"""
++
++from __future__ import annotations
++
++import logging
++
++import numpy as np
++import torch
++from aiter.ops.opus.mla_flat import (
++    OpusMlaFlatDecode,
++    min_batch,
++    unsupported_reason,
++)
++
++logger = logging.getLogger("atom")
++
++
++def unusable_reason(
++    *,
++    kv_dtype: torch.dtype,
++    page_size: int,
++    sparse: bool,
++    triton: bool,
++    kv_shuffled: bool,
++    dcp_gathered: bool,
++    num_heads: int,
++    cp_world_size: int,
++    max_bs: int,
++    max_q_len: int,
++    kv_bytes: int = 0,
++    kv_format: str | None = None,
++) -> str | None:
++    """Why no decode bucket of up to ``max_bs`` requests and ``max_q_len``
++    query tokens on this rank runs the kernel, or None. The KV cache itself
++    (its row width and size) is checked once it exists (:meth:`OpusMla.check_kv`).
++
++    ``dcp_gathered``: under DCP, whether the builder plans decode at the
++    gathered head width a target layer decodes at (it does where aiter has a
++    persistent kernel at that width; elsewhere its width is the rank's own).
++    ``kv_bytes``: the most a layer's KV cache can reach on this rank.
++    ``kv_format``: the MLA cache's page format where it is not the packed
++    latent row (``Config.mla_kv_format``), whose ``kv_cache_dtype`` still
++    reads FP8.
++    """
++    if kv_format is not None:
++        return f"an {kv_format} MLA KV cache (--kv-cache-dtype {kv_format})"
++    if kv_shuffled:
++        return "a shuffled KV cache (ATOM_MLA_KV_SHUFFLED)"
++    if triton:
++        return "the Triton MLA backend (ATOM_USE_TRITON_MLA)"
++    if sparse:
++        return "sparse (DSA) attention"
++    if not dcp_gathered:
++        return "a DCP decode with no persistent kernel at the gathered head width"
++    if max_q_len < 2:
++        return "no speculative decoding (one query token a request)"
++    why = unsupported_reason(
++        num_heads,
++        max_q_len,
++        kv_dtype=kv_dtype,
++        page_size=page_size,
++        kv_bytes=kv_bytes,
++    )
++    if why is not None:
++        return why
++    least = min_batch(num_heads, max_q_len, cp_world_size)
++    if least is None or least > max_bs:
++        return (
++            f"{num_heads} heads at {max_q_len} query tokens under DCP "
++            f"{cp_world_size}, batches up to {max_bs}: aiter keeps "
++            "mla_decode_fwd there"
++        )
++    return None
++
++
++class OpusMlaPlan:
++    """``attn_metadata.opus_plan``: the step's (or a capture's) decode runs the
++    plan ``decoder`` last published, built for ``max_q_len`` query tokens a
++    request over ``num_heads`` heads."""
++
++    __slots__ = ("decoder", "max_q_len", "num_heads")
++
++    def __init__(self, decoder, num_heads: int, max_q_len: int):
++        self.decoder = decoder
++        self.num_heads = num_heads
++        self.max_q_len = max_q_len
++
++    def serves(
++        self, q: torch.Tensor, kv: torch.Tensor, max_q_len: int, causal: bool
++    ) -> bool:
++        """Whether a layer's decode call is one the plan was built for, on
++        tensors the kernel takes.
++
++        A drafter runs on the target's metadata after the target. An MTP
++        drafter's step 0 (``EagleProposer._propose``) leaves that metadata as
++        it is: the same ``qo_indptr``, ``kv_indptr`` and ``kv_indices``,
++        indexing its own layer of the pool, whose KV is written at the
++        target's slots. A plan is built from those indptrs alone, so it is the
++        drafter's too, unless its KV cache is another dtype
++        (``--spec-decode-kv-cache-dtype``) or its layers another width; its
++        later steps rewrite the metadata to one token a request, and DSpark's
++        draft block makes it non-causal. Host values only, so a graph capture
++        and its replays agree.
++        """
++        return (
++            causal
++            and max_q_len == self.max_q_len
++            and q.shape[1] == self.num_heads
++            and unsupported_reason(
++                self.num_heads,
++                max_q_len,
++                kv_dtype=kv.dtype,
++                q_dtype=q.dtype,
++                kv_dim=kv.shape[-1],
++                kv_bytes=kv.numel() * kv.element_size(),
++            )
++            is None
++        )
++
++
++class OpusMla:
++    """One rank's flat-row decode: aiter's decoder, sized for every decode
++    bucket of up to ``max_bs`` requests and ``max_q_len`` query tokens, and the
++    buckets that run it."""
++
++    def __init__(
++        self,
++        *,
++        num_heads: int,
++        cp_world_size: int,
++        max_bs: int,
++        max_q_len: int,
++        device: torch.device,
++    ):
++        self.num_heads = num_heads
++        self.cp_world_size = cp_world_size
++        self.max_q_len = max_q_len
++        # Set by `check_kv`: the KV pool is allocated after the builder.
++        self.kv_checked = False
++        self.decoder = OpusMlaFlatDecode(
++            max_batch=max_bs,
++            device=device,
++            max_q_len=max_q_len,
++            num_heads=num_heads,
++        )
++
++    def takes(self, bs: int, max_q_len: int) -> bool:
++        """Whether a decode bucket of ``bs`` running requests of up to
++        ``max_q_len`` query tokens runs the kernel. Graph capture and every
++        step ask this, so a replayed graph always finds a plan for the kernel
++        it recorded. MTP decode only: aiter also takes one token a request at
++        wide head counts, a decode ATOM keeps on ``mla_decode_fwd``."""
++        least = min_batch(self.num_heads, max_q_len, self.cp_world_size)
++        return (
++            least is not None
++            and least <= bs <= self.decoder.max_batch
++            and 2 <= max_q_len <= self.max_q_len
++        )
++
++    def check_kv(self, kv: torch.Tensor) -> bool:
++        """Whether the kernel can run on a layer's KV cache ``kv`` (its row
++        width and size); logs why not."""
++        self.kv_checked = True
++        why = unsupported_reason(
++            self.num_heads,
++            self.max_q_len,
++            kv_dtype=kv.dtype,
++            kv_dim=kv.shape[-1],
++            kv_bytes=kv.numel() * kv.element_size(),
++        )
++        if why is None:
++            return True
++        logger.info(
++            "ATOM_OPUS_MLA: opus MLA decode not used: %s; decode stays on "
++            "mla_decode_fwd",
++            why,
++        )
++        return False
++
++    def plan(
++        self, kv_indptr: np.ndarray, q_lens: np.ndarray, max_q_len: int
++    ) -> OpusMlaPlan:
++        """Publish a step's plan from the host rank-local ``kv_indptr`` of its
++        scheduled requests and their query lengths ``q_lens``; the copy is
++        queued on the current stream."""
++        self.decoder.plan(
++            kv_indptr,
++            # An empty step has no per-request length to read.
++            q_lens if len(q_lens) else max_q_len,
++            self.num_heads,
++            self.cp_world_size,
++        )
++        return OpusMlaPlan(self.decoder, self.num_heads, max_q_len)
++
++    def capture_plan(self, max_q_len: int) -> OpusMlaPlan:
++        """The plan of a graph capture's metadata, built outside the capture:
++        an empty one, so neither the warm-up forward nor the recording runs an
++        earlier step's plan over the capture's layout. A replay reads its own
++        step's."""
++        self.decoder.clear()
++        return OpusMlaPlan(self.decoder, self.num_heads, max_q_len)
++
++
++def build(
++    *,
++    kv_dtype: torch.dtype,
++    page_size: int,
++    sparse: bool,
++    triton: bool,
++    kv_shuffled: bool,
++    dcp_gathered: bool,
++    num_heads: int,
++    cp_world_size: int,
++    max_bs: int,
++    max_q_len: int,
++    device: torch.device,
++    kv_bytes: int = 0,
++    kv_format: str | None = None,
++) -> OpusMla | None:
++    """This rank's flat-row decode, or None where no decode bucket runs it
++    (:func:`unusable_reason`); logs which. A metadata builder calls it once, at
++    construction: outside graph capture, and before the KV pool is sized, so
++    the decoder's partial buffers are charged to the model and a refusal on
++    ``kv_bytes`` (the most a layer's KV can reach) reserves none."""
++    why = unusable_reason(
++        kv_dtype=kv_dtype,
++        page_size=page_size,
++        sparse=sparse,
++        triton=triton,
++        kv_shuffled=kv_shuffled,
++        dcp_gathered=dcp_gathered,
++        num_heads=num_heads,
++        cp_world_size=cp_world_size,
++        max_bs=max_bs,
++        max_q_len=max_q_len,
++        kv_bytes=kv_bytes,
++        kv_format=kv_format,
++    )
++    if why is not None:
++        logger.info(
++            "ATOM_OPUS_MLA: opus MLA decode not used: %s; decode stays on "
++            "mla_decode_fwd",
++            why,
++        )
++        return None
++    opus = OpusMla(
++        num_heads=num_heads,
++        cp_world_size=cp_world_size,
++        max_bs=max_bs,
++        max_q_len=max_q_len,
++        device=device,
++    )
++    partials = opus.decoder.o_accum
++    logger.info(
++        "ATOM_OPUS_MLA: opus MLA decode for %d heads under DCP %d, %d query "
++        "tokens, batches %d to %d (%d work items, %d MiB of partials)",
++        num_heads,
++        cp_world_size,
++        max_q_len,
++        min_batch(num_heads, max_q_len, cp_world_size),
++        max_bs,
++        opus.decoder.item_cap,
++        partials.numel() * partials.element_size() >> 20,
++    )
++    return opus
++
++
++def decode(
++    plan: OpusMlaPlan,
++    q: torch.Tensor,
++    kv_buffer: torch.Tensor,
++    o: torch.Tensor,
++    qo_indptr: torch.Tensor,
++    kv_indptr: torch.Tensor,
++    kv_indices: torch.Tensor,
++    *,
++    sm_scale: float,
++    q_scale: torch.Tensor,
++    kv_scale: torch.Tensor,
++    g_kv_indptr: torch.Tensor | None,
++    cp_world_size: int,
++    cp_rank: int,
++) -> torch.Tensor:
++    """Run the step's plan over the tensors ``mla_decode_fwd`` would take:
++    writes the bf16 output into ``o`` and returns the LSE."""
++    return plan.decoder(
++        q,
++        kv_buffer,
++        o,
++        qo_indptr,
++        kv_indptr,
++        kv_indices,
++        sm_scale,
++        q_scale,
++        kv_scale,
++        g_kv_indptr,
++        cp_world_size,
++        cp_rank,
++    )
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 618b9a460..e50dbfa12 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1505,6 +1505,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_V4_HCA_PERSIST_MIN_ROWS": lambda: int(
+         os.getenv("ATOM_V4_HCA_PERSIST_MIN_ROWS", "15")
+     ),
++    # MLA MTP target decode (round-robin DCP, or none) on aiter's opus flat-row
++    # kernel (OpusMlaFlatDecode) instead of mla_decode_fwd, for the decode
++    # buckets aiter measured it faster at (aiter's mla_flat.min_batch). gfx950,
++    # fp8 KV; every other decode keeps mla_decode_fwd. Off by default.
++    "ATOM_OPUS_MLA": lambda: _flag_env("ATOM_OPUS_MLA"),
+     # Route the paged decode to aiter's FlyDSL kernel (with its work planner)
+     # instead of gluon. Needs aiter with #5809.
+     "ATOM_PA_FLYDSL": lambda: os.getenv("ATOM_PA_FLYDSL", "0") == "1",
+diff --git a/atom/utils/forward_context.py b/atom/utils/forward_context.py
+index 1dfdc87ed..7ce238dcd 100644
+--- a/atom/utils/forward_context.py
++++ b/atom/utils/forward_context.py
+@@ -24,6 +24,7 @@ if TYPE_CHECKING:
+     from atom.distributed.pcp_utils import PcpBalGroup
+     from atom.model_ops.dcp_ops import DcpSparsePrefillKV
+     from atom.model_ops.indexer import IndexRows
++    from atom.model_ops.opus_mla import OpusMlaPlan
+ 
+ 
+ class AttnState(Enum):
+@@ -737,6 +738,10 @@ class AttentionMetaData:
+     # The step's native whole-row sparse DCP decode or verify template:
+     # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
+     sparse_dcp_decode_plan: tuple | None = None
++    # The step's plan for aiter's opus flat-row MLA decode
++    # (`atom.model_ops.opus_mla`), set by the MLA builder on a decode bucket
++    # that runs it; None keeps `mla_decode_fwd`.
++    opus_plan: "OpusMlaPlan | None" = None
+ 
+     # The model's decode round's share of this step (`RoundService`): set once
+     # by the attention builder; the builder, its cache, Engram staging, the
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index d135700f4..261116acc 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -219,6 +219,7 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on
+ | **ATOM_PA_FLYDSL** | bool | 0 (false) | Route the MHA paged decode to aiter's FlyDSL kernel, with its work planner, instead of gluon. On GPUs with gluon support, shapes outside FlyDSL's domain, calls over 4096 sequences and calls whose context bound is below the query window fall back to gluon. gfx1250 has no gluon fallback: native MiniMax-M3 requires this flag and validates the FlyDSL architecture and `max_num_batched_tokens * local_num_kv_heads` planner bound at model initialization. Dense calls FlyDSL declines stay on `unified_attention` when its cache scaling/layout is supported; per-token FP8 KV is rejected because unified attention cannot carry its scales. Applies to the vLLM bridge too, except for MiniMax-M3's FP8-output sparse PA (below). **Needs aiter with #5809**; upgrade ATOM and aiter together. Plans use aiter's default workgroup budget (2×CU) and partition ceiling (CU count), with two exceptions: at head_dim 256 (Qwen3.5) they use 64 partitions and a 256-workgroup budget to keep aiter's head-256 reducer on its fast path (until aiter #5949), and MiniMax-M3's FP8-output sparse PA (below) uses six workgroups per CU. In native ATOM, captured dense batch sizes use plans built by the metadata builder (shared by target and EAGLE draft); other calls, and every vLLM bridge call, get a runtime plan. MiniMax-M3 sparse and the vLLM bridge keep their static split count. In native ATOM only, without Ulysses SP (the vLLM and SGLang bridges never take this path; under SP the head exchange decides the FP8 output instead), on a GPU without gluon (gfx1250), with an FP8 KV cache, one KV head per rank and a per-token FP8 o_proj, MiniMax-M3's sparse PA writes o_proj's FP8 input and per-token descales itself, with a budget of six workgroups per CU (**needs aiter with #7401**); that budget makes each process-lifetime decode plan's scratch up to 3× larger than with aiter's default, about 4 MiB more per captured decode row count at 16 query heads per rank on 256 CUs. Sparse prefill keeps ATOM's plan/scratch tensors on its step metadata; when the local tail block is forced, all sparse layers also share one plan refresh. Sparse decode keeps process-lifetime plan/scratch tensors because captured graphs retain their addresses. A new row count still compiles aiter's planner once. `ATOM_PA_FLYDSL_PLAN` was removed and is ignored with a warning. |
+ | **ATOM_V4_HCA_PERSIST** | bool | 1 (true) | DeepSeek-V4 HCA (`compress_ratio` 128) fp8 decode through aiter's persistent V4-NM kernel (`aiter.mla.mla_decode_fwd_v4_nm_ps`): one launch that splits the KV on the GPU and merges in-kernel, instead of the decode ASM plus a host-built split plan. Taken only with fp8 KV, 128 local heads, gfx950, row-dense KV pools and `ATOM_V4_HCA_PERSIST_MIN_ROWS <= rows <= 32768`; everything else stays on the ASM path. An aiter without the kernel keeps the ASM path (logged once). One workspace per device (about 64 MiB) is allocated at model load, before KV sizing and CUDA-graph capture. Set `0` to force the ASM path. |
+ | **ATOM_V4_HCA_PERSIST_MIN_ROWS** | int | 15 | Smallest decode call (q rows) that uses `ATOM_V4_HCA_PERSIST`; smaller calls stay on the ASM path. |
++| **ATOM_OPUS_MLA** | bool | 0 (false) | MLA MTP target decode on aiter's opus flat-row kernel (`aiter.ops.opus.mla_flat.OpusMlaFlatDecode`) instead of `mla_decode_fwd`: each step's plan is built on the host in `finish_decode`, outside the CUDA graph, then one stage-1 launch and a bf16 merge. Used for the decode buckets aiter documents the kernel as faster at (`aiter.ops.opus.mla_flat.min_batch`), only at the head counts and DCP sizes aiter measured and at 2 to 8 query tokens a request: under round-robin DCP 96 or more rows a request (query tokens × gathered heads), or without DCP 48 or 96 heads at any batch and 12 or 16 heads from batch 4 (16 heads at 3-4 tokens from batch 8). Needs gfx950, `float8_e4m3fn` KV in 576-wide rows, `ATOM_MLA_PAGE_SIZE=1`, the aiter MLA backend (not `ATOM_USE_TRITON_MLA`), an unshuffled KV cache, dense (non-DSA) attention, at most 1024 rows a request and a per-layer KV cache below 4 GiB (checked at model load against the most the KV pool can give a layer, so a run that could pass it allocates no decoder); outside these decode stays on `mla_decode_fwd` and the reason is logged once. Every other decode stays there too: one query token, a TBO-split step, a smaller batch, the draft model. The decoder is allocated at model load, before KV sizing and CUDA-graph capture, for the largest decode batch: 128 KiB a work item, e.g. about 116 MiB a rank for 128 requests of 6 query tokens at 96 heads. |
+ | **ATOM_DCP_SPARSE_PREFILL** | str | auto | DSA models under DCP: how sparse prefill moves data across the DCP group. `q` all-gathers the group's query heads, attends this rank's 1/dcp of the KV and merges the partial outputs by LSE. `kv` all-gathers the step's KV rows from the fp8 cache and attends this rank's own heads over the whole top-k, with no merge; the attention is the one the same TP runs without DCP. `auto` takes `kv` while the step's context (all its requests, cached prefix included) is at most ~200K + k × its new tokens (k = 52 with 16 or more query heads a rank, 40 with fewer: the crossover measured on GLM-5.2 at TP4/DCP4 and TP8/DCP8 on MI355X; on MI300X at TP8/DCP8 the bound is conservative) and its gathered KV fits `ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS`, else `q`: a long cached prefix with few new tokens is faster on `q`. `kv` drops the first condition and warns when it cannot be taken. `kv` needs fp8 KV and `ATOM_MLA_PAGE_SIZE=1`, and is not taken in plugin mode or with PCP; otherwise `q` is used (logged at startup). A `kv` step uses neither `ATOM_DCP_PREFILL_QREP` nor the `ATOM_DCP_SPARSE_PREFILL_NONPS` kernel. |
+ | **ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS** | int | 1048576 | Largest gathered KV, in rows (576 B each with fp8), a `kv` sparse prefill step may use: the step's padded rows (each request's context rounded up to whole local blocks, summed over the step's requests and DCP ranks). A larger step takes `q` (warned once with `kv`). Per layer a `kv` step allocates, and frees after it, the gathered rows (~0.56 GiB at the default), this rank's 1/DCP of them, the per-rank output and, when the kernel pads this rank's query heads (e.g. 8 → 16, 24 → 32), a copy of the padded query. The startup memory profile counts these at the cap with `kv`, and with `auto` at the most rows `auto` can take for a step of `max_num_batched_tokens` (~200K + k × those tokens + each request's block padding, capped); the `q` transport's buffers are not counted, as before. Must be >= 0. |
+ | **ATOM_DCP_SPARSE_PREFILL_NONPS** | bool | 1 (true) | DSA models under DCP: run `q`-transport sparse prefill steps on the non-persistent fp8 gqa64 MLA kernel, which needs no work metadata (a `kv` step keeps the dcp=1 kernel). Applies with fp8 q/KV, 64 gathered heads (tp4/dcp4, tp8/dcp8), gfx950, `ATOM_MLA_PAGE_SIZE=1` and `--max-num-batched-tokens` <= 32768 (each prefill token is one kernel row; a larger step budget logs a warning and keeps the default kernel). Needs an aiter that ships the kernel (ROCm/aiter#6132); with an older aiter set `0`, or the first sparse prefill past `index_topk` raises. |
+diff --git a/tests/model_ops/test_opus_mla_gpu.py b/tests/model_ops/test_opus_mla_gpu.py
+new file mode 100644
+index 000000000..d43900e3d
+--- /dev/null
++++ b/tests/model_ops/test_opus_mla_gpu.py
+@@ -0,0 +1,802 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""GPU checks of the opus flat-row MLA decode (``ATOM_OPUS_MLA``) as ATOM runs it.
++
++The kernel, through ``OpusMla.plan`` and ``opus_mla.decode``, against
++``mla_decode_fwd`` and an fp32 reference at the shapes ATOM sends it: 96
++gathered heads under round-robin DCP8 (one rank's KV share) and a rank's own 12
++or 16 heads without CP, eager and as a CUDA graph replayed with later steps'
++plans.
++
++Then the wiring: a real ``AiterMLAMetadataBuilder`` (``prepare_decode``,
++``build_for_cudagraph_capture``) publishes the plan, and a real
++``MLAAttention._forward_decode`` runs it off the builder's metadata.
++
++Needs a gfx950 GPU; skipped otherwise.
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++aiter = pytest.importorskip("aiter")
++if not torch.cuda.is_available():
++    pytest.skip("needs a GPU", allow_module_level=True)
++
++from aiter import dtypes
++from aiter.jit.utils.chip_info import get_gfx
++from aiter.ops.opus import mla_flat
++
++if get_gfx() != "gfx950":
++    pytest.skip("opus flat-row decode is gfx950-only", allow_module_level=True)
++
++from atom.model_ops import attention_mla, opus_mla
++from atom.utils.tbo import cut_decode_ubatches
++from tests.test_h2d_attention_publication import (
++    decode_batch,
++    finish,
++    make_runner,
++    publish_query_prefix,
++    start_decode,
++)
++from tests.test_opus_mla_dispatch import _layer
++
++DEV = torch.device("cuda", 0)
++DIM, DV = mla_flat.KV_DIM, 512
++W, RANK = 8, 3
++SCALE = 192**-0.5
++# aiter's own bounds for the kernel, which feeds P to the PV MFMA as fp8: O max
++# error as a fraction of the reference's max, LSE max absolute error.
++O_TOL, LSE_TOL = 5e-2, 1e-2
++_META = (
++    "work_meta_data",
++    "work_indptr",
++    "work_info_set",
++    "reduce_indptr",
++    "reduce_final_map",
++    "reduce_partial_map",
++)
++
++
++def _indptr(lens) -> np.ndarray:
++    out = np.zeros(len(lens) + 1, dtype=np.int32)
++    out[1:] = np.cumsum(lens)
++    return out
++
++
++def _contexts(bs: int, seed: int) -> list[int]:
++    """Global context lengths (new tokens included), lognormal around 16k."""
++    rng = np.random.default_rng(seed)
++    return [
++        int(min(max(16000 * math.exp(0.6 * rng.standard_normal()), 200), 100000))
++        for _ in range(bs)
++    ]
++
++
++def _local_tokens(ctxs: list[int], world: int = W, rank: int = RANK) -> int:
++    return sum((c - rank + world - 1) // world for c in ctxs)
++
++
++def _reference(q, kv, kv_indptr, kv_indices, ctxs, q_len, world, rank, scale):
++    """fp32 attention of the first ``len(ctxs)`` requests under the round-robin
++    causal mask: local key j sits at global position j * world + rank (j
++    without CP) and query token t at ctx - q_len + t. Returns O, LSE and which
++    rows see a key at all."""
++    bs, heads = len(ctxs), q.shape[1]
++    q = q[: bs * q_len].float().view(bs, q_len, heads, DIM)
++    kv = kv.reshape(-1, DIM)
++    o = torch.zeros((bs, q_len, heads, DV), device=q.device)
++    lse = torch.full((bs, q_len, heads), -math.inf, device=q.device)
++    sees = torch.zeros((bs, q_len), dtype=torch.bool, device=q.device)
++    for b, ctx in enumerate(ctxs):
++        start, end = int(kv_indptr[b]), int(kv_indptr[b + 1])
++        keys = kv[kv_indices[start:end].long()].float()
++        pos = torch.arange(end - start, device=q.device) * world + rank
++        qpos = ctx - q_len + torch.arange(q_len, device=q.device)
++        hidden = pos[None, :] > qpos[:, None]
++        sees[b] = ~hidden.all(-1)
++        s = torch.einsum("thd,kd->thk", q[b], keys) * scale
++        s.masked_fill_(hidden[:, None, :], -math.inf)
++        lse[b] = torch.logsumexp(s, -1)
++        p = torch.softmax(s, -1).nan_to_num_(0.0)
++        o[b] = torch.einsum("thk,kd->thd", p, keys[:, :DV])
++    rows = bs * q_len
++    return o.view(rows, heads, DV), lse.view(rows, heads), sees.view(rows)
++
++
++class _Step:
++    """One rank's decode inputs, in fixed buffers sized for ``max_tokens``:
++    round-robin DCP (``world`` > 1, ``heads`` gathered) or DCP1 (``world`` 1,
++    rank 0, the rank's own ``heads``)."""
++
++    def __init__(self, bs, q_len, max_tokens, heads=96, world=W, rank=RANK):
++        self.bs, self.q_len = bs, q_len
++        self.heads, self.world, self.rank = heads, world, rank
++        i32 = {"dtype": torch.int32, "device": DEV}
++        self.q = torch.empty((bs * q_len, heads, DIM), dtype=dtypes.fp8, device=DEV)
++        self.kv = torch.empty((max_tokens, 1, 1, DIM), dtype=dtypes.fp8, device=DEV)
++        self.qo_indptr = torch.arange(0, (bs + 1) * q_len, q_len, **i32)
++        self.kv_indptr = torch.zeros(bs + 1, **i32)
++        self.g_kv_indptr = torch.zeros(bs + 1, **i32)
++        self.kv_indices = torch.zeros(max_tokens, **i32)
++        self.last = torch.ones(bs, **i32)
++        self.one = torch.ones(1, dtype=torch.float32, device=DEV)
++        self.o = torch.empty((bs * q_len, heads, DV), dtype=torch.bfloat16, device=DEV)
++        self.opus = opus_mla.OpusMla(
++            num_heads=heads,
++            cp_world_size=world,
++            max_bs=max(bs, 4),
++            max_q_len=q_len,
++            device=DEV,
++        )
++
++    def fill(self, ctxs: list[int], seed: int) -> None:
++        """Rewrite the buffers in place for a step with these contexts."""
++        self.ctxs = ctxs
++        self.lens = [(c - self.rank + self.world - 1) // self.world for c in ctxs]
++        self.kv_indptr_np = _indptr(self.lens)
++        total = int(self.kv_indptr_np[-1])
++        assert total <= self.kv.shape[0]
++        g = torch.Generator(device=DEV).manual_seed(seed)
++        self.q.copy_(torch.randn(self.q.shape, generator=g, device=DEV))
++        self.kv.copy_(torch.randn(self.kv.shape, generator=g, device=DEV))
++        self.kv_indptr.copy_(torch.from_numpy(self.kv_indptr_np))
++        self.g_kv_indptr.copy_(torch.from_numpy(_indptr(ctxs)))
++        perm = torch.randperm(self.kv.shape[0], generator=g, device=DEV)[:total]
++        self.kv_indices[:total].copy_(perm.to(torch.int32))
++
++    def plan(self) -> opus_mla.OpusMlaPlan:
++        """What ``finish_decode`` publishes for this step."""
++        assert self.opus.takes(self.bs, self.q_len)
++        lens = np.full(self.bs, self.q_len, dtype=np.int32)
++        plan = self.opus.plan(self.kv_indptr_np, lens, self.q_len)
++        assert plan.serves(self.q, self.kv, self.q_len, True)
++        return plan
++
++    def decode(self, plan) -> torch.Tensor:
++        """``_forward_decode``'s call."""
++        return opus_mla.decode(
++            plan,
++            self.q,
++            self.kv,
++            self.o,
++            self.qo_indptr,
++            self.kv_indptr,
++            self.kv_indices,
++            sm_scale=SCALE,
++            q_scale=self.one,
++            kv_scale=self.one,
++            # ATOM passes no global indptr without CP
++            g_kv_indptr=self.g_kv_indptr if self.world > 1 else None,
++            cp_world_size=self.world,
++            cp_rank=self.rank,
++        )
++
++    def default_decode(self):
++        """``mla_decode_fwd`` on the same step, as the default path runs it."""
++        info = aiter.get_mla_metadata_info_v1(
++            self.bs,
++            self.q_len,
++            self.heads,
++            dtypes.fp8,
++            dtypes.fp8,
++            is_sparse=False,
++            fast_mode=True,
++        )
++        meta = {
++            n: torch.zeros(s, dtype=t, device=DEV) for n, (s, t) in zip(_META, info)
++        }
++        aiter.get_mla_metadata_v1(
++            self.qo_indptr,
++            self.kv_indptr,
++            self.last,
++            self.heads,
++            1,
++            True,
++            meta["work_meta_data"],
++            meta["work_info_set"],
++            meta["work_indptr"],
++            meta["reduce_indptr"],
++            meta["reduce_final_map"],
++            meta["reduce_partial_map"],
++            page_size=1,
++            kv_granularity=16,
++            max_seqlen_qo=self.q_len,
++            uni_seqlen_qo=self.q_len,
++            fast_mode=True,
++            max_split_per_batch=-1,
++            dtype_q=dtypes.fp8,
++            dtype_kv=dtypes.fp8,
++            is_cp_round_robin=self.world > 1,
++        )
++        o = torch.empty_like(self.o)
++        _, lse = aiter.mla.mla_decode_fwd(
++            self.q,
++            self.kv,
++            o,
++            self.qo_indptr,
++            self.kv_indptr,
++            self.kv_indices,
++            self.last,
++            self.q_len,
++            page_size=1,
++            num_kv_splits=16,
++            sm_scale=SCALE,
++            q_scale=self.one,
++            kv_scale=self.one,
++            return_lse=True,
++            g_kv_indptr=self.g_kv_indptr if self.world > 1 else None,
++            cp_world_size=self.world,
++            cp_rank=self.rank,
++            causal=True,
++            **meta,
++        )
++        return o, lse
++
++    def reference(self):
++        return _reference(
++            self.q,
++            self.kv,
++            self.kv_indptr_np,
++            self.kv_indices,
++            self.ctxs,
++            self.q_len,
++            self.world,
++            self.rank,
++            SCALE,
++        )
++
++
++def _err(x, ref) -> float:
++    return float((x.float() - ref).abs().max() / ref.abs().max())
++
++
++def _rms_err(x, ref) -> float:
++    return float((x.float() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt())
++
++
++# ---- the kernel under round-robin DCP8: 96 gathered heads
++
++
++@pytest.mark.parametrize("q_len", [2, 4, 6])
++@pytest.mark.parametrize("bs", [1, 4, 11, 32, 128])
++def test_matches_default_decode_and_reference(bs, q_len):
++    ctxs = _contexts(bs, seed=bs * 10 + q_len)
++    step = _Step(bs, q_len, max_tokens=_local_tokens(ctxs))
++    step.fill(ctxs, seed=bs + q_len)
++    ref_o, ref_lse, _ = step.reference()
++    o_def, lse_def = step.default_decode()
++
++    lse = step.decode(step.plan())
++    torch.cuda.synchronize()
++
++    assert not step.o.isnan().any()
++    assert _err(o_def, ref_o) < O_TOL
++    assert _err(step.o, ref_o) < O_TOL
++    torch.testing.assert_close(lse, ref_lse, atol=LSE_TOL, rtol=0)
++    torch.testing.assert_close(lse, lse_def, atol=LSE_TOL, rtol=0)
++
++
++def _replay_later_plans(step, contexts, check):
++    """ATOM's use: record once on the capture plan, then every step rewrites
++    the inputs in place and publishes its plan before the replay."""
++    lse_out = torch.empty(step.o.shape[:2], dtype=torch.float32, device=DEV)
++    step.fill(contexts[0], seed=1)
++    plan = step.opus.capture_plan(step.q_len)
++
++    def fwd():
++        lse_out.copy_(step.decode(plan))
++
++    fwd()
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        fwd()
++
++    for seed, ctxs in enumerate(contexts[1:], 2):
++        step.fill(ctxs, seed=seed)
++        step.plan()
++        graph.replay()
++        torch.cuda.synchronize()
++        ref_o, ref_lse, _ = step.reference()
++        check(step.o, ref_o)
++        torch.testing.assert_close(lse_out, ref_lse, atol=LSE_TOL, rtol=0)
++
++
++def test_graph_replays_with_a_later_plan():
++    bs, q_len = 32, 6
++    contexts = [_contexts(bs, seed=seed) for seed in (1, 2, 3)]
++    step = _Step(bs, q_len, max_tokens=max(map(_local_tokens, contexts)))
++
++    def check(o, ref_o):
++        assert _err(o, ref_o) < O_TOL
++
++    _replay_later_plans(step, contexts, check)
++
++
++# ---- DCP1: one rank's own heads over its whole KV, no CP
++
++# The largest single-element error is the tail of the fp8 P the kernel feeds
++# to PV: over 36 seeded cases each it reaches 0.0496 at DCP8 (96 heads) and
++# 0.041 at DCP1, against O_TOL 0.05. DCP1 checks the RMS error tightly
++# (0.009 to 0.014 at DCP1, 0.017 to 0.022 at DCP8) and the max element loosely.
++DCP1_RMS_TOL, DCP1_MAX_TOL = 2e-2, 1e-1
++DCP1_SHAPES = [(16, 2), (16, 4), (16, 6), (16, 8), (12, 6), (48, 2), (48, 6), (96, 6)]
++
++
++def _check_dcp1(o, ref_o):
++    assert _rms_err(o, ref_o) < DCP1_RMS_TOL
++    assert _err(o, ref_o) < DCP1_MAX_TOL
++
++
++@pytest.mark.parametrize(
++    "heads,q_len", DCP1_SHAPES, ids=[f"h{h}-q{q}" for h, q in DCP1_SHAPES]
++)
++@pytest.mark.parametrize("bs", ["smallest", 11, 32])
++def test_dcp1_matches_default_decode_and_reference(bs, heads, q_len):
++    if bs == "smallest":
++        bs = mla_flat.min_batch(heads, q_len)
++    ctxs = _contexts(bs, seed=bs * 10 + q_len + heads)
++    step = _Step(bs, q_len, _local_tokens(ctxs, 1, 0), heads=heads, world=1, rank=0)
++    step.fill(ctxs, seed=bs + q_len + heads)
++    ref_o, ref_lse, _ = step.reference()
++
++    # the default path's LSE, where aiter's asm decode has a kernel for the
++    # shape (not 16 heads at query length 2). Its O is not compared: at some
++    # no-CP shapes (16 heads, query length 4) it is itself off the reference.
++    try:
++        _, lse_def = step.default_decode()
++    except RuntimeError as exc:
++        if "cannot get heuristic kernel" not in str(exc):
++            raise
++        lse_def = None
++
++    lse = step.decode(step.plan())
++    torch.cuda.synchronize()
++
++    assert not step.o.isnan().any()
++    _check_dcp1(step.o, ref_o)
++    torch.testing.assert_close(lse, ref_lse, atol=LSE_TOL, rtol=0)
++    if lse_def is not None:
++        torch.testing.assert_close(lse, lse_def, atol=LSE_TOL, rtol=0)
++
++
++def test_dcp1_graph_replays_with_a_later_plan():
++    bs, q_len, heads = 16, 6, 16
++    contexts = [_contexts(bs, seed=seed) for seed in (1, 2, 3)]
++    tokens = max(_local_tokens(c, 1, 0) for c in contexts)
++    step = _Step(bs, q_len, tokens, heads=heads, world=1, rank=0)
++    _replay_later_plans(step, contexts, _check_dcp1)
++
++
++# ---- what a step can hand the planner
++
++
++@pytest.mark.parametrize(
++    "heads, world, q_len", [(96, 8, 6), (96, 8, 2), (16, 1, 6), (12, 1, 8)]
++)
++def test_the_decoder_holds_any_step_of_its_buckets(heads, world, q_len):
++    """``OpusMla`` sizes the decoder's work items from ``max_bs`` alone; a
++    plan past them raises."""
++    opus = opus_mla.OpusMla(
++        num_heads=heads, cp_world_size=world, max_bs=256, max_q_len=q_len, device=DEV
++    )
++    rng = np.random.default_rng(heads + world + q_len)
++    draws = {
++        "short": lambda bs: rng.integers(q_len + world, 200, bs),
++        "long": lambda bs: rng.integers(100_000, 131_072, bs),
++        "mixed": lambda bs: np.exp(rng.uniform(math.log(64), math.log(131_072), bs)),
++    }
++    for bs in (1, 4, 7, 64, 255, 256):
++        if not opus.takes(bs, q_len):
++            continue
++        for draw in draws.values():
++            # the last rank's share of each context
++            local = draw(bs).astype(np.int64) // world
++            lens = np.full(bs, q_len, dtype=np.int32)
++            opus.plan(_indptr(local), lens, q_len)
++            # a padded batch: fewer scheduled requests, down to none
++            opus.plan(_indptr(local[: bs // 2]), lens[: bs // 2], q_len)
++
++
++def test_dcp1_contexts_as_short_as_the_query():
++    """A request's first decode: its context is the query tokens alone."""
++    bs, q_len = 8, 4
++    step = _Step(bs, q_len, 64, heads=16, world=1, rank=0)
++    step.fill([q_len + i for i in range(bs)], seed=0)
++    ref_o, ref_lse, sees = step.reference()
++
++    lse = step.decode(step.plan())
++    torch.cuda.synchronize()
++
++    assert bool(sees.all()) and not step.o.isnan().any()
++    assert _rms_err(step.o, ref_o) < 5e-2
++    torch.testing.assert_close(lse, ref_lse, atol=LSE_TOL, rtol=0)
++
++
++def test_short_contexts_merge_across_the_dcp_group():
++    """Each rank's partials, merged by ATOM's combine, are the whole-context
++    attention -- also a few tokens into a request, where a rank holds keys none
++    of which a query row may see yet. ``mla_decode_fwd`` reports such a row as
++    O = 0 at LSE -inf; this kernel leaves O NaN at an LSE of -3e38, which the
++    merge has to weigh at zero all the same."""
++    import triton
++
++    from atom.model_ops.dcp_ops import _dcp_a2a_combine_kernel
++
++    bs, q_len, heads = 8, 4, 96
++    rows = bs * q_len
++    # from W tokens, so every rank holds a key of every request
++    ctxs = [W + i for i in range(bs)]
++    g_indptr = _indptr(ctxs)
++    g = torch.Generator(device=DEV).manual_seed(0)
++    q = torch.randn((rows, heads, DIM), generator=g, device=DEV).to(dtypes.fp8)
++    kv = torch.randn((int(g_indptr[-1]), DIM), generator=g, device=DEV).to(dtypes.fp8)
++
++    outs = torch.empty((W, rows, heads, DV), dtype=torch.bfloat16, device=DEV)
++    lses = torch.empty((W, rows, heads), dtype=torch.float32, device=DEV)
++    unseen = 0
++    for rank in range(W):
++        step = _Step(bs, q_len, 64, heads=heads, world=W, rank=rank)
++        step.fill(ctxs, seed=rank)
++        step.q.copy_(q)
++        # this rank's share of the group's keys, at the slots its CSR names
++        local = step.kv.view(-1, DIM).view(torch.uint8)
++        for b, n in enumerate(step.lens):
++            start = int(step.kv_indptr_np[b])
++            slots = step.kv_indices[start : start + n].long()
++            local[slots] = kv[g_indptr[b] + rank : g_indptr[b + 1] : W].view(
++                torch.uint8
++            )
++        _, _, sees = step.reference()
++        lses[rank] = step.decode(step.plan())
++        outs[rank] = step.o
++        assert not outs[rank][sees].isnan().any()
++        assert bool((lses[rank][~sees] < -1e38).all())
++        unseen += int((~sees).sum())
++    assert unseen
++
++    merged = torch.empty((rows, heads, DV), dtype=torch.bfloat16, device=DEV)
++    merged_lse = torch.empty((rows, heads), dtype=torch.float32, device=DEV)
++    _dcp_a2a_combine_kernel[(rows, heads)](
++        outs,
++        lses,
++        merged,
++        merged_lse,
++        *outs.stride()[:3],
++        *lses.stride(),
++        *merged.stride()[:2],
++        *merged_lse.stride(),
++        W,
++        HEAD_DIM=DV,
++        LSE_PACK=1,
++        N_ROUNDED=triton.next_power_of_2(W),
++        WRITE_LSE=True,
++    )
++    torch.cuda.synchronize()
++
++    indices = torch.arange(kv.shape[0], device=DEV)
++    ref_o, ref_lse, sees = _reference(
++        q, kv, g_indptr, indices, ctxs, q_len, 1, 0, SCALE
++    )
++    assert bool(sees.all()) and not merged.isnan().any()
++    assert _rms_err(merged, ref_o) < 5e-2
++    torch.testing.assert_close(merged_lse, ref_lse, atol=LSE_TOL, rtol=0)
++
++
++# ---- the wiring: a real builder publishes the plan, a real layer runs it
++
++
++def _builder(
++    monkeypatch, *, q, dcp, tbo=False, kv_dtype="fp8", on=True, kv_layer_bytes=1 << 30
++):
++    """The H2D suite's runner and ``AiterMLAMetadataBuilder`` (4 requests, 16
++    heads), as an fp8 model with 576-wide KV rows whose pool can give a layer
++    at most ``kv_layer_bytes``."""
++    from atom.model_ops.attentions import aiter_mla
++
++    if on is None:
++        monkeypatch.delenv("ATOM_OPUS_MLA", raising=False)
++    else:
++        monkeypatch.setenv("ATOM_OPUS_MLA", "1" if on else "0")
++
++    class Builder(aiter_mla.AiterMLAMetadataBuilder):
++        def __init__(self, model_runner):
++            model_runner.kv_cache_dtype = kv_dtype
++            model_runner.config.kv_cache_dtype = kv_dtype
++            hf_config = model_runner.config.hf_config
++            hf_config.kv_lora_rank, hf_config.qk_rope_head_dim = DV, DIM - DV
++            super().__init__(model_runner=model_runner)
++
++        def _kv_layer_bytes_bound(self):
++            return kv_layer_bytes
++
++    return make_runner(monkeypatch, "mla", q=q, dcp=dcp, tbo=tbo, base=Builder)
++
++
++def _record_plans(opus) -> list:
++    """Every ``plan`` / ``clear`` the builder asks of the decoder, in order."""
++    seen = []
++    plan, clear = opus.decoder.plan, opus.decoder.clear
++
++    def record_plan(kv_indptr, q_len, num_heads, cp_world_size=1):
++        lens = q_len if isinstance(q_len, int) else np.asarray(q_len).tolist()
++        seen.append(
++            ("plan", np.asarray(kv_indptr).tolist(), lens, num_heads, cp_world_size)
++        )
++        return plan(kv_indptr, q_len, num_heads, cp_world_size)
++
++    def record_clear():
++        seen.append(("clear",))
++        return clear()
++
++    opus.decoder.plan, opus.decoder.clear = record_plan, record_clear
++    return seen
++
++
++@pytest.fixture
++def layer_of(monkeypatch):
++    """A target layer's decode portion for a builder, on the GPU. The builder
++    under test plans no ``mla_decode_fwd`` work, so that path fails loudly."""
++
++    def no_plan(*args, **kwargs):
++        raise AssertionError("the layer did not run the step's opus plan")
++
++    monkeypatch.setattr(attention_mla, "mla_decode_fwd", no_plan)
++    monkeypatch.setattr(
++        attention_mla, "get_dp_group", lambda: SimpleNamespace(world_size=1)
++    )
++    monkeypatch.setattr(
++        attention_mla, "should_use_persistent_mode", lambda **kwargs: True
++    )
++
++    def make(builder):
++        layer = _layer(builder.dcp_world_size, builder.persistent_num_heads, DEV)
++        layer.dcp_rank = builder.dcp_rank
++        return layer
++
++    return make
++
++
++class _Inputs:
++    """A layer's query and this rank's KV cache, at fixed addresses."""
++
++    def __init__(self, heads, q):
++        self.q = torch.empty((4 * q, heads, DIM), dtype=dtypes.fp8, device=DEV)
++        self.kv = torch.empty((64 * 16, DIM), dtype=dtypes.fp8, device=DEV)
++
++    def fill(self, seed):
++        g = torch.Generator(device=DEV).manual_seed(seed)
++        self.q.copy_(torch.randn(self.q.shape, generator=g, device=DEV))
++        self.kv.copy_(torch.randn(self.kv.shape, generator=g, device=DEV))
++
++
++def _local_lens(builder, batch) -> list[int]:
++    world = builder.dcp_world_size
++    lens = (batch.context_lens + world - 1 - builder.dcp_rank) // world
++    return lens.tolist()
++
++
++def _check_step(builder, layer, inputs, md, batch, q, o, lse):
++    count = batch.total_seqs_num_decode
++    ref_o, ref_lse, sees = _reference(
++        inputs.q,
++        inputs.kv,
++        md.kv_indptr.cpu().numpy(),
++        md.kv_indices,
++        batch.context_lens.tolist(),
++        q,
++        builder.dcp_world_size,
++        builder.dcp_rank,
++        layer.scale,
++    )
++    assert bool(sees.all())
++    rows = count * q
++    # a handful of keys a request: the fp8 P's error does not average out
++    assert _rms_err(o[:rows], ref_o) < 5e-2
++    torch.testing.assert_close(lse[:rows], ref_lse, atol=LSE_TOL, rtol=0)
++
++
++WIRING = [(8, 2), (8, 6), (1, 2), (1, 6)]
++
++
++@pytest.mark.parametrize("dcp, q", WIRING)
++def test_builder_plans_each_decode_step_and_the_layer_runs_it(
++    monkeypatch, layer_of, dcp, q
++):
++    runner, builder = _builder(monkeypatch, q=q, dcp=dcp)
++    opus = builder.opus_decode
++    assert opus is not None and opus.takes(4, q)
++    assert (opus.num_heads, opus.cp_world_size) == (builder.persistent_num_heads, dcp)
++    assert opus.decoder.max_batch == runner.max_bs
++    seen = _record_plans(opus)
++    layer, inputs = layer_of(builder), _Inputs(opus.num_heads, q)
++
++    # 4 running requests a step; fewer scheduled is a padded batch
++    for step, count in enumerate((3, 1, 4, 2)):
++        batch = decode_batch(count, q, step)
++        start_decode(runner, builder, batch, q)
++        md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
++        assert seen.pop() == (
++            "plan",
++            _indptr(_local_lens(builder, batch)).tolist(),
++            [q] * count,
++            opus.num_heads,
++            dcp,
++        )
++        assert not seen
++        assert md.opus_plan.decoder is opus.decoder
++        inputs.fill(step)
++        o, lse = layer._forward_decode(inputs.q, inputs.kv, md, return_lse=True)
++        finish(runner)
++        torch.cuda.synchronize()
++        _check_step(builder, layer, inputs, md, batch, q, o, lse)
++
++
++@pytest.mark.parametrize("dcp, q", [(8, 6), (1, 6)])
++def test_a_graph_recorded_at_capture_replays_each_steps_plan(
++    monkeypatch, layer_of, dcp, q
++):
++    runner, builder = _builder(monkeypatch, q=q, dcp=dcp)
++    opus = builder.opus_decode
++    seen = _record_plans(opus)
++    layer, inputs = layer_of(builder), _Inputs(opus.num_heads, q)
++    inputs.fill(0)
++    o = torch.empty((4 * q, opus.num_heads, DV), dtype=torch.bfloat16, device=DEV)
++    lse = torch.empty((4 * q, opus.num_heads), dtype=torch.float32, device=DEV)
++
++    runner._advance_forward_vars()
++    runner._gate_staging_reuse()
++    builder.publish_query_metadata(np.full(4, q, dtype=np.int32), 4, 4 * q)
++    captured, _ = builder.build_for_cudagraph_capture(4)
++    assert seen == [("clear",)]
++    assert captured.opus_plan.decoder is opus.decoder
++
++    def fwd():
++        out = layer._forward_decode(inputs.q, inputs.kv, captured, return_lse=True)
++        o.copy_(out[0])
++        lse.copy_(out[1])
++
++    fwd()
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        fwd()
++    finish(runner)
++
++    for step, count in enumerate((4, 2, 3), 1):
++        batch = decode_batch(count, q, step)
++        start_decode(runner, builder, batch, q)
++        md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
++        # the step's metadata is the buffers the graph recorded
++        for name in ("cu_seqlens_q", "kv_indptr", "kv_indices"):
++            assert getattr(md, name).data_ptr() == getattr(captured, name).data_ptr()
++        inputs.fill(step)
++        graph.replay()
++        finish(runner)
++        torch.cuda.synchronize()
++        _check_step(builder, layer, inputs, md, batch, q, o, lse)
++
++
++@pytest.mark.parametrize("dcp, q", [(8, 6), (1, 6)])
++def test_drafter_step_0_runs_the_targets_plan_over_its_own_kv(
++    monkeypatch, layer_of, dcp, q
++):
++    """An MTP drafter's step 0 decodes on the target's metadata as it is, over
++    its own layer of the pool (`OpusMlaPlan.serves`)."""
++    runner, builder = _builder(monkeypatch, q=q, dcp=dcp)
++    opus = builder.opus_decode
++    target, drafter = layer_of(builder), layer_of(builder)
++    inputs = [_Inputs(opus.num_heads, q) for _ in range(2)]
++    batch = decode_batch(3, q)
++    start_decode(runner, builder, batch, q)
++    md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
++    outs = []
++    for seed, (layer, layer_in) in enumerate(zip((target, drafter), inputs)):
++        layer_in.fill(seed)
++        o, lse = layer._forward_decode(layer_in.q, layer_in.kv, md, return_lse=True)
++        outs.append((o.clone(), lse.clone()))
++    finish(runner)
++    torch.cuda.synchronize()
++    for layer_in, (o, lse) in zip(inputs, outs):
++        _check_step(builder, target, layer_in, md, batch, q, o, lse)
++
++
++@pytest.mark.parametrize("dcp", [8, 1])
++def test_a_split_decode_keeps_mla_decode_fwd(monkeypatch, dcp):
++    """TBO runs each micro-batch on metadata of its own."""
++    q = 2
++    runner, builder = _builder(monkeypatch, q=q, dcp=dcp, tbo=True)
++    assert builder.opus_decode is not None
++    seen = _record_plans(builder.opus_decode)
++
++    runner._advance_forward_vars()
++    runner._gate_staging_reuse()
++    lens = np.full(4, q, dtype=np.int32)
++    slices = cut_decode_ubatches(4, 4 * q, lens)
++    builder.publish_query_metadata(lens, 4, 4 * q, slices)
++    md, _ = builder.build_for_cudagraph_capture(4, decode_ubatch_slices=slices)
++    assert md.opus_plan is None and md.ubatches
++    assert all(ub.opus_plan is None for ub in md.ubatches)
++    finish(runner)
++
++    batch = decode_batch(4, q)
++    start_decode(runner, builder, batch, q)
++    slices = cut_decode_ubatches(4, 4 * q, np.full(4, q))
++    md, _ = builder.prepare_decode(batch, 4, 4 * q, q, slices)
++    assert md.opus_plan is None and md.ubatches
++    assert all(ub.opus_plan is None for ub in md.ubatches)
++    finish(runner)
++    assert seen == []
++
++
++def test_a_bucket_below_aiters_batch_keeps_mla_decode_fwd(monkeypatch):
++    """16 heads without CP run the kernel from batch 4."""
++    q = 2
++    runner, builder = _builder(monkeypatch, q=q, dcp=1)
++    seen = _record_plans(builder.opus_decode)
++    batch = decode_batch(2, q)
++    runner._advance_forward_vars()
++    runner._gate_staging_reuse()
++    publish_query_prefix(builder, batch, 2, 2 * q)
++    md, _ = builder.prepare_decode(batch, 2, 2 * q, q)
++    finish(runner)
++    assert md.opus_plan is None and seen == []
++
++
++@pytest.mark.parametrize(
++    "kwargs, why",
++    [
++        ({"q": 2, "dcp": 8, "on": False}, None),
++        ({"q": 2, "dcp": 8, "kv_dtype": "bf16"}, "KV dtype torch.bfloat16"),
++        ({"q": 1, "dcp": 8}, "no speculative decoding"),
++        ({"q": 2, "dcp": 8, "kv_layer_bytes": 5 << 30}, "5.00 GiB"),
++        # off by default, and silent
++        ({"q": 2, "dcp": 8, "on": None}, None),
++    ],
++    ids=["switch off", "bf16 KV", "no MTP", "KV pool past 4 GiB", "default"],
++)
++def test_builder_without_a_decoder_says_why(monkeypatch, caplog, kwargs, why):
++    with caplog.at_level(logging.INFO, logger="atom"):
++        runner, builder = _builder(monkeypatch, **kwargs)
++    assert builder.opus_decode is None
++    said = [r.getMessage() for r in caplog.records if "ATOM_OPUS_MLA" in r.getMessage()]
++    assert (said == []) if why is None else (len(said) == 1 and why in said[0])
++
++    q = kwargs["q"]
++    batch = decode_batch(3, q)
++    start_decode(runner, builder, batch, q)
++    md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
++    finish(runner)
++    assert md.opus_plan is None
++
++
++def test_a_kv_cache_past_4_gib_keeps_mla_decode_fwd(monkeypatch, caplog):
++    """The kernel addresses a layer's KV cache through one 32-bit descriptor;
++    the pool is sized after the builder, so the first decode bucket checks."""
++    q = 2
++    runner, builder = _builder(monkeypatch, q=q, dcp=8)
++    assert builder.opus_decode is not None
++    rows = (1 << 32) // DIM + 1
++    layer_kv = SimpleNamespace(
++        dtype=dtypes.fp8,
++        shape=(rows, 1, DIM),
++        numel=lambda: rows * DIM,
++        element_size=lambda: 1,
++    )
++    builder.kv_pool = SimpleNamespace(cache=object(), layer=lambda name, row: layer_kv)
++
++    batch = decode_batch(3, q)
++    start_decode(runner, builder, batch, q)
++    with caplog.at_level(logging.INFO, logger="atom"):
++        md, _ = builder.prepare_decode(batch, 4, 4 * q, q)
++    finish(runner)
++    assert md.opus_plan is None and builder.opus_decode is None
++    assert "GiB" in caplog.text
+diff --git a/tests/test_lmcache_mp_builder_views.py b/tests/test_lmcache_mp_builder_views.py
+index 98001896e..24ae7f8de 100644
+--- a/tests/test_lmcache_mp_builder_views.py
++++ b/tests/test_lmcache_mp_builder_views.py
+@@ -205,6 +205,9 @@ def mla_builder_cls():
+             Context=type("Context", (), {}),
+             get_forward_context=noop,
+         ),
++        "atom.model_ops.opus_mla": _module(
++            "atom.model_ops.opus_mla", OpusMla=type("OpusMla", (), {})
++        ),
+         "atom.model_ops.fp4_mqa_ragged_metadata": _module(
+             "atom.model_ops.fp4_mqa_ragged_metadata", Fp4MqaRaggedMetadata=noop
+         ),
+diff --git a/tests/test_opus_mla_dispatch.py b/tests/test_opus_mla_dispatch.py
+new file mode 100644
+index 000000000..d2eb9aa0f
+--- /dev/null
++++ b/tests/test_opus_mla_dispatch.py
+@@ -0,0 +1,443 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Which decodes run the opus flat-row MLA kernel (``ATOM_OPUS_MLA``), and what
++ATOM hands aiter's decoder.
++
++A recording decoder stands in for ``OpusMlaFlatDecode``, so no kernel runs; the
++modules import aiter, so the file skips where it is absent. The builder's real
++``prepare_decode`` / ``build_for_cudagraph_capture`` and the kernel itself are
++in tests/model_ops/test_opus_mla_gpu.py.
++"""
++
++from __future__ import annotations
++
++import logging
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++pytest.importorskip("aiter")
++
++from aiter.ops.opus import mla_flat
++
++from atom.model_ops import attention_mla, opus_mla
++from atom.utils.forward_context import AttentionMetaData
++
++FP8 = torch.float8_e4m3fn
++WORKERS = 256
++USABLE = {
++    "kv_dtype": FP8,
++    "page_size": 1,
++    "sparse": False,
++    "triton": False,
++    "kv_shuffled": False,
++    "dcp_gathered": True,
++}
++SHAPE = {"num_heads": 96, "cp_world_size": 8, "max_bs": 128, "max_q_len": 6}
++
++
++@pytest.fixture(autouse=True)
++def gfx950(monkeypatch):
++    """aiter's limits read the live arch; these tests are about ATOM's side."""
++    monkeypatch.setattr(mla_flat, "get_gfx_runtime", lambda: "gfx950")
++
++
++class _Decoder:
++    """Records what ``opus_mla`` asks of ``OpusMlaFlatDecode``."""
++
++    def __init__(self, max_batch, device, max_q_len, num_heads):
++        self.max_batch, self.max_q_len, self.num_heads = max_batch, max_q_len, num_heads
++        item_cap = mla_flat.item_cap_for(max_batch, max_q_len, num_heads, WORKERS)
++        self.item_cap = item_cap
++        self.o_accum = torch.empty(item_cap * 128, 512, dtype=torch.bfloat16)
++        self.calls = []
++
++    def plan(self, kv_indptr, q_len, num_heads, cp_world_size=1):
++        q_len = q_len if isinstance(q_len, int) else np.asarray(q_len).tolist()
++        self.calls.append(
++            ("plan", np.asarray(kv_indptr).tolist(), q_len, num_heads, cp_world_size)
++        )
++
++    def clear(self):
++        self.calls.append(("clear",))
++
++    def __call__(self, *args):
++        self.calls.append(("decode", args))
++        return "lse"
++
++
++@pytest.fixture
++def fake_decoder(monkeypatch):
++    monkeypatch.setattr(opus_mla, "OpusMlaFlatDecode", _Decoder)
++
++
++def _opus(num_heads=96, cp_world_size=8, max_bs=128, max_q_len=6):
++    return opus_mla.OpusMla(
++        num_heads=num_heads,
++        cp_world_size=cp_world_size,
++        max_bs=max_bs,
++        max_q_len=max_q_len,
++        device="cpu",
++    )
++
++
++# ---- what the kernel can run, and where aiter measured it faster
++
++
++def test_a_usable_decode_has_no_reason():
++    assert opus_mla.unusable_reason(**USABLE, **SHAPE) is None
++
++
++@pytest.mark.parametrize(
++    "change, named",
++    [
++        # aiter's limits
++        ({"kv_dtype": torch.bfloat16}, "bfloat16"),
++        ({"kv_dtype": torch.float8_e4m3fnuz}, "float8_e4m3fnuz"),
++        ({"page_size": 64}, "page size 64"),
++        # 11 tokens x 96 heads is past the 8 chunks of 128 rows a request takes
++        ({"max_q_len": 11}, "1024 rows"),
++        # the most a layer's KV pool can reach: one 32-bit descriptor
++        ({"kv_bytes": 1 << 32}, "4.00 GiB"),
++        # ATOM's
++        ({"kv_shuffled": True}, "ATOM_MLA_KV_SHUFFLED"),
++        ({"triton": True}, "ATOM_USE_TRITON_MLA"),
++        ({"sparse": True}, "sparse"),
++        ({"dcp_gathered": False}, "gathered head width"),
++        ({"max_q_len": 1}, "no speculative decoding"),
++        ({"kv_format": "nvfp4"}, "nvfp4 MLA KV cache"),
++        # aiter keeps mla_decode_fwd at every bucket
++        ({"num_heads": 32, "cp_world_size": 1}, "aiter keeps mla_decode_fwd"),
++        # 12 or 16 heads without CP start at batch 4
++        ({"num_heads": 16, "cp_world_size": 1, "max_bs": 3}, "batches up to 3"),
++    ],
++    ids=lambda v: "-".join(v) if isinstance(v, dict) else None,
++)
++def test_each_limit_is_named(change, named):
++    assert named in opus_mla.unusable_reason(**{**USABLE, **SHAPE, **change})
++
++
++def test_the_arch_is_aiters_to_check(monkeypatch):
++    monkeypatch.setattr(mla_flat, "get_gfx_runtime", lambda: "gfx942")
++    assert "gfx942" in opus_mla.unusable_reason(**USABLE, **SHAPE)
++
++
++def test_shapes_aiter_takes():
++    reason = opus_mla.unusable_reason
++    assert reason(**USABLE, **{**SHAPE, "max_q_len": 8}) is None
++    # past the query lengths aiter measured (MEASURED_MAX_Q)
++    assert "aiter keeps mla_decode_fwd" in reason(**USABLE, **{**SHAPE, "max_q_len": 9})
++    assert reason(**USABLE, **{**SHAPE, "num_heads": 16, "cp_world_size": 1}) is None
++    assert reason(**USABLE, **{**SHAPE, "num_heads": 16, "max_q_len": 5}) is not None
++
++
++# ---- the builder's decoder
++
++
++def test_off_by_default(monkeypatch):
++    from atom.utils import envs
++
++    monkeypatch.delenv("ATOM_OPUS_MLA", raising=False)
++    assert not envs.ATOM_OPUS_MLA
++    monkeypatch.setenv("ATOM_OPUS_MLA", "1")
++    assert envs.ATOM_OPUS_MLA
++
++
++def test_decoder_is_sized_for_the_largest_decode_bucket(fake_decoder):
++    # aiter sizes the work items from the widest request; 6 tokens x 96 heads
++    # = 576 rows = 5 chunks a request
++    opus = _opus(max_bs=256, max_q_len=6)
++    assert (opus.decoder.max_batch, opus.decoder.max_q_len) == (256, 6)
++    assert opus.decoder.num_heads == 96
++    assert opus.decoder.item_cap == 256 * 5 + 7 * 5 + WORKERS
++    # 6 tokens x 16 heads = 96 rows = 1 chunk
++    assert _opus(16, 1, 64, 6).decoder.item_cap == 64 + 7 + WORKERS
++
++
++def test_buckets_under_round_robin_cp(fake_decoder):
++    opus = _opus(max_bs=128, max_q_len=6)
++    assert [bs for bs in (0, 1, 2, 128, 129) if opus.takes(bs, 6)] == [1, 2, 128]
++    assert opus.takes(32, 2)
++    # aiter takes one token a request from batch 8 at 96 heads; ATOM keeps
++    # the kernel to MTP decode
++    assert not opus.takes(32, 1)
++    # a query longer than the decoder was sized for
++    assert not opus.takes(32, 7)
++
++
++def test_buckets_without_cp(fake_decoder):
++    opus = _opus(num_heads=16, cp_world_size=1, max_bs=64, max_q_len=6)
++    assert [bs for bs in (1, 2, 3, 4, 64, 65) if opus.takes(bs, 6)] == [4, 64]
++    assert not opus.takes(32, 1)
++
++
++def test_plan_covers_the_scheduled_requests_at_their_own_lengths(fake_decoder):
++    opus = _opus()
++    kv_indptr = np.arange(0, 5 * 100, 100, dtype=np.int32)
++    plan = opus.plan(kv_indptr, np.array([6, 3, 6, 1], dtype=np.int32), 6)
++    assert opus.decoder.calls == [
++        ("plan", [0, 100, 200, 300, 400], [6, 3, 6, 1], 96, 8)
++    ]
++    assert (plan.decoder, plan.num_heads, plan.max_q_len) == (opus.decoder, 96, 6)
++
++
++def test_an_empty_step_plans_the_bucket_length(fake_decoder):
++    opus = _opus(num_heads=16, cp_world_size=1)
++    opus.plan(np.zeros(1, dtype=np.int32), np.zeros(0, dtype=np.int32), 6)
++    assert opus.decoder.calls == [("plan", [0], 6, 16, 1)]
++
++
++def test_capture_publishes_an_empty_plan(fake_decoder):
++    opus = _opus()
++    plan = opus.capture_plan(6)
++    assert opus.decoder.calls == [("clear",)]
++    assert (plan.num_heads, plan.max_q_len) == (96, 6)
++
++
++def _kv_cache(rows, dim=576, dtype=FP8):
++    """A layer's slice of the KV pool, ``[blocks, rows_per_block, dim]``."""
++    return SimpleNamespace(
++        dtype=dtype,
++        shape=(rows, 1, dim),
++        numel=lambda: rows * dim,
++        element_size=lambda: 1,
++    )
++
++
++def test_kv_cache_is_checked_once_it_exists(fake_decoder, caplog):
++    opus = _opus()
++    assert not opus.kv_checked
++    with caplog.at_level(logging.INFO, logger="atom"):
++        assert opus.check_kv(_kv_cache((1 << 32) // 576))
++        assert opus.kv_checked and not caplog.records
++        assert not opus.check_kv(_kv_cache((1 << 32) // 576 + 1))
++        assert "4.00 GiB" in caplog.text and "mla_decode_fwd" in caplog.text
++        caplog.clear()
++        assert not opus.check_kv(_kv_cache(64, dim=512))
++        assert "KV rows of 512" in caplog.text
++
++
++def test_build_logs_why_not(fake_decoder, caplog):
++    shape = dict(SHAPE)
++    with caplog.at_level(logging.INFO, logger="atom"):
++        assert opus_mla.build(**USABLE, **shape, device="cpu") is not None
++        assert "96 heads under DCP 8" in caplog.text
++        caplog.clear()
++        unusable = {**USABLE, "triton": True}
++        assert opus_mla.build(**unusable, **shape, device="cpu") is None
++        assert "not used: the Triton MLA backend" in caplog.text
++        caplog.clear()
++        shape.update(num_heads=32, cp_world_size=1)
++        assert opus_mla.build(**USABLE, **shape, device="cpu") is None
++        assert "aiter keeps mla_decode_fwd there" in caplog.text
++
++
++def test_a_kv_pool_that_can_pass_4_gib_allocates_no_decoder(monkeypatch, caplog):
++    def no_decoder(**kwargs):
++        raise AssertionError("allocated a decoder")
++
++    monkeypatch.setattr(opus_mla, "OpusMlaFlatDecode", no_decoder)
++    with caplog.at_level(logging.INFO, logger="atom"):
++        assert opus_mla.build(**USABLE, **SHAPE, device="cpu", kv_bytes=1 << 32) is None
++    assert "4.00 GiB" in caplog.text and "mla_decode_fwd" in caplog.text
++
++
++def test_decode_passes_the_decoder_its_arguments(fake_decoder):
++    opus = _opus()
++    plan = opus.capture_plan(6)
++    lse = opus_mla.decode(
++        plan,
++        "q",
++        "kv",
++        "o",
++        "qo_indptr",
++        "kv_indptr",
++        "kv_indices",
++        sm_scale=0.1,
++        q_scale="qs",
++        kv_scale="ks",
++        g_kv_indptr="g",
++        cp_world_size=8,
++        cp_rank=3,
++    )
++    assert lse == "lse"
++    assert opus.decoder.calls[-1] == (
++        "decode",
++        ("q", "kv", "o", "qo_indptr", "kv_indptr", "kv_indices")
++        + (0.1, "qs", "ks", "g", 8, 3),
++    )
++
++
++# ---- the step's metadata, and the layer's decode call
++
++HEADS, RANK, ROPE, Q_LEN, BS = 16, 512, 64, 4, 3
++
++
++def test_metadata_declares_no_plan():
++    assert AttentionMetaData().opus_plan is None
++
++
++def test_plan_serves_only_the_decode_it_was_built_for():
++    plan = opus_mla.OpusMlaPlan(None, HEADS, Q_LEN)
++    q = torch.empty(BS * Q_LEN, HEADS, RANK + ROPE, dtype=FP8)
++    kv = torch.empty(64, 1, 1, RANK + ROPE, dtype=FP8)
++    assert plan.serves(q, kv, Q_LEN, True)
++    # an MTP drafter's step 0: the target's scheduled rows, unpadded
++    assert plan.serves(q[:-Q_LEN], kv, Q_LEN, True)
++    # its later steps: one token a request
++    assert not plan.serves(q, kv, 1, True)
++    # DSpark's bidirectional draft block
++    assert not plan.serves(q, kv, Q_LEN, False)
++    # a layer of another width
++    assert not plan.serves(q[:, :12], kv, Q_LEN, True)
++    # a draft KV cache of another dtype (--spec-decode-kv-cache-dtype)
++    bf16 = torch.bfloat16
++    assert not plan.serves(q.to(bf16), kv.to(bf16), Q_LEN, True)
++    assert not plan.serves(q, kv.to(bf16), Q_LEN, True)
++
++    # a KV cache the kernel's 32-bit descriptor cannot address
++    def cache(numel):
++        return SimpleNamespace(
++            dtype=FP8, shape=kv.shape, numel=lambda: numel, element_size=lambda: 1
++        )
++
++    fits, past = cache((1 << 32) - 1), cache(1 << 32)
++    assert plan.serves(q, fits, Q_LEN, True) and not plan.serves(q, past, Q_LEN, True)
++
++
++def _layer(dcp_world_size=1, heads=HEADS, device="cpu"):
++    # Only the decode portion, as tests/model_ops/test_mla_sparse_mtp_plan_rows.
++    layer = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
++    torch.nn.Module.__init__(layer)
++    layer.num_heads = heads
++    layer.head_pad = 0
++    layer.dcp_world_size = dcp_world_size
++    layer.dcp_rank = dcp_world_size - 1
++    layer.use_seg_mla = False
++    layer.use_triton_mla = False
++    layer.kv_shuffled = False
++    layer.is_sparse_mla = False
++    layer.kv_lora_rank = RANK
++    layer.qk_rope_head_dim = ROPE
++    layer.scale = (RANK + ROPE) ** -0.5
++    layer.dtype = torch.bfloat16
++    layer._q_scale = torch.ones(1, device=device)
++    layer._k_scale = torch.ones(1, device=device)
++    layer._dpa_persistent_supported = True
++    layer.dcp_persistent_supported = True
++    layer.sparse_dcp_metadata_rebuild = False
++    layer._pad_decode_query_heads = lambda q: q
++    layer._restore_decode_query_heads = lambda o, heads: o
++    layer._v_up_proj_and_o_proj = lambda o: o
++    return layer
++
++
++def _metadata(plan):
++    i32 = torch.int32
++    metadata = AttentionMetaData(
++        max_seqlen_q=Q_LEN,
++        cu_seqlens_q=torch.arange(0, (BS + 1) * Q_LEN, Q_LEN, dtype=i32),
++        kv_indptr=torch.arange(0, (BS + 1) * 8, 8, dtype=i32),
++        kv_indices=torch.arange(BS * 8, dtype=i32),
++        kv_last_page_lens=torch.ones(BS, dtype=i32),
++    )
++    metadata.g_kv_indptr = torch.arange(0, (BS + 1) * 64, 64, dtype=i32)
++    metadata.opus_plan = plan
++    return metadata
++
++
++@pytest.fixture
++def calls(monkeypatch):
++    """The kernel each ``_forward_decode`` reached, with its arguments."""
++    seen = []
++    monkeypatch.setattr(
++        attention_mla, "get_dp_group", lambda: SimpleNamespace(world_size=1)
++    )
++    monkeypatch.setattr(
++        attention_mla, "should_use_persistent_mode", lambda **kwargs: True
++    )
++
++    def fake_mla_decode_fwd(*args, **kwargs):
++        seen.append(("mla_decode_fwd", args, kwargs))
++        return None, "default lse" if kwargs["return_lse"] else None
++
++    def fake_opus_decode(*args, **kwargs):
++        seen.append(("opus", args, kwargs))
++        return torch.full((BS * Q_LEN, HEADS), 7.0)
++
++    monkeypatch.setattr(attention_mla, "mla_decode_fwd", fake_mla_decode_fwd)
++    monkeypatch.setattr(attention_mla, "opus_mla_decode", fake_opus_decode)
++    return seen
++
++
++def _decode(layer, metadata, rows=BS * Q_LEN, dtype=FP8, **kwargs):
++    q = torch.empty(rows, HEADS, RANK + ROPE, dtype=dtype)
++    kv = torch.empty(64, RANK + ROPE, dtype=dtype)
++    return layer._forward_decode(q, kv, metadata, **kwargs)
++
++
++def test_layer_runs_the_steps_plan(calls):
++    plan = opus_mla.OpusMlaPlan(None, HEADS, Q_LEN)
++    layer, metadata = _layer(), _metadata(plan)
++    _decode(layer, metadata)
++    ((name, args, kwargs),) = calls
++    assert name == "opus" and args[0] is plan
++    q, kv, o, qo_indptr, kv_indptr, kv_indices = args[1:]
++    assert q.shape == (BS * Q_LEN, HEADS, RANK + ROPE)
++    assert kv.shape == (64, 1, 1, RANK + ROPE)
++    assert o.shape == (BS * Q_LEN, HEADS, RANK) and o.dtype == torch.bfloat16
++    assert qo_indptr is metadata.cu_seqlens_q
++    assert kv_indptr is metadata.kv_indptr and kv_indices is metadata.kv_indices
++    assert kwargs == {
++        "sm_scale": layer.scale,
++        "q_scale": layer._q_scale,
++        "kv_scale": layer._k_scale,
++        "g_kv_indptr": None,
++        "cp_world_size": 1,
++        "cp_rank": 0,
++    }
++
++
++def test_layer_passes_round_robin_cp_and_returns_the_lse(calls):
++    layer = _layer(dcp_world_size=8)
++    metadata = _metadata(opus_mla.OpusMlaPlan(None, HEADS, Q_LEN))
++    o, lse = _decode(layer, metadata, return_lse=True)
++    ((name, _, kwargs),) = calls
++    assert name == "opus" and o.shape == (BS * Q_LEN, HEADS, RANK)
++    assert lse.shape == (BS * Q_LEN, HEADS) and bool((lse == 7.0).all())
++    assert kwargs["g_kv_indptr"] is metadata.g_kv_indptr
++    assert (kwargs["cp_world_size"], kwargs["cp_rank"]) == (8, 7)
++
++
++def test_layer_without_a_plan_keeps_mla_decode_fwd(calls):
++    _decode(_layer(), _metadata(None))
++    assert [name for name, _, _ in calls] == ["mla_decode_fwd"]
++
++
++def test_drafter_steps_keep_mla_decode_fwd(calls):
++    """The MTP drafter runs on the target's metadata. Its step 0 is the
++    target's decode over the scheduled rows; later steps rewrite the metadata
++    to one token a request, and DSpark's draft block clears ``causal``."""
++    layer = _layer()
++    metadata = _metadata(opus_mla.OpusMlaPlan(None, HEADS, Q_LEN))
++    _decode(layer, metadata, rows=(BS - 1) * Q_LEN)
++    metadata.max_seqlen_q = 1
++    _decode(layer, metadata, rows=BS)
++    metadata.max_seqlen_q = Q_LEN
++    metadata.causal = False
++    _decode(layer, metadata)
++    assert [name for name, _, _ in calls] == [
++        "opus",
++        "mla_decode_fwd",
++        "mla_decode_fwd",
++    ]
++
++
++def test_a_layer_of_another_width_or_dtype_keeps_mla_decode_fwd(calls):
++    _decode(_layer(), _metadata(opus_mla.OpusMlaPlan(None, 96, Q_LEN)))
++    plan = opus_mla.OpusMlaPlan(None, HEADS, Q_LEN)
++    _decode(_layer(), _metadata(plan), dtype=torch.bfloat16)
++    assert [name for name, _, _ in calls] == ["mla_decode_fwd"] * 2
+diff --git a/tests/test_opus_mla_kv_bound.py b/tests/test_opus_mla_kv_bound.py
+new file mode 100644
+index 000000000..e54403f38
+--- /dev/null
++++ b/tests/test_opus_mla_kv_bound.py
+@@ -0,0 +1,161 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""What the MLA builder decides about the opus flat-row decode (``ATOM_OPUS_MLA``)
++before the KV pool exists: the 4 GiB bound it checks against holds for the pool
++sizing later builds, and a cache format the kernel cannot read builds nothing.
++
++Runs against the AITER stand-ins, so the CPU job runs it too.
++"""
++
++from __future__ import annotations
++
++import logging
++from types import SimpleNamespace
++
++import pytest
++import torch
++from aiter_stub import atom_under_stubs
++
++FP8 = torch.float8_e4m3fn
++MIB = 1 << 20
++
++
++@pytest.fixture
++def load():
++    with atom_under_stubs() as load:
++        yield load
++
++
++@pytest.mark.parametrize("daemon_extra_mib", [0, 3])
++def test_the_pool_sizing_builds_stays_within_the_bound(
++    monkeypatch, load, daemon_extra_mib
++):
++    """A run the load-time bound accepts is not refused by ``check_kv``: the
++    real ``get_num_blocks`` builds a pool whose layer is at most the bound.
++
++    At load the model holds 20 MiB (21 reserved); warmup peaks at 21, and
++    sizing then sees 22 reserved. 2 MiB are held outside torch, plus what a
++    weight cache daemon holds beside the weights, which sizing leaves out."""
++    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
++    runner_module = load("atom.model_engine.model_runner")
++    client = load("atom.model_loader.weight_cache.client")
++    pool_module = load("atom.model_ops.attentions.mla_kv_pool")
++    sub_pool_spec = load("atom.model_ops.attentions.pool_layout.sub_pool_spec")
++    state_runtime = load("atom.model_engine.state_runtime")
++
++    total, non_torch, extra = 40 * MIB, 2 * MIB, daemon_extra_mib * MIB
++    memory = {"allocated": 20 * MIB, "reserved": 21 * MIB}
++    stats = {"allocated_bytes.all.peak": 21 * MIB}
++
++    def mem_get_info(device=None):
++        return total - memory["reserved"] - non_torch - extra, total
++
++    monkeypatch.setattr(torch.cuda, "mem_get_info", mem_get_info)
++    monkeypatch.setattr(
++        torch.cuda, "memory_reserved", lambda device=None: memory["reserved"]
++    )
++    monkeypatch.setattr(
++        torch.cuda, "memory_allocated", lambda device=None: memory["allocated"]
++    )
++    monkeypatch.setattr(
++        torch.cuda,
++        "memory_stats",
++        lambda device=None: {
++            **stats,
++            "allocated_bytes.all.current": memory["allocated"],
++        },
++    )
++    monkeypatch.setattr(client, "daemon_load_extra", lambda: extra)
++    monkeypatch.setattr(runner_module, "daemon_load_extra", lambda: extra)
++    monkeypatch.setattr(
++        runner_module.KVConnectorFactory, "kv_budget_reserve_bytes", lambda config: 0
++    )
++
++    pool = pool_module.MlaKvPool(layers=4, block_size=16, entry_dim=576, kv_dtype=FP8)
++    config = SimpleNamespace(
++        hf_config=SimpleNamespace(head_dim=128),
++        enable_mixed_prefill_decode=False,
++        enforce_eager=True,
++        max_num_seqs=4,
++        max_model_len=64,
++        gpu_memory_utilization=0.9,
++        pipeline_parallel_size=1,
++        is_multinode_tp=False,
++        enable_rapidserve=False,
++        kv_transfer_config=None,
++    )
++    builder = SimpleNamespace(
++        device="cpu",
++        model_runner=SimpleNamespace(config=config),
++        _declare_kv_pool=lambda: pool,
++        invalidate_pool_rows=lambda: None,
++        state_owner=None,
++        state_transfer_slots=lambda: 0,
++        state_transfer=lambda: state_runtime.DEFAULT_STATE_RUNTIME.transfer,
++        checkpoint_image_bytes=lambda: 0,
++        checkpoint_page_unit_bytes=lambda: 0,
++        sub_pool_specs=lambda: [sub_pool_spec.page_pool(pool.entry_bytes)],
++        keeps_request_state=lambda: False,
++    )
++    bound = aiter_mla.AiterMLAMetadataBuilder._kv_layer_bytes_bound(builder)
++
++    memory["reserved"] = 22 * MIB
++    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
++    runner.device = "cpu"
++    runner.block_size = pool.block_size
++    runner.pool_plan = sub_pool_spec.PoolPlan.empty()
++    runner.state_runtime = state_runtime.DEFAULT_STATE_RUNTIME
++    runner.config = config
++    runner.attn_metadata_builder = builder
++    runner._sub_pool_specs = builder.sub_pool_specs
++    runner._estimate_cudagraph_overhead = lambda: 0
++    blocks = runner.get_num_blocks()["num_kvcache_blocks"]
++
++    assert blocks > 0
++    pool.allocate(blocks, "cpu")
++    kv = pool.layer("kv", 0)
++    assert kv.numel() * kv.element_size() <= bound
++
++
++def test_an_nvfp4_mla_cache_builds_no_decoder(monkeypatch, load, caplog):
++    """``--kv-cache-dtype nvfp4`` on DeepSeek MLA leaves ``kv_cache_dtype``
++    reading fp8, so the KV dtype check would pass; the page format is named."""
++    config_module = load("atom.config")
++    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
++    opus_mla = load("atom.model_ops.opus_mla")
++
++    config = SimpleNamespace(
++        kv_cache_dtype="nvfp4",
++        mla_kv_format=None,
++        plugin_config=None,
++        hf_config=SimpleNamespace(
++            model_type="deepseek_v3", kv_lora_rank=512, index_topk=None
++        ),
++        gpu_memory_utilization=0.9,
++    )
++    config_module.Config._check_kv_cache_dtype(config)
++    assert (config.kv_cache_dtype, config.mla_kv_format) == ("fp8", "nvfp4")
++
++    def no_decoder(**kwargs):
++        raise AssertionError("allocated a decoder")
++
++    monkeypatch.setattr(opus_mla, "OpusMlaFlatDecode", no_decoder)
++    monkeypatch.setenv("ATOM_OPUS_MLA", "1")
++    monkeypatch.setenv("ATOM_USE_TRITON_MLA", "0")
++    builder = SimpleNamespace(
++        dtype_kv=FP8,
++        block_size=1,
++        is_sparse=False,
++        kv_shuffled=False,
++        dcp_world_size=1,
++        persistent_num_heads=16,
++        num_attention_heads=16,
++        max_bs=64,
++        device="cpu",
++        model_runner=SimpleNamespace(config=config),
++        _kv_layer_bytes_bound=lambda: 0,
++    )
++    with caplog.at_level(logging.INFO, logger="atom"):
++        assert aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(builder, 6) is None
++    assert "nvfp4 MLA KV cache" in caplog.text
+-- 
+2.43.0
+

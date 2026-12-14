@@ -38,6 +38,10 @@ STEP_RX = re.compile(r"\[STEP-PROF\] t=([\d.]+) step=(\d+) reqs=(\d+) toks=(\d+)
 FWD_RX = re.compile(r"\[FWD-PROF\] t=([\d.]+) fwd=(\d+) reqs=(\d+) toks=(\d+) (.*)")
 KV_RX = re.compile(r"(\w+)=([\d.]+)")
 HMS_RX = re.compile(r"\[atom (\d\d):(\d\d):(\d\d)\]")
+# vLLM: "INFO 12-11 02:32:41 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.19, ... Accepted: 70
+# tokens, Drafted: 128 tokens, ..." (container clock = UTC), every ~10 s.
+VLLM_SD_RX = re.compile(r"INFO \d\d-\d\d (\d\d):(\d\d):(\d\d) \[metrics.py:\d+\] SpecDecoding metrics: Mean acceptance "
+                        r"length: ([\d.]+).*Accepted: (\d+) tokens, Drafted: (\d+) tokens")
 MTP_RX = re.compile(r"\[MTP Stats Interval\] Average toks/fwd: ([\d.]+), Accepted/Total Draft tokens: (\d+)/(\d+)")
 
 
@@ -169,6 +173,19 @@ def server_side(log, offset, w0, w1, B, K):
             drafted += int(m.group(3))
             n_mtp += 1
             al_lines.append(float(m.group(1)))
+    if not n_mtp:  # vLLM's SpecDecoding lines (UTC time of day), interval ending inside the window
+        for line in lines:
+            m = VLLM_SD_RX.search(line)
+            if not m:
+                continue
+            t = day0 + int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            if t < w0 - 43200:
+                t += 86400
+            if w0 + 9 <= t <= w1 + 1:  # its 10 s interval lies (mostly) inside the window
+                acc += int(m.group(5))
+                drafted += int(m.group(6))
+                n_mtp += 1
+                al_lines.append(float(m.group(4)))
     al = round(1 + acc / (drafted / K), 3) if drafted and K else None
     return {"period_ms": stats(periods), "phase_p50_ms": phases, "fwd": fwd, "toks_hist": toks,
             "steps_other_batch": other_reqs, "al": al, "al_lines": n_mtp, "al_line_values": al_lines,

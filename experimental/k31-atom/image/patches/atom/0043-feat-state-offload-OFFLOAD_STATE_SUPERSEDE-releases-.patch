@@ -1,7 +1,7 @@
 From 6f114198502aaaa6952a49e605e03c8b6b2e5fa6 Mon Sep 17 00:00:00 2001
 From: rbrugaro <>
 Date: Mon, 7 Dec 2026 20:11:10 +0000
-Subject: [PATCH 43/63] feat(state-offload): OFFLOAD_STATE_SUPERSEDE releases a
+Subject: [PATCH 43/92] feat(state-offload): OFFLOAD_STATE_SUPERSEDE releases a
  request's superseded CPU state image (default off)
 
 Port of the endpoints k3pd patch 0005-k3pd-0104-pd-state-supersede-default-off

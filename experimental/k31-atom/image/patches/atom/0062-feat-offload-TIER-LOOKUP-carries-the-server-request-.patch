@@ -2,7 +2,7 @@ From 0f96a6d0314cf30fa62787dead0b61f59fc7349b Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 10:35:22 +0000
-Subject: [PATCH 62/63] feat(offload): [TIER-LOOKUP] carries the server request
+Subject: [PATCH 62/92] feat(offload): [TIER-LOOKUP] carries the server request
  id (req=chatcmpl-...)
 
 The line had only the engine seq id, so joining it to the client trace took prompt

@@ -2,7 +2,7 @@ From f064faa16bd58b5f5830178628a5208a8c547ab0 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 10:35:21 +0000
-Subject: [PATCH 61/63] feat(state-offload): OFFLOAD_STATE_SUPERSEDE_LAG keeps
+Subject: [PATCH 61/92] feat(state-offload): OFFLOAD_STATE_SUPERSEDE_LAG keeps
  each chain's last two CPU state images (default off)
 
 Run 20261214T0851Z (b1: supersede on, 24 GiB state, 112 GiB LMCache): 131 admissions

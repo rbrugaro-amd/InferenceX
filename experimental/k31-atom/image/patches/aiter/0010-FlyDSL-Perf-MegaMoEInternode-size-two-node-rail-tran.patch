@@ -1,0 +1,433 @@
+From c1819c7e53130ce10998e73f9d8b9b250524174c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Tue, 8 Dec 2026 21:39:30 +0000
+Subject: [PATCH 10/17] [FlyDSL] [Perf] MegaMoEInternode: size two-node rail
+ transfers by the live rows
+
+A forward moved the full max_tok_per_rank capacity over the rail in both
+directions however few rows it carried: every dispatch posted capacity x
+record bytes per rail pair, the receiver parsed and fanned out every
+record, and the combine reduced and returned every capacity token. A
+decode step (5-40 live rows at capacity 64 or 256) paid the full-capacity
+transfer, parse and return.
+
+With live_rail_rows (new constructor argument, default True; two nodes,
+the legacy single-window layout, unsplit path):
+- each rank posts only its live records (QP 0 at least record 0) and
+  stores its live row count in the spare tail dword of record 0, before
+  the release fence that already precedes the post;
+- the receiver reads that count after the ready words: the remote slot
+  mask parse and fan-2 cover only the sender's rows (masks of the rest
+  are written empty);
+- the single kernel runs Stage2 over max(own live rows, rail peer's live
+  rows), the same value on both sides of the rail pair, so the return
+  chunks and the cross-node reduce shrink too; capacity rows past it are
+  written as zeros, so forward(slice_output=False) is unchanged.
+The kernel names gain "_lr". The test gains --no-live-rail for A/B.
+
+Two-node EP16 (2 x 8 MI355X, Pollara; GPU2's rail remapped to ionic_3 on
+this pair), K3 a4w4 situv2, comm_quant fp8, skip_empty_experts on, us per
+forward (GPU events, mean of rank means):
+
+  TPR 64, live rows/rank   eplb before/after   random before/after
+  1                        187 / 176           185 / 173
+  5                        230 / 216           216 / 203
+  10                       288 / 273           250 / 235
+  20                       292 / 279           279 / 266
+  40                       293 / 287           296 / 287
+  64 (full)                297 / 300           307 / 308
+  5 rows on 3 of 16 ranks  194 / 175
+  TPR 256, 1 / 5 rows      279 / 189, 361 / 250 (eplb)
+
+All test checks pass. Changing-routing graph replays vs the MoRI
+reference (192 at TPR 64, 96 at 256, 48 at 32; worst row relL2 0.029)
+and eager calls with a different random live-row count on every rank
+(including zero rows) compared with the padded full-capacity call
+(288 calls, bitwise equal) pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 838bfea5a75fbc4137239639b8a15704877095f8)
+---
+ .../mega_moe_internode/mega_moe_internode.py  | 23 ++++--
+ .../mega_moe_internode/single_kernel.py       | 35 +++++++++-
+ .../kernels/mega_moe_internode/stage1.py      | 70 ++++++++++++++++++-
+ .../multigpu_tests/test_megamoe_internode.py  |  7 ++
+ 4 files changed, 124 insertions(+), 11 deletions(-)
+
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py b/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
+index 391bf636a..ac1b28f0e 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
+@@ -299,6 +299,11 @@ class MegaMoEInternode:
+       neither computed by GMM1 nor visited by GEMM2, so a decode-size call
+       streams only the weights of the experts it hits. False restores the
+       fully padded group every local expert used to run.
++    * ``live_rail_rows`` (default True; two nodes, capacity <= 1024, unsplit
++      path): the rail carries only the live rows of a call instead of the
++      full capacity. Each rank posts its live records and their count, and
++      the combine runs over max(own, rail peer's) live rows; the output's
++      capacity rows past that are written as zeros.
+ 
+     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
+     unused slot.  Other values are not checked and their routes are dropped.
+@@ -328,7 +333,8 @@ class MegaMoEInternode:
+         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
+         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
+         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+-        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True):
++        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True,
++        live_rail_rows: bool = True):
+     # fmt: on
+         if mega_scheme != "fixedslot":
+             raise ValueError("mega_scheme must be 'fixedslot'")
+@@ -362,6 +368,7 @@ class MegaMoEInternode:
+         self.topk = int(topk)
+         self.mtpr = int(max_tok_per_rank)
+         self.skip_empty_experts = bool(skip_empty_experts)
++        self.live_rail_rows = bool(live_rail_rows)
+         self.swiglu_limit = float(swiglu_limit)
+         self.activation = str(activation)
+         self.act = self.activation
+@@ -456,6 +463,7 @@ class MegaMoEInternode:
+                 fanout_ctas_per_dest=int(self._s1_tile["fanout_ctas_per_dest"]),
+                 split_local=bool(self._s1_tile["split_local"]),
+                 skip_empty=self.skip_empty_experts,
++                live_rail=self.live_rail_rows,
+                 activation=self.activation,
+                 swiglu_limit=(self.swiglu_limit or None),
+                 situ_beta=self.situ_beta,
+@@ -1101,7 +1109,7 @@ class MegaMoEInternode:
+             self._compile_launcher(name, args)
+         else:
+             compiled(*args)
+-        out = self._run(wts, topk_ids, launch_stream, slice_output)
++        out = self._run(wts, topk_ids, launch_stream, slice_output, tokens)
+         return out[:tokens] if slice_output and tokens != self.mtpr else out
+ 
+     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
+@@ -1132,7 +1140,7 @@ class MegaMoEInternode:
+                 self._rec_scale[tokens:].fill_(127)
+                 self._rec_ids[tokens:].fill_(-1)
+                 self._rec_weights[tokens:].zero_()
+-        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output)
++        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output, tokens)
+         return out[:tokens] if slice_output and tokens != self.mtpr else out
+ 
+     forward_bf16 = forward
+@@ -1199,7 +1207,7 @@ class MegaMoEInternode:
+                 for weight in weights:
+                     weight.record_stream(stream)
+ 
+-    def _run(self, wts, topk_ids, stream, slice_output):
++    def _run(self, wts, topk_ids, stream, slice_output, tokens=None):
+         torch_stream = self._torch_stream(stream)
+         self._record_weight_usage(torch_stream)
+         runtime = self._runtime
+@@ -1221,7 +1229,12 @@ class MegaMoEInternode:
+             p["arg_arrival_count"], p["arg_generation"],
+             p["arg_a_tile_map"], p["local_rank"],
+         )
+-        output_args = (self._output.data_ptr(), self._k2_scratch.data_ptr(), self.mtpr)
++        # live_rail: Stage2's token count is this rank's live rows (the kernel raises
++        # it to the rail peer's); otherwise the full capacity.
++        s2_rows = self.mtpr
++        if self._stage1.live_rail and tokens is not None:
++            s2_rows = int(tokens)
++        output_args = (self._output.data_ptr(), self._k2_scratch.data_ptr(), s2_rows)
+         extra_args = (
+             *(p.get(k, 0) for k in ("arg_expert_count", "arg_sd_send", "arg_sd_tb",
+                                   "arg_sd_plan", "arg_sd_cdone", "arg_tr_mcnt", "arg_tr_sdprog")),
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/single_kernel.py b/aiter/ops/flydsl/kernels/mega_moe_internode/single_kernel.py
+index 904a09f2b..40fc90bfc 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/single_kernel.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/single_kernel.py
+@@ -23,6 +23,8 @@ from flydsl.expr.typing import T
+ from flydsl.expr.typing import Vector as Vec
+ 
+ from .. import communication_ops_utils as comm
++from aiter.ops.flydsl.kernels import buffer_ops
++
+ from . import communication as comm2
+ from .buffer_addressing import region_local_address
+ from .stage2 import SK_POLL  # ready-word poll back-off (s_sleep units)
+@@ -53,6 +55,12 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
+             "the single kernel needs Stage1 compiled with group_ready=True"
+         )
+     xcd_inv_off = int(stage1_launch.xcd_inv_off)
++    live_rail = bool(getattr(stage1_launch, "live_rail", False))
++    if live_rail:
++        rx_count_off = int(stage1_launch.rx_count_off)
++        rx_count_plane = int(stage1_launch.rx_count_plane)
++        max_tokens = int(stage1_launch.max_tokens)
++        row_dwords = int(stage1_launch.hidden) * 2 // 4
+     buffer_regions = stage1_launch.buffer_regions
+     region_indices = {(stage, name): index for stage, name, index in buffer_regions}
+     remote_first = pipeline.remote_first
+@@ -69,6 +77,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
+         + ("_p1q" if remote_first else "")
+         + f"_ps{SK_POLL}_xi_epl_rp"
+         + (f"_k2c{int(k2_ctas)}" if int(k2_ctas) != 96 else "")
++        + ("_lr" if live_rail else "")
+     )
+ 
+     @fx.struct
+@@ -90,8 +99,12 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
+             arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64, arg_tr_sdprog: fx.Int64):
+     # fmt: on
+         lds = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+-        s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
+-                topk_ids, w1q, w1scale, ntokens, lds_raw=lds)
++        if const_expr(live_rail):
++            s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
++                    topk_ids, w1q, w1scale, ntokens, lds_raw=lds, live_tokens=local_tokens)
++        else:
++            s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
++                    topk_ids, w1q, w1scale, ntokens, lds_raw=lds)
+         # Stage1 left (generation, EOS passed) in LDS words 0/1. Reloading the
+         # global epoch/EOS words here queued behind other traffic.
+         gpu.barrier()
+@@ -125,15 +138,31 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
+                 comm2.store_i32_global_system_relaxed(xa, fx.Int32(gen))
+             comm.invalidate_l1()
+         gpu.barrier()
++        # Stage2 token count: live rows of this rank and of its rail peer, the same
++        # on both sides of the rail pair, so the return chunks match.
++        s2_tokens = local_tokens
++        if const_expr(live_rail):
++            peer_rows = fx.Int32(comm2.load_i32_global_system_relaxed(
++                arena_ptr + fx.Int64(rx_count_off) + (gen & fx.Int64(1)) * fx.Int64(rx_count_plane)))
++            peer_rows = fx.Int32(rocdl.readfirstlane(T.i32, peer_rows.ir_value()))
++            peer_rows = (peer_rows < fx.Int32(max_tokens)).select(peer_rows, fx.Int32(max_tokens))
++            s2_tokens = (peer_rows > local_tokens).select(peer_rows, local_tokens)
+         pipeline.body(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
+                       arg_stids, arg_sweights, arg_trb, arg_p2p_comb_inp, i32_max_m_blocks,
+                       i32_inter, i32_hidden, arg_arrival_count, i64_generation, arg_a_tile_map,
+                       i32_local_rank, dev_comm, arena_win, arena_ptr, arg_output_bf16,
+-                      arg_scratch, local_tokens, arg_expert_count, arg_sd_send, arg_sd_tb,
++                      arg_scratch, s2_tokens, arg_expert_count, arg_sd_send, arg_sd_tb,
+                       arg_sd_plan, arg_sd_cdone, arg_tr_mcnt, arg_tr_sdprog,
+                       lds_ptr=lds, gen_value=gen,
+                       grp_sync=(gsync["sync_off"], gsync["sync_plane"], gsync["tile_group"]),
+                       plan_ctx=plan_ctx)
++        if const_expr(live_rail):
++            # Capacity rows past both live counts were not combined: zero them.
++            zf = buffer_ops.create_buffer_resource_from_addr(arg_output_bf16)
++            zt = fx.Int32(gpu.thread_id("x"))
++            for zi in range(s2_tokens * fx.Int32(row_dwords) + fx.Int32(fx.block_idx.x) * fx.Int32(threads) + zt,
++                            fx.Int32(max_tokens * row_dwords), fx.Int32(grid * threads)):
++                buffer_ops.buffer_store(fx.Int32(0), zf, zi)
+ 
+     # fmt: off
+     @flyc.jit
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py b/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
+index 31c1c5dd6..0efa3c43a 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/stage1.py
+@@ -113,6 +113,7 @@ def _compile_stage1(
+     gda_peer_lane: int = 0,
+     gda_physical_width: int = 0,
+     skip_empty: bool = False,
++    live_rail: bool = False,
+ ):
+     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
+ 
+@@ -295,6 +296,16 @@ def _compile_stage1(
+     from .quant import rail_record_layout as _rail_record_layout
+ 
+     REC_BYTES, REC_Q, REC_S, REC_I, REC_W = _rail_record_layout(HIDDEN, TOPK, A_DTYPE)
++    # live_rail: record 0 carries the sender's live row count in the dword after
++    # its weights (rail_record_layout pads every record to 256 bytes).
++    REC_HDR = REC_W + TOPK * 4
++    live_rail = (
++        bool(live_rail)
++        and WORLD // GPUS_PER_NODE == 2
++        and not buffer_regions
++        and not split_local
++        and REC_HDR + 4 <= REC_BYTES
++    )
+     # Each poster borrows the first fanout shard of a nonzero destination.
+     # A fourth poster on a four-GPU node would steal dest0's first token
+     # shard as well as T0's reserved shard, leaving those tokens unprocessed.
+@@ -463,6 +474,7 @@ def _compile_stage1(
+         + (f"_fos{fanout_ctas_per_dest}" if fanout_ctas_per_dest != 1 else "")
+         + ("_slg" if split_local else "_nsl")
+         + ("_se" if skip_empty else "")
++        + ("_lr" if live_rail else "")
+         + f"_w{WAVES}"
+         + ("_gr_sg" if group_ready else "")
+         + ("_f2d" if F2_DYN else "")
+@@ -495,6 +507,7 @@ def _compile_stage1(
+         w1scale: fx.Int64,
+         ntokens: fx.Int32,
+         lds_raw=None,
++        live_tokens=None,
+     ):
+         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
+         gen_lds = group_ready and lds_raw is not None
+@@ -668,6 +681,12 @@ def _compile_stage1(
+                     src_base = region_window_address(
+                         arena_ptr, region_indices[1, "dispatch_staging"], fx.Int64(0)
+                     )[1]
++                if const_expr(live_rail):
++                    if (post_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
++                        comm.store_i32_global_system_relaxed(
++                            persistent_addr("dispatch_staging") + fx.Int64(REC_HDR),
++                            fx.Int32(live_tokens),
++                        )
+                 comm.fence_system_release()
+                 if lane == fx.Int32(0):
+                     for cchunk in range(
+@@ -682,8 +701,14 @@ def _compile_stage1(
+                 rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
+                 r0 = post_qp * rows
+                 left = ntokens - r0
++                if const_expr(live_rail):
++                    left = fx.Int32(live_tokens) - r0
+                 left = (left > fx.Int32(0)).select(left, fx.Int32(0))
+                 nr = (left < rows).select(left, rows)
++                if const_expr(live_rail):
++                    nr = ((post_qp == fx.Int32(0)) & (nr == fx.Int32(0))).select(
++                        fx.Int32(1), nr
++                    )
+                 if nr > fx.Int32(0):
+                     _rail.put(
+                         dev_comm,
+@@ -921,8 +946,17 @@ def _compile_stage1(
+                 )
+                 # agent: the 256-thread CCO CTA parses all remote tokens with a strided loop.
+                 # Capacities above THREADS must process more than the first 256 records.
++                cco_n = ntokens
++                if const_expr(live_rail):
++                    cco_n = fx.Int32(
++                        comm.load_i32_global_system_relaxed(
++                            peer_local_addr("remote_dispatch_rx", remote_node)
++                            + fx.Int64(REC_HDR)
++                        )
++                    )
+                 for token in range(tx, ntokens, fx.Int32(THREADS)):
+                     remote_slot_mask = fx.Int32(0)
++                    cco_live = token < cco_n
+                     # Token IDs vary by lane, but descriptors must be scalar. Per-token descriptors
+                     # generate readfirstlane waterfall loops (up to 64 iterations per load).
+                     # Use one RX descriptor with lane-specific offsets.
+@@ -936,7 +970,11 @@ def _compile_stage1(
+                             vec_width=1,
+                             dtype=T.i32,
+                         )
+-                        valid = (expert >= fx.Int32(0)) & (expert < fx.Int32(EXPERTS))
++                        valid = (
++                            cco_live
++                            & (expert >= fx.Int32(0))
++                            & (expert < fx.Int32(EXPERTS))
++                        )
+                         owner = valid.select(
+                             expert // fx.Int32(LOCAL_EXPERTS),
+                             fx.Int32(0),
+@@ -1245,7 +1283,9 @@ def _compile_stage1(
+             remote=False,
+             resv_last=None,
+             resv_n=None,
++            n_live=None,
+         ):
++            n_live = ntokens if n_live is None else n_live
+             # rs describes REC_BYTES-byte AoS records; batch token IDs are tok0+r*tstride.
+             # In split_local, remote=True uses expert_count/map's [LE,2LE) half, counting
+             # and grouping separately from local rows while sharing the same tile_alloc.
+@@ -1262,7 +1302,7 @@ def _compile_stage1(
+             r = tx // fx.Int32(TOPK)
+             slot = tx % fx.Int32(TOPK)
+             tok = tok0 + r * tstride
+-            live = tok < ntokens
++            live = tok < n_live
+             if const_expr(_GB_LANES < THREADS):
+                 # Extra threads with r == _GB_NB point into the next batch and must be invalidated.
+                 live = live & (tx < fx.Int32(_GB_LANES))
+@@ -1421,7 +1461,7 @@ def _compile_stage1(
+                 for rr in range_constexpr(_GB_NB // WAVES):
+                     prec = wave + fx.Int32(rr * WAVES)
+                     ptok = tok0 + prec * tstride
+-                    ptok_c = (ptok < ntokens).select(ptok, fx.Int32(0))
++                    ptok_c = (ptok < n_live).select(ptok, fx.Int32(0))
+                     q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
+                     vals = []
+                     for it in range_constexpr(_GB_IT):
+@@ -2062,6 +2102,23 @@ def _compile_stage1(
+                             generation,
+                         )
+                     _cta_acquire()
++                    f2_live = None
++                    if const_expr(live_rail):
++                        f2_live = fx.Int32(
++                            rocdl.readfirstlane(
++                                T.i32,
++                                fx.Int32(
++                                    comm.load_i32_global_system_relaxed(
++                                        peer_local_addr("remote_dispatch_rx", remote_node)
++                                        + fx.Int64(REC_HDR)
++                                    )
++                                ).ir_value(),
++                            )
++                        )
++                        f2_live = (f2_live < fx.Int32(MAX_TOKENS)).select(
++                            f2_live, fx.Int32(MAX_TOKENS)
++                        )
++                        f2_end = f2_live
+                     for token in range(
+                         fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
+                     ):
+@@ -2082,6 +2139,7 @@ def _compile_stage1(
+                                 else None
+                             ),
+                             resv_n=fan_stride,
++                            n_live=f2_live,
+                         )
+                     if const_expr(  # noqa: SIM102
+                         tile_ready and remote_node == RECV_ORDER[-1]
+@@ -2565,6 +2623,12 @@ def _compile_stage1(
+         )
+ 
+     launch_stage1.kernel_name = kernel_name
++    launch_stage1.live_rail = live_rail
++    # Byte offset (parity 0) and parity stride of the rail peer's record-0 count.
++    launch_stage1.rx_count_off = off("remote_dispatch_rx") + REC_HDR
++    launch_stage1.rx_count_plane = plane("remote_dispatch_rx")
++    launch_stage1.max_tokens = MAX_TOKENS
++    launch_stage1.hidden = HIDDEN
+     launch_stage1.body = s1_body
+     launch_stage1.lds_bytes = int(lds_alloc_bytes)
+     launch_stage1.threads = THREADS
+diff --git a/op_tests/multigpu_tests/test_megamoe_internode.py b/op_tests/multigpu_tests/test_megamoe_internode.py
+index c56b2bceb..cecae38b4 100644
+--- a/op_tests/multigpu_tests/test_megamoe_internode.py
++++ b/op_tests/multigpu_tests/test_megamoe_internode.py
+@@ -251,6 +251,11 @@ def parse_args(argv=None):
+         action="store_true",
+         help="fused: build the operator with skip_empty_experts=False (A/B)",
+     )
++    p.add_argument(
++        "--no-live-rail",
++        action="store_true",
++        help="fused: build the operator with live_rail_rows=False (A/B)",
++    )
+     p.add_argument(
+         "--input-rows",
+         type=int,
+@@ -1933,6 +1938,7 @@ class Runner:
+                 communicator=self.comm,
+                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                 skip_empty_experts=not args.no_skip_empty,
++                live_rail_rows=not args.no_live_rail,
+             )
+             need = MegaMoEInternode.required_vmm_bytes(
+                 **vmm_args, max_tok_per_rank=shape.tokens
+@@ -1978,6 +1984,7 @@ class Runner:
+             "mori_config": reference.mori_config if reference is not None else None,
+             "stage1_kernel": op.stage1_kernel_name,
+             "skip_empty_experts": op.skip_empty_experts,
++            "live_rail_rows": op._stage1.live_rail,
+             "stage1_tile": dict(op._s1_tile),
+             "stage2_tile": stage2_tile(
+                 self.net,
+-- 
+2.43.0
+

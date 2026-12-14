@@ -2,7 +2,7 @@ From b42ce522e3fcd58b94a3bc3f1df5f8cb435377a5 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:41:19 +0000
-Subject: [PATCH 45/63] style(state-offload): black on the ported
+Subject: [PATCH 45/92] style(state-offload): black on the ported
  OFFLOAD_STATE_SUPERSEDE connector hunk
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

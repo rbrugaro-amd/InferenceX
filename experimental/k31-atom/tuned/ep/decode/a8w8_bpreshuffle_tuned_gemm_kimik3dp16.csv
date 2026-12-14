@@ -1,0 +1,4 @@
+gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio
+gfx950,256,4,28672,7168,torch.float8_e4m3fn,flydsl,3,0,34.3924,flydsl_bpreshuflle_16x128x512_F8_F8_B16_0x0x0x2_default,47.81,5983.27,0.0
+gfx950,256,8,28672,7168,torch.float8_e4m3fn,flydsl,374,0,34.476,flydsl_bpreshuflle_16x128x256_F8_F8_B16_1x1x0x2_default,95.38,5976.24,0.0
+gfx950,256,16,28672,7168,torch.float8_e4m3fn,flydsl,374,0,34.8088,flydsl_bpreshuflle_16x128x256_F8_F8_B16_1x1x0x2_default,188.94,5933.93,0.0

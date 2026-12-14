@@ -2,7 +2,7 @@ From 08b13b1f9c38860dff3d745eb74cb9404d50662a Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:50:11 +0000
-Subject: [PATCH 54/63] fix(pd): read the early T0 state defensively in
+Subject: [PATCH 54/92] fix(pd): read the early T0 state defensively in
  EngineCore._postprocess
 
 Engine doubles built without EngineCore.__init__ (tests/test_engine_idle_gil.py)

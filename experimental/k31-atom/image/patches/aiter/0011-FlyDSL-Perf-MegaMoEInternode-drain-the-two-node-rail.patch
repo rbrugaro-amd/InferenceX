@@ -1,0 +1,165 @@
+From 816fca764759d81c0fbdccaea0db369ef58b46b1 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Tue, 8 Dec 2026 22:01:48 +0000
+Subject: [PATCH 11/17] [FlyDSL] [Perf] MegaMoEInternode: drain the two-node
+ rail return one forward later
+
+Stage2's QP-owner CTAs waited in Phase 2 for the CQ completion of this
+forward's rail return. On two nodes one chunk per QP is typical at decode
+sizes, so QP owner 0 sat out a full rail round trip after every other CTA
+had finished the cross-node reduce, and the kernel ended with it (ktrace,
+TPR 64, 20 live rows: CTA 0 left 13.6 us after the median CTA in 153 of
+160 launches).
+
+With defer_return_reap (new constructor argument, default True; two
+nodes, no token_ready), Phase 2 stores this forward's request in its
+S_REQ scratch slot (unused on that path) and waits on the previous
+forward's request instead. The return data, its ready words and the
+doorbell are unchanged, so the peer sees them as before. The node
+accumulator is parity planed, so the previous forward's source buffer is
+drained before the next forward on its parity writes it. The kernel name
+gains "_dr"; the test gains --no-defer-reap.
+
+Two-node EP16 (2 x 8 MI355X, Pollara; GPU2's rail remapped to ionic_3),
+K3 a4w4 situv2, comm_quant fp8, skip_empty_experts and live_rail_rows on,
+us per forward (GPU events, mean of rank means):
+
+  TPR 64, live rows/rank   eplb before/after   random before/after
+  1                        174 / 165           172 / 162
+  5                        214 / 205           206 / 191
+  10                       271 / 263           234 / 232
+  20                       277 / 269           267 / 259
+  40                       285 / 275           374* / 276
+  64 (full)                299 / 283           305 / 296
+  5 rows on 3 of 16 ranks  166 / 148
+  (* one slow-rank outlier in that run; its max-rank p50 was 296)
+
+All test checks pass; the changing-routing gate (graph replays vs the
+MoRI reference: 192 at TPR 64, 48 each at 256 and 32; worst row relL2
+0.029) and the asymmetric live-row gate (eager, a random row count per
+rank, bitwise equal to the padded call: 288 calls) pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5570a7f2dc2714b739e734c795dbad1055f63d30)
+---
+ .../mega_moe_internode/mega_moe_internode.py    |  8 +++++++-
+ .../flydsl/kernels/mega_moe_internode/stage2.py | 17 ++++++++++++++++-
+ .../multigpu_tests/test_megamoe_internode.py    |  6 ++++++
+ 3 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py b/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
+index ac1b28f0e..3a95326b8 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/mega_moe_internode.py
+@@ -304,6 +304,10 @@ class MegaMoEInternode:
+       full capacity. Each rank posts its live records and their count, and
+       the combine runs over max(own, rail peer's) live rows; the output's
+       capacity rows past that are written as zeros.
++    * ``defer_return_reap`` (default True; two nodes): Stage2's QP owners
++      drain the previous forward's rail-return completion instead of this
++      one's, so the kernel ends without one more rail round trip. The
++      return data and ready words are posted and rung exactly as before.
+ 
+     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
+     unused slot.  Other values are not checked and their routes are dropped.
+@@ -334,7 +338,7 @@ class MegaMoEInternode:
+         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
+         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+         gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True,
+-        live_rail_rows: bool = True):
++        live_rail_rows: bool = True, defer_return_reap: bool = True):
+     # fmt: on
+         if mega_scheme != "fixedslot":
+             raise ValueError("mega_scheme must be 'fixedslot'")
+@@ -369,6 +373,7 @@ class MegaMoEInternode:
+         self.mtpr = int(max_tok_per_rank)
+         self.skip_empty_experts = bool(skip_empty_experts)
+         self.live_rail_rows = bool(live_rail_rows)
++        self.defer_return_reap = bool(defer_return_reap)
+         self.swiglu_limit = float(swiglu_limit)
+         self.activation = str(activation)
+         self.act = self.activation
+@@ -998,6 +1003,7 @@ class MegaMoEInternode:
+         s2_waves = self._s2_waves
+         self._k1_compile["waves"] = s2_waves
+         self._k2_compile["threads"] = 64 * s2_waves
++        self._k2_compile["defer_reap"] = self.defer_return_reap
+         # Token-ready rail for the rail-bound low-topk SDMA path. High topk
+         # stays on the established local critical path.
+         token_ready = (STAGE2_TOKEN_READY
+diff --git a/aiter/ops/flydsl/kernels/mega_moe_internode/stage2.py b/aiter/ops/flydsl/kernels/mega_moe_internode/stage2.py
+index fe0cfb359..6cc8c78e6 100644
+--- a/aiter/ops/flydsl/kernels/mega_moe_internode/stage2.py
++++ b/aiter/ops/flydsl/kernels/mega_moe_internode/stage2.py
+@@ -1638,6 +1638,7 @@ def compile_stage2_node_combine(
+     recv_overflow_off: int = 0,
+     recv_overflow_plane: int = 0,
+     forward_status_off: int = 0,
++    defer_reap: bool = False,
+ ):
+     """Build kernel2's body for a 512-thread (8-wave) CTA.
+ 
+@@ -1795,6 +1796,10 @@ def compile_stage2_node_combine(
+     # Phase 1 work split).
+     # CRDEF: deferred credits (see the start of k2_body), no Finalization.
+     CRDEF = CREDIT_NOWAIT and not sdma
++    # defer_reap (two nodes, no token_ready): Phase 2 waits on the previous
++    # generation's return request (kept in the S_REQ scratch slot, otherwise
++    # unused here) and leaves this one's CQ drain to the next forward.
++    DEFER_REAP = bool(defer_reap) and int(source_nodes) == 2 and not token_ready
+     # WRING: chunk workers ring their own puts (see the Phase 1 post). CRDEF
+     # reuses the SDMA epoch scratch word (no SDMA) for its credits-posted stamp.
+     WRING = not token_ready
+@@ -1810,6 +1815,7 @@ def compile_stage2_node_combine(
+         + ("_crp" if CRPAR else "")
+         + "_rp_pp"
+         + ("_crd" if CRDEF else "")
++        + ("_dr" if DEFER_REAP else "")
+         + ("_wr" if WRING else "")
+         + ("_l1s" if L1S else "")
+         + f"_qp{NUM_QP}_c{CHUNK}_w{WAVES}"
+@@ -2389,7 +2395,16 @@ def compile_stage2_node_combine(
+                         comm.load_i64_global(
+                             arg_scratch + fx.Int64(S_REQ * 4 + _peer_index * NUM_QP * 8)
+                             + fx.Int64(bx) * fx.Int64(8))).ir_value()))
+-                _rail.wait(dev_comm, bx, _rail_req)
++                if const_expr(DEFER_REAP and part == 0):
++                    _req_slot = (arg_scratch + fx.Int64(S_REQ * 4 + _peer_index * NUM_QP * 8)
++                                 + fx.Int64(bx) * fx.Int64(8))
++                    _prev_req = fx.Int64(rocdl.readfirstlane(T.i64, fx.Int64(
++                        comm.load_i64_global_system_relaxed(_req_slot)).ir_value()))
++                    if lane == fx.Int32(0):
++                        comm.store_i64_global_system_relaxed(_req_slot, _rail_req)
++                    _rail.wait(dev_comm, bx, _prev_req)
++                else:
++                    _rail.wait(dev_comm, bx, _rail_req)
+                 if lane == fx.Int32(0):
+                     comm.store_i32_system(
+                         arg_scratch, fx.Int32(S_WQE + _peer_index * NUM_QP) + bx,
+diff --git a/op_tests/multigpu_tests/test_megamoe_internode.py b/op_tests/multigpu_tests/test_megamoe_internode.py
+index cecae38b4..c25900c30 100644
+--- a/op_tests/multigpu_tests/test_megamoe_internode.py
++++ b/op_tests/multigpu_tests/test_megamoe_internode.py
+@@ -256,6 +256,11 @@ def parse_args(argv=None):
+         action="store_true",
+         help="fused: build the operator with live_rail_rows=False (A/B)",
+     )
++    p.add_argument(
++        "--no-defer-reap",
++        action="store_true",
++        help="fused: build the operator with defer_return_reap=False (A/B)",
++    )
+     p.add_argument(
+         "--input-rows",
+         type=int,
+@@ -1939,6 +1944,7 @@ class Runner:
+                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                 skip_empty_experts=not args.no_skip_empty,
+                 live_rail_rows=not args.no_live_rail,
++                defer_return_reap=not args.no_defer_reap,
+             )
+             need = MegaMoEInternode.required_vmm_bytes(
+                 **vmm_args, max_tok_per_rank=shape.tokens
+-- 
+2.43.0
+

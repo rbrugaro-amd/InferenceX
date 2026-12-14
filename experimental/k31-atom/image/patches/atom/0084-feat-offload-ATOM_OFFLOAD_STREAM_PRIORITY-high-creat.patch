@@ -1,0 +1,278 @@
+From c1cfdc2f4e07224718a4899ae0ea18e9df63f97d Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Wed, 9 Dec 2026 22:53:55 +0000
+Subject: [PATCH 84/92] feat(offload): ATOM_OFFLOAD_STREAM_PRIORITY=high
+ creates the staging side streams at the greatest priority
+
+The in-process LMCache connectors stage every save and load on two side
+streams per transfer thread (pack kernel + host copy, `_ThreadTransferState`),
+created at the runtime default priority. On a busy prefill rank those streams
+can share a hardware queue with the forward, so a save's ~2 MB pack and D2H
+wait behind every forward step already queued: on a Kimi-K3.1 PP8 prefill,
+saves on two stages take a near-constant 500-880 ms during long-prompt phases
+(120-320 ms elsewhere, 12-25 ms when steps are light) independent of the bytes
+saved, and with one save thread and a cross-stage quorum that one stage sets
+the save rate of the whole prefill.
+
+ATOM_OFFLOAD_STREAM_PRIORITY=high creates both side streams with
+torch.cuda.Stream(priority=greatest), greatest taken from
+torch.cuda.Stream.priority_range() on the transfer's device. It applies to the
+load thread too: a load gates its request's prefill (TTFT), and it is the same
+kind of short, latency-bound burst. "default" (and unset) creates the streams
+with the unchanged torch.cuda.Stream() call. Connectors that stage on the
+forward's own stream (Mooncake Store) get no side streams and are unaffected;
+so are the DSV4 SLOT and LMCache MP native-state streams.
+
+Tests: tests/test_offload_stream_priority.py (env parsing and rejection; CPU
+fakes check the exact Stream() calls for default/high, pinned-forward and CPU
+states; a ROCm test checks the created streams' priority).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 737f9282b18266df73d034c0dcd516dc8606091f)
+---
+ atom/kv_transfer/offload/README.md            |   3 +
+ .../offload/atom_lmcache_staging.py           |  41 ++++++-
+ atom/utils/envs.py                            |   7 ++
+ docs/environment_variables.md                 |   1 +
+ tests/test_offload_stream_priority.py         | 110 ++++++++++++++++++
+ 5 files changed, 160 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_offload_stream_priority.py
+
+diff --git a/atom/kv_transfer/offload/README.md b/atom/kv_transfer/offload/README.md
+index 3964e0495..98848e4cd 100644
+--- a/atom/kv_transfer/offload/README.md
++++ b/atom/kv_transfer/offload/README.md
+@@ -1670,6 +1670,8 @@ staging. Dense and DSV4 instantiate this shared adapter directly.
+ Small but load-bearing. `_ThreadTransferState` lazily creates, per thread, the two
+ CUDA streams (`pack_stream`, `copy_stream`) and a `_StagingBuffer` holding the
+ device tensor plus `ready`/`free` CUDA events that gate the pipeline hand-off.
++`ATOM_OFFLOAD_STREAM_PRIORITY=high` creates both streams at the device's greatest
++priority (`offload_stream_priority`).
+ The `OFFLOAD_*` knobs are parsed in `atom/utils/envs.py` like every other ATOM
+ env var. This per-thread isolation is exactly why load and save never contend.
+ 
+@@ -1768,6 +1770,7 @@ Connector-specific tuning (env):
+ | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
+ | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
+ | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
++| `ATOM_OFFLOAD_STREAM_PRIORITY` | `default` | `high` creates every thread's staging side streams (pack and host copy, save and load) at the device's greatest stream priority, so a transfer is not queued behind forward work that shares its hardware queue. `default` keeps the runtime default priority. |
+ | `OFFLOAD_SLOT_STAGING_SLOTS` | 1 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
+ | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
+ | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
+diff --git a/atom/kv_transfer/offload/atom_lmcache_staging.py b/atom/kv_transfer/offload/atom_lmcache_staging.py
+index 2ee954ae1..e6607b07b 100644
+--- a/atom/kv_transfer/offload/atom_lmcache_staging.py
++++ b/atom/kv_transfer/offload/atom_lmcache_staging.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ import time
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+@@ -12,6 +13,30 @@ from typing import Any
+ 
+ import torch
+ 
++from atom.utils import envs
++
++logger = logging.getLogger("atom")
++
++
++def offload_stream_priority() -> int | None:
++    """The priority to create the offload side streams at; None keeps the
++    runtime default (``ATOM_OFFLOAD_STREAM_PRIORITY``).
++
++    "high" is the device's greatest priority. ``priority_range()`` returns
++    (least, greatest), and a numerically lower value is a higher priority.
++    """
++    if envs.ATOM_OFFLOAD_STREAM_PRIORITY != "high":
++        return None
++    return int(torch.cuda.Stream.priority_range()[1])
++
++
++def new_offload_side_stream(priority: int | None) -> torch.cuda.Stream:
++    """A staging side stream on the current device. ``priority=None`` creates
++    it exactly as before the knob existed, so the default is unchanged."""
++    if priority is None:
++        return torch.cuda.Stream()
++    return torch.cuda.Stream(priority=priority)
++
+ 
+ def memory_object_as_uint8(memory_obj: Any, nbytes: int) -> torch.Tensor:
+     """The leading `nbytes` of a LMCache MemoryObj as a flat uint8 view.
+@@ -80,9 +105,21 @@ class _ThreadTransferState:
+             compute_stream_provider() if use_cuda and compute_stream_provider else None
+         )
+         if use_cuda and self._pinned_stream is None:
++            # Side streams at the default priority can share a hardware queue
++            # with the forward and then wait behind every step already queued
++            # on it; ATOM_OFFLOAD_STREAM_PRIORITY=high creates them at the
++            # device's greatest priority instead.
+             with torch.cuda.device(device):
+-                self._pack_stream = torch.cuda.Stream()
+-                self._copy_stream = torch.cuda.Stream()
++                priority = offload_stream_priority()
++                self._pack_stream = new_offload_side_stream(priority)
++                self._copy_stream = new_offload_side_stream(priority)
++            if priority is not None:
++                logger.info(
++                    "ATOM offload: staging side streams on %s at priority %d "
++                    "(ATOM_OFFLOAD_STREAM_PRIORITY=high)",
++                    device,
++                    priority,
++                )
+         self.staging_buffer = _StagingBuffer(use_cuda)
+ 
+     def begin_transfer(self) -> None:
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 21cdf8f88..0a6ef9e96 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -2276,6 +2276,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "OFFLOAD_STATE_SUPERSEDE_LAG": lambda: _flag_env(
+         "OFFLOAD_STATE_SUPERSEDE_LAG", "0"
+     ),
++    # Priority of the offload staging side streams (pack and host copy, for
++    # saves and loads): "default" creates them as before, "high" at the
++    # device's greatest stream priority, so a transfer is not queued behind
++    # the forward's work.
++    "ATOM_OFFLOAD_STREAM_PRIORITY": lambda: _choice_env(
++        "ATOM_OFFLOAD_STREAM_PRIORITY", "default", ("default", "high")
++    ),
+     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
+     # Unset derives the size from the KV geometry.
+     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 11aa21d94..c3d39af8a 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -635,6 +635,7 @@ derive a bound.
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
+ | **OFFLOAD_STATE_SUPERSEDE** | int | 0 | Kimi-K3 CPU state tier (`lmcache_offload` with a state tier). `1`: when a request's new state image lands, the image the request resumed from (its previous turn) is dropped from the scheduler index and freed on every worker (`StateByteCodec.release`, carried with the state touches). It is kept when it is a ladder (grid) rung, is being loaded or voted for this pass, or another request also resumed from it (shared prefix). `2`: as `1`, plus the request's own earlier non-grid images. `0` keeps the plain LRU. Counters in the periodic `state checkpoints:` line (`superseded`, `supersede_skipped_*`, `releases_published`). An invalid value warns and reads as `0`. |
+ | **OFFLOAD_STATE_SUPERSEDE_LAG** | bool | 0 | With `OFFLOAD_STATE_SUPERSEDE`: a superseded image is held under the image that superseded it and released only when that one is superseded in turn, so every request chain keeps its last two CPU state images. The older one serves a fork from the previous prompt end (a subagent spawned after the parent's next turn already resumed) and a next turn that rewrites the tail of the previous prompt; it is re-checked at release time, so a request that resumed from it in the meantime keeps it (shared). Costs up to one more image per live chain: size `OFFLOAD_STATE_CPU_SIZE` for two. Counter `supersede_lag_held` on the `state checkpoints:` line. |
++| **ATOM_OFFLOAD_STREAM_PRIORITY** | str | `default` | Priority of the offload staging side streams (the pack and host-copy streams of every save and load thread): `default` creates them at the runtime default priority, as before; `high` at the device's greatest priority (`torch.cuda.Stream.priority_range()`), so a transfer's small pack kernel and copy are scheduled ahead of queued forward work. Applies to the in-process LMCache connectors' staging (`_ThreadTransferState`: dense, Kimi-K3 hybrid and its state tier); a connector that stages on the forward's own stream (Mooncake Store) and the DSV4 SLOT and LMCache MP native-state streams are unaffected. Any other value is rejected. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+ | **ATOM_OFFLOAD_LOAD_EVENT_WAIT** | bool | 1 | Offload load wait: the doorbell part (on by default, `0` turns it off). Installed only when the KV connector's offload tier loads early (`supports_early_load`: Mooncake Store); with any other connector (dense or DSV4 offload, P/D only) there is no hook and nothing changes. An engine step hook (`atom/kv_transfer/offload/load_wait.py`) of the single-engine and DP engine loops (`EngineCore`, `DPEngineCoreProc`; not `PPEngineCoreProc` nor the RapidServe cores). Before each `schedule()` it runs the early tier load (not while a decode is running: that decode's page reservation is installed inside `schedule()`) and ships the loads it started. Workers ring a doorbell on the engine's doorbell channel (`progress_doorbell`) when a load job ends, and a Store lease renewal (`ATOM_STORE_ASYNC_RENEW`) that finishes or reaches its timeout rings it in the engine; after a ring the engine fetches one completion answer requested after it before `schedule()` (a query round trip, bounded by one forward; none before the first forward), so a load that already landed prefills one forward earlier. Loads still in flight are waited for only by the hold (`ATOM_OFFLOAD_LOAD_WAIT_HOLD`, on by default). Rank-local, no collective. Counters are logged once a minute per rank (`[LOAD-WAIT]`). |
+diff --git a/tests/test_offload_stream_priority.py b/tests/test_offload_stream_priority.py
+new file mode 100644
+index 000000000..fbbf02679
+--- /dev/null
++++ b/tests/test_offload_stream_priority.py
+@@ -0,0 +1,110 @@
++# SPDX-License-Identifier: MIT
++"""ATOM_OFFLOAD_STREAM_PRIORITY: the offload staging side streams' priority."""
++
++from contextlib import nullcontext
++
++import pytest
++import torch
++
++from atom.kv_transfer.offload import atom_lmcache_staging as staging
++from atom.utils import envs
++
++_ENV = "ATOM_OFFLOAD_STREAM_PRIORITY"
++
++
++@pytest.mark.parametrize(
++    ("raw", "expected"),
++    [
++        (None, "default"),
++        ("", "default"),
++        ("default", "default"),
++        ("high", "high"),
++        (" HIGH ", "high"),
++    ],
++)
++def test_env_parsing(monkeypatch, raw, expected):
++    if raw is None:
++        monkeypatch.delenv(_ENV, raising=False)
++    else:
++        monkeypatch.setenv(_ENV, raw)
++    assert envs.ATOM_OFFLOAD_STREAM_PRIORITY == expected
++
++
++@pytest.mark.parametrize("raw", ["low", "1", "max"])
++def test_env_rejects_unknown_values(monkeypatch, raw):
++    monkeypatch.setenv(_ENV, raw)
++    with pytest.raises(ValueError, match=_ENV):
++        envs.ATOM_OFFLOAD_STREAM_PRIORITY
++
++
++class _FakeStream:
++    created: list[dict] = []
++
++    def __init__(self, **kwargs):
++        self.kwargs = kwargs
++        _FakeStream.created.append(kwargs)
++
++    @staticmethod
++    def priority_range():
++        # (least, greatest), as torch reports it.
++        return (0, -4)
++
++
++@pytest.fixture
++def fake_streams(monkeypatch):
++    """CPU-safe: no device runtime is touched."""
++    _FakeStream.created = []
++    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
++    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
++    # Upstream's staging buffers create their ready/free events up front.
++    monkeypatch.setattr(torch.cuda, "Event", lambda *a, **kw: object())
++    return _FakeStream
++
++
++def test_default_creates_streams_exactly_as_before(monkeypatch, fake_streams):
++    monkeypatch.delenv(_ENV, raising=False)
++    assert staging.offload_stream_priority() is None
++    state = staging._ThreadTransferState(torch.device("cuda", 0), True)
++    # No priority keyword at all: the pre-existing torch.cuda.Stream() call.
++    assert fake_streams.created == [{}, {}]
++    assert state.pack_stream is not state.copy_stream
++
++
++def test_high_creates_both_side_streams_at_greatest_priority(
++    monkeypatch, fake_streams
++):
++    monkeypatch.setenv(_ENV, "high")
++    assert staging.offload_stream_priority() == -4
++    state = staging._ThreadTransferState(torch.device("cuda", 0), True)
++    assert fake_streams.created == [{"priority": -4}, {"priority": -4}]
++    assert state.pack_stream.kwargs == state.copy_stream.kwargs == {"priority": -4}
++
++
++def test_pinned_forward_stream_is_not_replaced(monkeypatch, fake_streams):
++    """A connector that stages on the forward's stream gets no side streams."""
++    monkeypatch.setenv(_ENV, "high")
++    forward = object()
++    state = staging._ThreadTransferState(
++        torch.device("cuda", 0), True, compute_stream_provider=lambda: forward
++    )
++    assert fake_streams.created == []
++    assert state.pack_stream is forward and state.copy_stream is forward
++
++
++def test_cpu_state_creates_no_streams(monkeypatch, fake_streams):
++    monkeypatch.setenv(_ENV, "high")
++    state = staging._ThreadTransferState(torch.device("cpu"), False)
++    assert fake_streams.created == []
++    assert state.pack_stream is None and state.copy_stream is None
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
++@pytest.mark.parametrize("mode", ["default", "high"])
++def test_streams_get_the_requested_priority_on_device(monkeypatch, mode):
++    monkeypatch.setenv(_ENV, mode)
++    device = torch.device("cuda", torch.cuda.current_device())
++    state = staging._ThreadTransferState(device, True)
++    expected = torch.cuda.Stream.priority_range()[1] if mode == "high" else 0
++    assert state.pack_stream.priority == expected
++    assert state.copy_stream.priority == expected
++    assert state.pack_stream != state.copy_stream
+-- 
+2.43.0
+

@@ -2,7 +2,7 @@ From 224d28e7a95dde0792daff4f13b7b5dba367e036 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 12:58:06 +0000
-Subject: [PATCH 25/63] perf(kimi-k3): KDA prefill plans from a host cu_seqlens
+Subject: [PATCH 25/92] perf(kimi-k3): KDA prefill plans from a host cu_seqlens
  (ATOM_KDA_HOST_CU_SEQLENS, default off)
 
 `chunk_kimi_delta_attn` plans its chunks from `cu_seqlens`. Given only the

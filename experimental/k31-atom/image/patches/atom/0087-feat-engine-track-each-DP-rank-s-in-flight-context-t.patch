@@ -1,0 +1,183 @@
+From 894cb3b1f720bfb6c4338340c992bc5a83fb7fed Mon Sep 17 00:00:00 2001
+From: XiaobingSuper <xiaobingzhangupc@gmail.com>
+Date: Wed, 2 Dec 2026 19:02:52 +0800
+Subject: [PATCH 87/92] feat(engine): track each DP rank's in-flight context
+ tokens
+
+A DP-attention decode step lasts as long as its busiest rank, and a rank's
+attention cost grows with the context its in-flight requests attend to, not only
+with their count (M3.1 DP4 decode: ~0.27 ms a request and ~0.56 ms per 1M
+context tokens of the busiest rank). CoreManager now charges each request's
+prompt tokens to its rank for the request's whole life (`_rank_ctx`, released
+with the request count, not when its prefill completes) and publishes them as
+`inflight_context_tokens_per_rank` in the router statistics.
+
+No placement changes yet: this is the accounting a decode-cost placement (a
+context term in `LockstepCostPlacement`'s decode cost and in a P/D consumer's
+`SessionPolicy`) will read; see the design note in the PR.
+
+(cherry picked from commit c3bad61d568f4a5a183e646b5cd2b699e68f9a43)
+---
+ atom/model_engine/engine_core_mgr.py | 16 +++++++++++++++
+ tests/test_dp_backpressure.py        |  2 ++
+ tests/test_dp_load_balance.py        | 30 ++++++++++++++++++++++++++++
+ tests/test_dp_share_cache.py         |  2 ++
+ tests/test_umbp_pool_connector.py    |  2 ++
+ 5 files changed, 52 insertions(+)
+
+diff --git a/atom/model_engine/engine_core_mgr.py b/atom/model_engine/engine_core_mgr.py
+index f5c844de7..73a8b0147 100644
+--- a/atom/model_engine/engine_core_mgr.py
++++ b/atom/model_engine/engine_core_mgr.py
+@@ -504,9 +504,16 @@ class CoreManager:
+         # completion/release runs on the per-rank output threads.
+         self._rank_reqs = [0] * self.global_engine_count
+         self._rank_tokens = [0] * self.global_engine_count
++        # In-flight context per rank: the prompt tokens of each charged request,
++        # held for its whole life (a rank's decode step grows with the context its
++        # requests attend to, not only with their count). Released with the
++        # request count; read by decode-cost placement and router statistics.
++        self._rank_ctx = [0] * self.global_engine_count
+         # seq_id -> (dp_rank, req_cost, tok_cost) so release subtracts exactly
+         # what dispatch added, and only for ranks that were actually charged.
+         self._seq_load = {}
++        # seq_id -> (dp_rank, context tokens) charged to _rank_ctx.
++        self._seq_ctx = {}
+         self._lb_lock = Lock()
+         # --- Backpressure (lazy) DP dispatch --------------------------------
+         # ATOM_DP_DISPATCH_DEPTH > 0 holds load-balanced seqs in _bp_pending and
+@@ -1868,6 +1875,7 @@ class CoreManager:
+                 "requests_per_rank": list(self._rank_routed_total),
+                 "inflight_requests_per_rank": list(self._rank_reqs),
+                 "queued_prefill_tokens_per_rank": list(self._rank_tokens),
++                "inflight_context_tokens_per_rank": list(self._rank_ctx),
+                 "session_count_per_rank": sessions_per_rank,
+             }
+             if self._prefix_router is not None:
+@@ -1889,6 +1897,9 @@ class CoreManager:
+         self._rank_reqs[dp_rank] += req_cost
+         self._rank_tokens[dp_rank] += tok_cost
+         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
++        if seq.id not in self._seq_ctx:
++            self._rank_ctx[dp_rank] += prompt_tokens
++            self._seq_ctx[seq.id] = (dp_rank, prompt_tokens)
+ 
+     def _deliver_terminal_output(self, seq) -> bool:
+         """Give an online client the terminal output no STREAM chunk carried.
+@@ -1964,6 +1975,9 @@ class CoreManager:
+         dp_rank, req_cost, tok_cost = entry
+         self._rank_reqs[dp_rank] -= req_cost
+         self._rank_tokens[dp_rank] -= tok_cost
++        ctx = self._seq_ctx.pop(seq_id, None)
++        if ctx is not None:
++            self._rank_ctx[ctx[0]] -= ctx[1]
+ 
+     def _release_seq(self, seq_id) -> None:
+         """Release a seq's prefix-router state, then its per-rank charge."""
+@@ -2050,7 +2064,9 @@ class CoreManager:
+             self._rank_rotation_cursor = 0
+             self._rank_reqs[:] = [0] * self._routable_engine_count
+             self._rank_tokens[:] = [0] * self._routable_engine_count
++            self._rank_ctx[:] = [0] * self._routable_engine_count
+             self._seq_load.clear()
++            self._seq_ctx.clear()
+             self._get_dp_policy().reset()
+             # Clear dormant session bookkeeping too, including after a policy
+             # replacement; the public reset applies to all routing state.
+diff --git a/tests/test_dp_backpressure.py b/tests/test_dp_backpressure.py
+index 0aa0e0f34..7eb5aa8a5 100644
+--- a/tests/test_dp_backpressure.py
++++ b/tests/test_dp_backpressure.py
+@@ -50,6 +50,8 @@ def make_mgr(n_ranks=4, depth=3, fail_ranks=None):
+     mgr._rank_routed_total = [0] * n_ranks
+     mgr._dp_route_counters = {"explicit_total": 0, "load_balanced_total": 0}
+     mgr._seq_load = {}
++    mgr._rank_ctx = [0] * n_ranks
++    mgr._seq_ctx = {}
+     mgr._prefix_router = None
+     mgr._lb_lock = Lock()
+     mgr._input_send_lock = Lock()
+diff --git a/tests/test_dp_load_balance.py b/tests/test_dp_load_balance.py
+index 1ac8b1b1d..e7ca95000 100644
+--- a/tests/test_dp_load_balance.py
++++ b/tests/test_dp_load_balance.py
+@@ -72,6 +72,8 @@ def _make_mgr(
+     mgr._rank_reqs = [0] * n_ranks
+     mgr._rank_tokens = [0] * n_ranks
+     mgr._seq_load = {}
++    mgr._rank_ctx = [0] * n_ranks
++    mgr._seq_ctx = {}
+     mgr._seq_id_to_callback = {}
+     mgr._prefix_router = None
+     mgr._lb_lock = Lock()
+@@ -230,6 +232,7 @@ def test_affinity_routes_across_global_ranks_on_multinode_coordinator():
+     mgr.global_engine_count = 4
+     mgr._rank_reqs = [0, 0, 0, 0]
+     mgr._rank_tokens = [1000, 1000, 1000, 0]
++    mgr._rank_ctx = [0, 0, 0, 0]
+     mgr._rank_routed_total = [0, 0, 0, 0]
+ 
+     rank = _route(mgr, [_FakeSeq("new", 100, dp_session_id="global-session")])[0]
+@@ -364,6 +367,33 @@ def test_first_output_releases_prefill_tokens_but_not_request_count():
+     assert mgr._rank_reqs == [0, 0]
+ 
+ 
++def test_inflight_context_is_held_until_the_request_finishes():
++    mgr = _make_mgr(2, strategy="least_tokens")
++    a = _FakeSeq("a", num_prompt_tokens=50_000)
++    b = _FakeSeq("b", num_prompt_tokens=7_000)
++    _route(mgr, [a, b])
++    ra, rb = mgr._seq_load["a"][0], mgr._seq_load["b"][0]
++    expect = [0, 0]
++    expect[ra] += 50_000
++    expect[rb] += 7_000
++    assert mgr._rank_ctx == expect
++    stats = mgr.get_dp_router_statistics()
++    assert stats["inflight_context_tokens_per_rank"] == expect
++
++    # The prefill completing releases the prefill debt, not the context the
++    # request keeps decoding against.
++    mgr._mark_seq_prefill_complete("a")
++    assert mgr._rank_tokens[ra] == expect[ra] - 50_000
++    assert mgr._rank_ctx == expect
++
++    mgr._release_seq("a")
++    mgr._release_seq("a")  # idempotent
++    expect[ra] -= 50_000
++    assert mgr._rank_ctx == expect
++    mgr._release_seq("b")
++    assert mgr._rank_ctx == [0, 0] and mgr._seq_ctx == {}
++
++
+ def test_burst_does_not_dogpile_one_rank():
+     mgr = _make_mgr(4, strategy="least_tokens")
+     # A burst of identical requests dispatched back-to-back (optimistic +1 in
+diff --git a/tests/test_dp_share_cache.py b/tests/test_dp_share_cache.py
+index 2c774ba89..98c9a1617 100644
+--- a/tests/test_dp_share_cache.py
++++ b/tests/test_dp_share_cache.py
+@@ -118,6 +118,8 @@ def _bare_mgr(n=2):
+     mgr.local_engine_count = n
+     mgr._rank_tokens = [0] * n
+     mgr._seq_load = {}
++    mgr._rank_ctx = [0] * n
++    mgr._seq_ctx = {}
+     mgr._lb_lock = Lock()
+     mgr._backlog = BacklogLedger(n)
+     return mgr
+diff --git a/tests/test_umbp_pool_connector.py b/tests/test_umbp_pool_connector.py
+index 712a771e2..12c375ee4 100644
+--- a/tests/test_umbp_pool_connector.py
++++ b/tests/test_umbp_pool_connector.py
+@@ -271,6 +271,8 @@ class TestShareCacheRouting:
+         mgr.local_engine_count = mgr.global_engine_count = 2
+         mgr._rank_tokens = [0, 0]
+         mgr._seq_load = {}
++        mgr._rank_ctx = [0, 0]
++        mgr._seq_ctx = {}
+         mgr._lb_lock = Lock()
+         mgr._backlog = BacklogLedger(2)
+         mgr._dp_session_affinity_enabled = False
+-- 
+2.43.0
+

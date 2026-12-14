@@ -2,8 +2,8 @@ From bf66009bef3e56bc2e82e8854bf8570c39ce19cf Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 12:39:17 +0000
-Subject: [PATCH] feat(kv): ATOM_KV_EXTRA_RESERVE_GB holds GPU memory back from
- the KV budget (default 0)
+Subject: [PATCH 64/92] feat(kv): ATOM_KV_EXTRA_RESERVE_GB holds GPU memory
+ back from the KV budget (default 0)
 
 ---
  atom/model_engine/model_runner.py | 6 +++---

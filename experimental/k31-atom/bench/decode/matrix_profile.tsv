@@ -1,0 +1,4 @@
+# DECODE_PROFILE_ROCM10: ATOM v2 (image da3bdbd38) decode, unprofiled server (no profiler env) and a profiled server.
+# name | atom_src | env | bs | prof_bs
+atom_unprof | image | ATOM_TORCH_PROFILER_DIR= | 8 12 16 18 24 | -
+atom_prof   | image | ATOM_TORCH_PROFILER_DIR=/logs/torch_prof @mount=/mnt/m2m_nobackup/rbrugaro/infx_k31_v2/dprof/atom_prof:/logs/torch_prof | 12 18 | 12 18

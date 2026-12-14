@@ -1,0 +1,365 @@
+From 427d4b14c60354ac0ad7213b286e632c2276d624 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Wed, 9 Dec 2026 02:47:29 +0000
+Subject: [PATCH 90/92] perf(dspark): prepare the K3.1 window-ring draft block
+ in one launch (ATOM_K3_DSPARK_FUSED_RING_PREP)
+
+Each decode step, KimiK3DSparkGQA.prepare_ring_block ran ring_block_slots,
+the tag clear, ring_window_avail and fill_ring_rows as ~35 small int64
+torch kernels, launched eagerly between the target's verify and the draft
+block (the bulk of the 'ATOM::postprocess' eager tail in the 12-08 decode
+trace). Behind ATOM_K3_DSPARK_FUSED_RING_PREP (default 0) one Triton
+program per block request writes the same slots, tag clears, row page
+tables and key counts (dspark_window_ring_triton.py). A program reads only
+its own request's ring and applies its own clear in registers, so it sees
+exactly the tags the torch sequence reads after its index_fill_.
+
+tests/test_dspark_window_ring_fused.py: equal to the torch sequence for
+the released draft's geometry (W 2048, 64-token pages) at bs 1-16 with
+pad tails and slotless rows, and for small windows whose block rows alias
+the window's ring cells. Eager, no profiler, MI355X: ~306 -> ~19 us per
+step (host and GPU time alike), bs 1-16.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8c6abd73b8b90ce6ccdaec24f72a4f527474b676)
+---
+ atom/models/kimi_k3_dspark_gqa.py             |  23 +++
+ atom/spec_decode/dspark_window_ring_triton.py | 155 ++++++++++++++++++
+ atom/utils/envs.py                            |   7 +
+ tests/test_dspark_window_ring_fused.py        | 102 ++++++++++++
+ 4 files changed, 287 insertions(+)
+ create mode 100644 atom/spec_decode/dspark_window_ring_triton.py
+ create mode 100644 tests/test_dspark_window_ring_fused.py
+
+diff --git a/atom/models/kimi_k3_dspark_gqa.py b/atom/models/kimi_k3_dspark_gqa.py
+index 1e2d12d84..e85490773 100644
+--- a/atom/models/kimi_k3_dspark_gqa.py
++++ b/atom/models/kimi_k3_dspark_gqa.py
+@@ -730,6 +730,8 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
+     target_aux_capture_spec = None
+ 
+     def _build_block_attn(self, atom_config, attn):
++        # Read once here, not per step.
++        self._fused_ring_prep = envs.ATOM_K3_DSPARK_FUSED_RING_PREP
+         # The proposer builds this draft from a copy of the engine config whose
+         # hf_config is the draft's own (`_build_draft_model`); the ring is the
+         # target's (`dspark_window_ring` asks for a Kimi target), so it is
+@@ -773,6 +775,27 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
+         cleared (a block row is not a context row), and every row's window cut
+         to what its request's ring holds (`ring_window_avail`)."""
+         ring = self.window_ring
++        if getattr(self, "_fused_ring_prep", False):
++            from atom.spec_decode.dspark_window_ring_triton import (
++                prepare_ring_block_fused,
++            )
++
++            attn = self._block_attn
++            prepare_ring_block_fused(
++                row_slots,
++                anchors,
++                block_positions,
++                slots,
++                scheduled_bs,
++                tag_store,
++                ring.ring_tokens,
++                ring.window,
++                attn.block_size,
++                ring.pages,
++                attn._row_tables,
++                attn._row_lens,
++            )
++            return
+         ring_block_slots(
+             row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots
+         )
+diff --git a/atom/spec_decode/dspark_window_ring_triton.py b/atom/spec_decode/dspark_window_ring_triton.py
+new file mode 100644
+index 000000000..6f8cfbc61
+--- /dev/null
++++ b/atom/spec_decode/dspark_window_ring_triton.py
+@@ -0,0 +1,155 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++"""The window ring's block-pass preparation in one launch.
++
++`KimiK3DSparkGQASWAModel.prepare_ring_block` runs, per decode step,
++`ring_block_slots`, the tag clear, `ring_window_avail` and `fill_ring_rows`
++(`dspark_window_ring`): about 35 small int64 torch kernels, eager, between the
++target's verify and the draft block. `prepare_ring_block_fused` writes the same
++four results from one Triton program per block request
++(``ATOM_K3_DSPARK_FUSED_RING_PREP``):
++
++* ``slots`` -- the block rows' ring slots, -1 for pad rows;
++* the tag plane -- -1 at those slots (the dump element where a row has none);
++* ``row_tables`` / ``row_lens`` -- each block row's page table into its ring
++  and key count, from the request's window availability.
++
++The availability read sees every tag the torch sequence sees: a program
++clears its own request's block rows, reads only its own request's ring, and
++applies its own clear to what it read in registers. Real requests own distinct state slots. A pad row (slot
++-1) reads slot 0's ring, as the torch sequence does, possibly mid-clear by
++slot 0's own program -- but a pad row's table and length are overwritten by the
++pad values whatever it reads, so its outputs do not depend on it.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++
++# The batch split and the dump index change step to step; specializing on
++# them would compile new variants mid-serving.
++@triton.jit(do_not_specialize=["scheduled_bs", "dump"])
++def _ring_block_prep_kernel(
++    row_slots_ptr,  # [bs] int, -1 for none
++    anchors_ptr,  # [bs] int
++    block_pos_ptr,  # [bs, T] int
++    slots_ptr,  # [bs, T] int64 out
++    tag_ptr,  # tag plane, flat [state slots * R + 1] int32 (last = dump)
++    row_tables_ptr,  # [>= bs * T, NCOL] int32 out
++    row_lens_ptr,  # [>= bs * T] int32 out
++    scheduled_bs,
++    dump,
++    stride_bp,
++    stride_rt,
++    T: tl.constexpr,
++    R: tl.constexpr,
++    W: tl.constexpr,
++    E: tl.constexpr,
++    PAGES: tl.constexpr,
++    NCOL: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    BLOCK_W: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    b = tl.program_id(0)
++    s = tl.load(row_slots_ptr + b).to(tl.int64)
++    a = tl.load(anchors_ptr + b).to(tl.int64)
++    pad = (s < 0) | (b >= scheduled_bs)
++
++    # ring_block_slots + the tag clear of the block rows
++    o_t = tl.arange(0, BLOCK_T)
++    m_t = o_t < T
++    pos = tl.load(block_pos_ptr + b * stride_bp + o_t, mask=m_t, other=0).to(tl.int64)
++    slot = tl.where(pad, -1, s * R + pos % R)
++    tl.store(slots_ptr + b * T + o_t, slot, mask=m_t)
++    tl.store(
++        tag_ptr + tl.where(slot >= 0, slot, dump),
++        tl.full([BLOCK_T], -1, tl.int32),
++        mask=m_t,
++    )
++
++    # ring_window_avail: keys [anchor + 2 - W, anchor] that row 0 of the block reads
++    lo = tl.maximum(a + 2 - W, 0)
++    o_w = tl.arange(0, BLOCK_W)
++    m_w = o_w < W - 1
++    wpos = lo + o_w
++    sc = tl.maximum(s, 0)
++    have = tl.load(tag_ptr + sc * R + wpos % R, mask=m_w, other=0).to(tl.int64)
++    # The torch sequence reads the tags after the clear above. Rather than
++    # rely on this program's own stores being visible to its loads, apply the
++    # clear in registers: a key whose ring cell is one of this request's
++    # block rows reads -1.
++    cleared = (wpos[:, None] % R == pos[None, :] % R) & m_t[None, :]
++    cleared = tl.max(cleared.to(tl.int32), axis=1) > 0
++    have = tl.where(cleared & (s >= 0) & (b < scheduled_bs), -1, have)
++    missing = (have != wpos) & (wpos <= a) & m_w
++    last_missing = tl.max(tl.where(missing, wpos, -1), axis=0)
++    avail = tl.maximum(last_missing + 1, lo)
++
++    # fill_ring_rows
++    first = tl.maximum(pos - W + 1, 0)
++    base = tl.where(avail > first, (avail + E - 1) // E, first // E)
++    base = tl.minimum(base, pos // E)
++    lens = tl.where(pad, 1, pos - base * E + 1)
++    row = b * T + o_t
++    tl.store(row_lens_ptr + row, lens.to(tl.int32), mask=m_t)
++    o_c = tl.arange(0, BLOCK_C)
++    m_c = o_c < NCOL
++    tab = sc * PAGES + (base[:, None] + o_c[None, :]) % PAGES
++    tab = tl.where(pad, 0, tab)
++    tl.store(
++        row_tables_ptr + row[:, None] * stride_rt + o_c[None, :],
++        tab.to(tl.int32),
++        mask=m_t[:, None] & m_c[None, :],
++    )
++
++
++def prepare_ring_block_fused(
++    row_slots: torch.Tensor,  # [bs]
++    anchors: torch.Tensor,  # [bs]
++    block_positions: torch.Tensor,  # [bs, T]
++    slots: torch.Tensor,  # [bs, T] int64 out
++    scheduled_bs: int,
++    tag_store: torch.Tensor,  # flat tag plane, one dump element past the tags
++    ring_tokens: int,
++    window: int,
++    page_tokens: int,
++    pages: int,
++    row_tables: torch.Tensor,  # [>= bs * T, NCOL] int32 out
++    row_lens: torch.Tensor,  # [>= bs * T] int32 out
++) -> None:
++    """`ring_block_slots` + tag clear + `ring_window_avail` + `fill_ring_rows`
++    in one launch; the same values (`tests/test_dspark_window_ring_fused.py`)."""
++    bs, T = block_positions.shape
++    if bs == 0:
++        return
++    assert block_positions.stride(1) == 1 and slots.is_contiguous()
++    assert tag_store.dim() == 1 and tag_store.dtype == torch.int32
++    assert row_tables.stride(1) == 1 and row_lens.is_contiguous()
++    ncol = row_tables.shape[1]
++    _ring_block_prep_kernel[(bs,)](
++        row_slots,
++        anchors,
++        block_positions,
++        slots,
++        tag_store,
++        row_tables,
++        row_lens,
++        scheduled_bs,
++        tag_store.shape[0] - 1,
++        block_positions.stride(0),
++        row_tables.stride(0),
++        T=T,
++        R=ring_tokens,
++        W=window,
++        E=page_tokens,
++        PAGES=pages,
++        NCOL=ncol,
++        BLOCK_T=triton.next_power_of_2(T),
++        BLOCK_W=triton.next_power_of_2(max(window - 1, 1)),
++        BLOCK_C=triton.next_power_of_2(ncol),
++        num_warps=4,
++    )
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index a46bbed8f..618b9a460 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -750,6 +750,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # aiter whose tgemm densifies A only for backends that cannot take a row
+     # stride (tuned_gemm `_READS_ROW_STRIDED_A`); older aiter fails on FlyDSL rows.
+     "ATOM_K3_KDA_F_A_STRIDED": lambda: _flag_env("ATOM_K3_KDA_F_A_STRIDED"),
++    # Kimi-K3.1 DSpark window ring: prepare the draft block's ring slots, tag
++    # clear, window availability and page tables in one Triton launch
++    # (`dspark_window_ring_triton`) instead of ~35 eager int64 torch kernels
++    # per decode step. Same values.
++    "ATOM_K3_DSPARK_FUSED_RING_PREP": lambda: _flag_env(
++        "ATOM_K3_DSPARK_FUSED_RING_PREP"
++    ),
+     # Kimi-K3 state-tier store: gather a checkpoint image from raw PAGE-unit
+     # addresses (`PageUnitGeometryMixin.page_unit_segments`) instead of one
+     # tensor view per (unit, MLA row). Same bytes in the same order
+diff --git a/tests/test_dspark_window_ring_fused.py b/tests/test_dspark_window_ring_fused.py
+new file mode 100644
+index 000000000..d9ad7cd4f
+--- /dev/null
++++ b/tests/test_dspark_window_ring_fused.py
+@@ -0,0 +1,102 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""ATOM_K3_DSPARK_FUSED_RING_PREP: the one-launch ring block preparation writes
++what the torch sequence of `prepare_ring_block` writes."""
++
++import pytest
++import torch
++
++pytest.importorskip("triton")
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
++
++from atom.spec_decode import dspark_window_ring as m
++from atom.spec_decode.dspark_window_ring_triton import prepare_ring_block_fused
++
++
++def _reference(row_slots, anchors, block_positions, slots, sched, tag_store, R, W, E, pages, tables, lens):
++    """`KimiK3DSparkGQA.prepare_ring_block`'s unfused body."""
++    num_slots = (tag_store.shape[0] - 1) // R
++    tags = tag_store[: num_slots * R].view(num_slots, R)
++    m.ring_block_slots(row_slots, block_positions, sched, R, slots)
++    dump = tag_store.shape[0] - 1
++    tag_store.index_fill_(0, torch.where(slots >= 0, slots, dump).view(-1), -1)
++    avail = m.ring_window_avail(tags, row_slots, anchors, W)
++    m.fill_ring_rows(row_slots, block_positions, avail, sched, W, E, pages, tables, lens)
++
++
++def _case(bs, sched, T, W, E, lookahead, num_slots, seed, slotless=()):
++    g = torch.Generator().manual_seed(seed)
++    R = m._cdiv(max(W + lookahead + E, W + 2 * (lookahead - 1)), E) * E
++    pages = R // E
++    ncol = m.window_table_cols(W, E)
++    perm = torch.randperm(num_slots, generator=g)[:bs]
++    row_slots = perm.to(torch.int32)
++    for i in slotless:
++        row_slots[i] = -1
++    anchors = torch.randint(0, 3 * R, (bs,), generator=g)
++    anchors[0] = 3  # a context shorter than the window
++    block_positions = anchors.view(-1, 1) + torch.arange(1, T + 1)
++    # tags: mostly the positions the ring should hold, with holes and stale rows
++    tags = torch.full((num_slots, R), -1, dtype=torch.int32)
++    for b in range(bs):
++        s = int(row_slots[b])
++        if s < 0:
++            continue
++        a = int(anchors[b])
++        for p in range(max(0, a + 1 - R + T + 2), a + 1):
++            tags[s, p % R] = p
++        holes = torch.randint(0, R, (3,), generator=g)
++        tags[s, holes] = torch.where(torch.rand(3, generator=g) < 0.5, -1, 7).to(torch.int32)
++    tag_store = torch.cat([tags.view(-1), torch.tensor([5], dtype=torch.int32)])
++    dev = "cuda"
++    to = lambda t: t.to(dev)
++    return dict(
++        row_slots=to(row_slots), anchors=to(anchors), block_positions=to(block_positions),
++        sched=sched, tag_store=to(tag_store), R=R, W=W, E=E, pages=pages, ncol=ncol,
++    )
++
++
++def _run(c, fused):
++    bs, T = c["block_positions"].shape
++    slots = torch.full((bs, T), 99, dtype=torch.int64, device="cuda")
++    tables = torch.full((bs * T + 3, c["ncol"]), 77, dtype=torch.int32, device="cuda")
++    lens = torch.full((bs * T + 3,), 77, dtype=torch.int32, device="cuda")
++    tag_store = c["tag_store"].clone()
++    if fused:
++        prepare_ring_block_fused(
++            c["row_slots"], c["anchors"], c["block_positions"], slots, c["sched"],
++            tag_store, c["R"], c["W"], c["E"], c["pages"], tables, lens,
++        )
++    else:
++        _reference(
++            c["row_slots"], c["anchors"], c["block_positions"], slots, c["sched"],
++            tag_store, c["R"], c["W"], c["E"], c["pages"], tables, lens,
++        )
++    return slots, tag_store, tables, lens
++
++
++@pytest.mark.parametrize(
++    "bs,sched,T,W,E,slotless",
++    [
++        (1, 1, 4, 2048, 64, ()),  # Kimi-K3.1 released draft geometry
++        (2, 2, 4, 2048, 64, ()),
++        (8, 5, 4, 2048, 64, (1,)),  # pad tail + a slotless row
++        (16, 16, 4, 2048, 64, (3, 9)),
++        (8, 8, 5, 10, 4, ()),  # tiny window: block rows alias the window's cells
++        (6, 4, 3, 17, 8, (0,)),
++    ],
++)
++@pytest.mark.parametrize("seed", [0, 1, 2])
++def test_fused_matches_the_torch_sequence(bs, sched, T, W, E, slotless, seed):
++    c = _case(bs, sched, T, W, E, lookahead=T + 1, num_slots=max(2 * bs, 4), seed=seed, slotless=slotless)
++    want = _run(c, fused=False)
++    got = _run(c, fused=True)
++    for name, g, w in zip(("slots", "tags", "tables", "lens"), got, want):
++        assert torch.equal(g, w), name
++
++
++def test_flag_is_off_by_default(monkeypatch):
++    from atom.utils import envs
++
++    monkeypatch.delenv("ATOM_K3_DSPARK_FUSED_RING_PREP", raising=False)
++    assert envs.ATOM_K3_DSPARK_FUSED_RING_PREP is False
+-- 
+2.43.0
+

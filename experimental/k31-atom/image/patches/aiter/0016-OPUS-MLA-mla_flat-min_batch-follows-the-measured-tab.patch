@@ -1,0 +1,162 @@
+From b76eefc5bb382483a47bc7474af655402947e745 Mon Sep 17 00:00:00 2001
+From: nehmathe2 <nehmathe@amd.com>
+Date: Fri, 4 Dec 2026 03:29:26 +0000
+Subject: [PATCH 16/17] [OPUS] [MLA] mla_flat: min_batch follows the measured
+ table; max_chunks in supports
+
+Review of #9178:
+
+- min_batch now takes one token per request from batch 8 at 96 or more heads
+  with CP and at 48 or more without, as the "When to use it" table says; it
+  returned None for every q_len below 2, which contradicted the table.
+  check_opus_flat_decode gains one-token shapes (96 and 128 heads with CP,
+  48 and 96 without) against the reference.
+- min_batch keeps 16 heads at 3-4 tokens without CP on mla_decode_fwd below
+  batch 8 (0.92-1.00x of the default path at batch 4, 1.05-1.11x at batch 8),
+  as committed in the review of #7415; the docstring's table now lists it.
+- supports() passes max_chunks to unsupported_reason, so it answers for a
+  decoder built with a non-default max_chunks.
+- min_batch's docstring says the boundaries were measured on MI355X and are
+  unmeasured on other gfx950 parts.
+
+(cherry picked from commit 5c5cd18057bfc64a7b472aa037aad47c42d87c05)
+---
+ aiter/ops/opus/mla_flat.py | 25 ++++++++++++++++++-------
+ op_tests/test_mla.py       | 23 +++++++++++++++++++++--
+ 2 files changed, 39 insertions(+), 9 deletions(-)
+
+diff --git a/aiter/ops/opus/mla_flat.py b/aiter/ops/opus/mla_flat.py
+index a8a88db57..032c387a8 100644
+--- a/aiter/ops/opus/mla_flat.py
++++ b/aiter/ops/opus/mla_flat.py
+@@ -40,8 +40,10 @@ the two ``mla_decode_fwd`` paths (default asm or ``AITER_MLA_USE_OPUS=1``), on M
+   rows per request (0.97-3.54x from batch 8, 0.91-2.90x at batch 1-4), without CP at 48 or 96
+   heads at any batch (1.03-2.23x) and at 12 or 16 heads from batch 4 (0.99-1.32x).
+ - Keep ``mla_decode_fwd`` with CP under 96 rows per request (0.59-1.22x), without CP at 12 or 16
+-  heads at batch 1-2 (0.90-1.32x at 8k, 0.73-1.08x at 131k), and with one token per request,
+-  except from batch 8 at 96 or more heads with CP and at 48 or more heads without (1.02-2.77x).
++  heads at batch 1-2 (0.90-1.32x at 8k, 0.73-1.08x at 131k) and at 16 heads with 3-4 tokens
++  below batch 8 (0.92-1.00x of the default path at batch 4, 1.05-1.11x at batch 8), and with one
++  token per request, except from batch 8 at 96 or more heads with CP and at 48 or more heads
++  without (1.02-2.77x).
+ 
+ Toolchain: the kernel keeps O in all 256 AccVGPRs and issues its PV MFMAs as inline asm, so the
+ module is built with ``--amdgpu-mfma-vgpr-form`` to keep the compiler's own MFMA results out of
+@@ -61,6 +63,7 @@ MAX_CHUNKS = 8
+ KV_DIM = 576  # 512 latent + 64 rope lanes
+ KV_BYTES_LIMIT = 1 << 32  # KV is addressed through one 32-bit buffer descriptor
+ CP_MIN_ROWS = 96
++ONE_TOKEN_MIN_BATCH = 8
+ 
+ 
+ def unsupported_reason(
+@@ -102,15 +105,21 @@ def min_batch(num_heads: int, q_len: int, cp_world_size: int = 1) -> int | None:
+     ``q_len`` query tokens per request over ``num_heads`` heads, or None where
+     ``mla_decode_fwd`` stays the choice at every batch ("When to use it" above). The answer
+     depends on the shape only, so a caller that captures CUDA graphs per batch can ask it once
+-    per graph."""
+-    if q_len < 2:
++    per graph.
++
++    The boundaries were measured on MI355X; on other gfx950 parts they are unmeasured.
++    """
++    if q_len < 1:
+         return None
++    if q_len == 1:
++        wide = num_heads >= (96 if cp_world_size > 1 else 48)
++        return ONE_TOKEN_MIN_BATCH if wide else None
+     if cp_world_size > 1:
+         return 1 if q_len * num_heads >= CP_MIN_ROWS else None
+     if num_heads in (48, 96):
+         return 1
+     if num_heads in (12, 16):
+-        return 4
++        return 8 if num_heads == 16 and q_len in (3, 4) else 4
+     return None
+ 
+ 
+@@ -125,10 +134,11 @@ def supports(
+     kv_dim: int = KV_DIM,
+     page_size: int = 1,
+     kv_bytes: int = 0,
++    max_chunks: int = MAX_CHUNKS,
+ ) -> bool:
+     """Whether to run a decode step of ``batch`` requests of up to ``q_len`` query tokens through
+-    this kernel instead of ``mla_decode_fwd``: it can (``unsupported_reason``) and is the faster
+-    one there (``min_batch``)."""
++    this kernel instead of ``mla_decode_fwd``: it can (``unsupported_reason``, for a decoder of
++    ``max_chunks``) and is the faster one there (``min_batch``)."""
+     least = min_batch(num_heads, q_len, cp_world_size)
+     return (
+         least is not None
+@@ -141,6 +151,7 @@ def supports(
+             kv_dim=kv_dim,
+             page_size=page_size,
+             kv_bytes=kv_bytes,
++            max_chunks=max_chunks,
+         )
+         is None
+     )
+diff --git a/op_tests/test_mla.py b/op_tests/test_mla.py
+index a30f2070b..b9329f9a0 100644
+--- a/op_tests/test_mla.py
++++ b/op_tests/test_mla.py
+@@ -1137,6 +1137,11 @@ _OF_SHAPES = [
+     *[(96, True, q) for q in (2, 4, 5, 6, 8)],
+     *[(96, False, q) for q in (4, 6)],
+     *[(h, False, q) for h in (12, 16) for q in (2, 4, 6, 8)],
++    # one token per request, where min_batch takes it
++    (96, True, 1),
++    (128, True, 1),
++    (48, False, 1),
++    (96, False, 1),
+ ]
+ 
+ 
+@@ -1169,7 +1174,14 @@ def check_opus_flat_supports():
+ 
+     fp8 = dtypes.fp8
+     for (nhead, q_len, cp), least in {
+-        (96, 1, 8): None,
++        # one token per request: from batch 8 at 96+ heads with CP, 48+ without
++        (96, 1, 8): 8,
++        (128, 1, 8): 8,
++        (48, 1, 8): None,
++        (48, 1, 1): 8,
++        (96, 1, 1): 8,
++        (16, 1, 1): None,
++        (96, 0, 8): None,
+         (96, 2, 8): 1,
+         (48, 2, 8): 1,
+         (16, 6, 8): 1,
+@@ -1178,12 +1190,16 @@ def check_opus_flat_supports():
+         (96, 4, 1): 1,
+         (48, 2, 1): 1,
+         (16, 2, 1): 4,
++        (16, 3, 1): 8,
++        (16, 4, 1): 8,
++        (16, 5, 1): 4,
++        (12, 4, 1): 4,
+         (12, 6, 1): 4,
+         (32, 6, 1): None,
+         (128, 6, 1): None,
+     }.items():
+         assert min_batch(nhead, q_len, cp) == least, (nhead, q_len, cp)
+-        for bs in (1, 3, 4, 128):
++        for bs in (1, 3, 4, 7, 8, 128):
+             want = least is not None and bs >= least
+             assert supports(nhead, q_len, cp, bs, kv_dtype=fp8) == want
+     assert unsupported_reason(96, 6, kv_dtype=fp8, kv_bytes=KV_BYTES_LIMIT - 1) is None
+@@ -1197,6 +1213,9 @@ def check_opus_flat_supports():
+         assert unsupported_reason(96, 6, **kwargs) is not None, kwargs
+         assert not supports(96, 6, 8, 32, **kwargs), kwargs
+     assert unsupported_reason(128, 9, kv_dtype=fp8) is not None
++    # 9 tokens x 96 heads fits the default 8 chunks, not a decoder of 4
++    assert supports(96, 9, 8, 32, kv_dtype=fp8)
++    assert not supports(96, 9, 8, 32, kv_dtype=fp8, max_chunks=4)
+     try:
+         OpusMlaFlatDecode(max_batch=8, max_q_len=9, num_heads=128)
+         raise AssertionError("a decoder past 1024 rows per request")
+-- 
+2.43.0
+

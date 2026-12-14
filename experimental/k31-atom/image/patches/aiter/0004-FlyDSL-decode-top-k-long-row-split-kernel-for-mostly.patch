@@ -1,7 +1,7 @@
 From 6047e11f6a9998929c574b557daa7ead34609c19 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
 Date: Fri, 11 Dec 2026 02:03:32 +0000
-Subject: [PATCH 4/6] [FlyDSL] decode top-k: long-row split kernel for
+Subject: [PATCH 04/17] [FlyDSL] decode top-k: long-row split kernel for
  mostly-short planes
 
 A decode top-k plane whose rows are mostly short with a few long ones -- a DCP
