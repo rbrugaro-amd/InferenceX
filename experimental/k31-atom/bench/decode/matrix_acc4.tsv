@@ -1,0 +1,3 @@
+# Acceptance deep dive, round 4: every ATOM decode fusion / DSpark switch off (target and draft on the stock paths).
+acc_alloff  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode-run3 | ATOM_TORCH_PROFILER_DIR= ATOM_K3_AKR_ATTNRES_AR=0 ATOM_K3_AKR_ATTNRES_INPUT=0 ATOM_K3_AKR_MOE=0 ATOM_K3_DSA_FUSED_COMBINE=0 ATOM_K3_DSA_INDEXER_STREAM=0 ATOM_K3_DSPARK_FC_TP=0 ATOM_K3_DSPARK_CTX_KV_FUSED=0 ATOM_K3_DSPARK_QK_FUSED=0 ATOM_DSPARK_FUSED_CTX_KV=0 | - | -
+acc_dspoff  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode-run3 | ATOM_TORCH_PROFILER_DIR= ATOM_K3_DSPARK_FC_TP=0 ATOM_K3_DSPARK_CTX_KV_FUSED=0 ATOM_K3_DSPARK_QK_FUSED=0 ATOM_DSPARK_FUSED_CTX_KV=0 | - | -

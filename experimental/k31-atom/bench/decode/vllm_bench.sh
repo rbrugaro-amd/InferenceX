@@ -11,7 +11,8 @@ set -eo pipefail
 source "$SITE_ENV"
 LABEL=${1:-vllm}
 IMG=${IMG:-vllm/vllm-openai-rocm@sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2}
-PROF=${PROF:-0}; BS=${BS:-8 12 16 18 24}; PROF_BS=${PROF_BS:-12 18}; WIN=${WIN:-20}; PROF_WIN=${PROF_WIN:-2}
+PROF=${PROF:-0}; case $LABEL in realctx*) PROF=1; PROF_BS=${PROF_BS:-18};; esac  # realistic mixes: also a B=18 trace
+ BS=${BS:-8 12 16 18 24}; PROF_BS=${PROF_BS:-12 18}; WIN=${WIN:-20}; PROF_WIN=${PROF_WIN:-2}
 GMU=${GMU:-0.95}; MAX_SEQS=${MAX_SEQS:-24}; SETTLE=${SETTLE:-3}; COOL=${COOL:-5}
 PROMPTS=${PROMPTS:-/shared_nfs/rbrugaro/infx_k31_atom/runs/k2bw/agentx_prompts.json}
 BENCH=$(cd $DRV/../bench/decode && pwd)
@@ -29,7 +30,7 @@ busy=$(docker ps --format '{{.Names}}' | grep -v "^crusoe" || true)
 
 caps=$(python3 -c "print(','.join(str(i) for i in range(1, 5 * $MAX_SEQS + 1)))")
 COMP="{\"mode\":3,\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"max_cudagraph_capture_size\":$((5 * MAX_SEQS)),\"custom_ops\":[\"+fused_rms_norm_gated\"],\"cudagraph_capture_sizes\":[$caps]}"
-SPEC='{"model": "/shared_nfs/huggingface_models/Kimi-K3.1-Pro-DSpark", "num_speculative_tokens": 4, "method": "dspark", "attention_backend": "KIMI_K3_FLYDSL_SWA_GQA", "draft_sample_method": "probabilistic"}'
+SPEC="{\"model\": \"/shared_nfs/huggingface_models/Kimi-K3.1-Pro-DSpark\", \"num_speculative_tokens\": 4, \"method\": \"dspark\", \"attention_backend\": \"KIMI_K3_FLYDSL_SWA_GQA\", \"draft_sample_method\": \"${DRAFT_SAMPLE:-probabilistic}\"${SYNTH_AL:+, \"rejection_sample_method\": \"synthetic\", \"synthetic_acceptance_length\": $SYNTH_AL}}"
 ARGV=(vllm serve $MODEL_PATH --host 0.0.0.0 --port $PORT --device-ids 0,1,2,3,4,5,6,7
   --additional-config '{"kda_prefill_backend":"fused","k31_sp_aux_projection":true}'
   --attention-config '{"indexer_kv_dtype":"mxfp4"}' --block-size 64 --compilation-config "$COMP"
@@ -123,22 +124,20 @@ maxb=$(printf '%s\n' $BS $([ "$PROF" = 1 ] && echo $PROF_BS) | sort -n | tail -1
 $D pwarm "${COMMON[@]}" --n $maxb --conc 4 --out $RUN/pwarm.json > $RUN/bench_pwarm.log 2>&1 || { say "pwarm failed: $(tail -3 $RUN/bench_pwarm.log | tr '\n' ' ')"; exit 1; }
 say "$(tail -1 $RUN/bench_pwarm.log | cut -c1-220)"
 $D decode "${COMMON[@]}" "${DEC[@]}" --b $maxb --win 8 --out $RUN/dwarm.json > $RUN/bench_dwarm.log 2>&1 || say "warm decode: $(tail -1 $RUN/bench_dwarm.log)"
-if [ "$PROF" != 1 ]; then
+if true; then
   for tmp in ${TEMPS:-none}; do
   for b in $BS; do
     sleep $COOL
     tag=b$b; [ -z "$TEMPS" ] || tag=b${b}_t$tmp
-    $D decode "${COMMON[@]}" "${DEC[@]}" --temp $tmp --b $b --win $WIN --out $RUN/$tag.json > $RUN/bench_$tag.log 2>&1 || say "B=$b failed: $(tail -1 $RUN/bench_$tag.log | cut -c1-200)"
+    $D decode "${COMMON[@]}" "${DEC[@]}" ${PROMPTS_DIR:+--prompts $PROMPTS_DIR/prompts_b$b.json} --temp $tmp --b $b --win $WIN --out $RUN/$tag.json > $RUN/bench_$tag.log 2>&1 || say "B=$b failed: $(tail -1 $RUN/bench_$tag.log | cut -c1-200)"
     say "T=$tmp $(grep -a '^B=' $RUN/bench_$tag.log | tail -1 | cut -c1-330)"
   done
   done
-else
+fi
+if [ "$PROF" = 1 ]; then
   for b in $PROF_BS; do
     sleep $COOL
-    $D decode "${COMMON[@]}" "${DEC[@]}" --b $b --win $WIN --out $RUN/b$b.json > $RUN/bench_b$b.log 2>&1 || true
-    say "unprof (same server) $(grep -a '^B=' $RUN/bench_b$b.log | tail -1 | cut -c1-300)"
-    sleep $COOL
-    $D decode "${COMMON[@]}" "${DEC[@]}" --b $b --prof-win $PROF_WIN --out $RUN/prof_b$b.json > $RUN/bench_prof_b$b.log 2>&1 || say "prof B=$b failed: $(tail -1 $RUN/bench_prof_b$b.log | cut -c1-200)"
+    $D decode "${COMMON[@]}" "${DEC[@]}" ${PROMPTS_DIR:+--prompts $PROMPTS_DIR/prompts_b$b.json} --b $b --prof-win $PROF_WIN --out $RUN/prof_b$b.json > $RUN/bench_prof_b$b.log 2>&1 || say "prof B=$b failed: $(tail -1 $RUN/bench_prof_b$b.log | cut -c1-200)"
     sleep 40
     mkdir -p $SCR/prof_b$b; mv $SCR/torch_prof/* $SCR/prof_b$b/ 2>/dev/null || true
     r0=$(find $SCR/prof_b$b -name '*.pt.trace.json*' | grep -E 'rank0|rank_0|TP0|_0\.' | head -1)

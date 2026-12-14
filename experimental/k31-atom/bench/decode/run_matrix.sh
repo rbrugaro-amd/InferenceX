@@ -23,6 +23,7 @@
 #   Matrix: one arm a line, "name | atom_src | env | bs | prof_bs" (see decode_plan.py; "-" = none/default).
 #   Knobs (defaults): IMAGE, CONFIG_KEY, SRT_RECIPE, LOCAL_OVERRIDE=none, BS="8 11 12 15 16 19 20 24", ARMS (names to
 #   run, default all), CONNECTOR=drop|keep, MAX_SEQS=24, MNBT=8192, STEP_PROFILE=1, PROMPTS, PWARM_CONC=4, WIN=12,
+#   PROMPTS_DIR (optional: each B decodes PROMPTS_DIR/prompts_b<B>.json, e.g. realistic context mixes),
 #   SETTLE=2, COOL=5, MAX_TOKENS=8192, TEMP=none (AgentX's default sampling), REPS=1 (passes over BS, interleaved),
 #   PROF_WIN=2, GSM8K_N=0, GSM8K_MIN=0, PREWARM=0 (1: cat the weights into page cache before the first arm),
 #   READY_TIMEOUT=2700, EXTRA_MOUNTS="-v host:ctr:ro ..." (every arm; e.g. an aiter overlay over
@@ -152,7 +153,7 @@ run_arm() {  # <n> <name> <atom_src> <env> <bs> <prof_bs>
       sleep $COOL
       local tag=b$b; [ $REPS = 1 ] || tag=r${rep}_b$b
       [ -z "$TEMPS" ] || tag=${tag}_t$tmp
-      $D decode "${COMMON[@]}" "${DEC[@]}" --temp $tmp --b $b --win $WIN --out $AD/bench/$tag.json > $AD/bench_$tag.log 2>&1 \
+      $D decode "${COMMON[@]}" "${DEC[@]}" ${PROMPTS_DIR:+--prompts $PROMPTS_DIR/prompts_b$b.json} --temp $tmp --b $b --win $WIN --out $AD/bench/$tag.json > $AD/bench_$tag.log 2>&1 \
         || say "$NAME: B=$b failed: $(tail -1 $AD/bench_$tag.log | cut -c1-200)"
       say "$NAME: T=$tmp $(grep -a '^B=' $AD/bench_$tag.log | tail -1 | cut -c1-260)"
     done
@@ -171,7 +172,7 @@ run_arm() {  # <n> <name> <atom_src> <env> <bs> <prof_bs>
   fi
   for b in $APROF; do
     sleep $COOL
-    $D decode "${COMMON[@]}" "${DEC[@]}" --b $b --prof-win $PROF_WIN --out $AD/bench/prof_b$b.json > $AD/bench_prof_b$b.log 2>&1 \
+    $D decode "${COMMON[@]}" "${DEC[@]}" ${PROMPTS_DIR:+--prompts $PROMPTS_DIR/prompts_b$b.json} --b $b --prof-win $PROF_WIN --out $AD/bench/prof_b$b.json > $AD/bench_prof_b$b.log 2>&1 \
       || say "$NAME: profile B=$b failed: $(tail -1 $AD/bench_prof_b$b.log | cut -c1-200)"
     say "$NAME: profile B=$b -> $AD/dbench0/torch_prof"
   done

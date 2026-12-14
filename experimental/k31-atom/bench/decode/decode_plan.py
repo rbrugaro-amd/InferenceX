@@ -78,7 +78,7 @@ def parse_matrix(path: Path) -> list[dict]:
 
 def parse_env(field: str) -> tuple[dict, list[str], dict]:
     """(set, unset, directives) from "K=V K2= @connector=keep @mount=a:b:ro"."""
-    sets, unsets, directives = {}, [], {"mount": []}
+    sets, unsets, directives = {}, [], {"mount": [], "arg": []}
     if field in ("-", ""):
         return sets, unsets, directives
     for tok in field.split():
@@ -88,6 +88,8 @@ def parse_env(field: str) -> tuple[dict, list[str], dict]:
         if k.startswith("@"):
             if k == "@mount":
                 directives["mount"].append(v)
+            elif k == "@arg":  # @arg=--flag:value (value "" = a bare flag, "-" drops the flag)
+                directives["arg"].append(v)
             elif k == "@connector" and v in ("keep", "drop"):
                 directives["connector"] = v
             else:
@@ -134,6 +136,9 @@ def plan(a) -> None:
         argv = set_arg(argv, "--kv-transfer-config", None)
     argv = set_arg(argv, "--max-num-seqs", str(a.max_num_seqs))
     argv = set_arg(argv, "--max-num-batched-tokens", str(a.mnbt))
+    for spec in directives["arg"]:
+        flag, _, val = spec.partition(":")
+        argv = set_arg(argv, flag, None if val == "-" else val)
     graphs = json.loads(arg(argv, "--cudagraph-capture-sizes") or "[]")
     missing = [b for b in range(1, a.max_num_seqs + 1) if b not in graphs]
     if missing:
