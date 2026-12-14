@@ -1,0 +1,3 @@
+# ATOM v2 profile with single-stream decode graphs (ATOM_GRAPH_SIDE_STREAMS=0): ROCm 10's multi-stream graph-name bug
+# (rocm10-graph-relabel) scrambles kernel names in the default (2-stream) graphs; one stream keeps them right.
+atom_prof1s | image | ATOM_GRAPH_SIDE_STREAMS=0 ATOM_TORCH_PROFILER_DIR=/logs/torch_prof @mount=/mnt/m2m_nobackup/rbrugaro/infx_k31_v2/dprof/atom_prof1s:/logs/torch_prof | 12 18 | 12 18
