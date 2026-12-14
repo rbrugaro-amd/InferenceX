@@ -31,6 +31,7 @@ mapfile -t RARGV < <(jq_ "'\n'.join(p['router'])")
 docker run -d --name $CPREFIX-router --network host --ulimit nofile=1048576:1048576 $DATA_MOUNTS -v $RUN_DIR/router:/logs \
   --entrypoint bash $IMAGE -c "exec \"\$@\" > /logs/router.log 2>&1" router "${RARGV[@]}" >/dev/null
 for i in $(seq 60); do curl -s -m 5 localhost:$ROUTER_PORT/health >/dev/null 2>&1 && break; sleep 5; done
+curl -s -m 5 localhost:$ROUTER_PORT/health >/dev/null 2>&1 || { say "FATAL: router not healthy: $(tail -1 $RUN_DIR/router/router.log | cut -c1-200)"; exit 5; }
 say "router up"
 
 chat() { curl -s -m 600 localhost:$ROUTER_PORT/v1/chat/completions -H 'Content-Type: application/json' -H "X-Session-ID: smoke-$1" \
