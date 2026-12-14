@@ -36,7 +36,13 @@ PROFILE=$(python3 -c "import json;print(json.load(open('$PLAN'))['image_profile'
 
 PRE=":"
 if [ "$PROFILE" = nightly1204 ]; then
-  IMG=$IMG_NIGHTLY; MOUNTS="-v $ATOM_SRC_NIGHTLY/atom:/app/ATOM/atom:ro $MC5584_MOUNTS"
+  # DECODE_ATOM_SRC (optional file): an ATOM tree whose atom/ replaces ATOM_SRC_NIGHTLY's on decode nodes only, e.g.
+  # src/atom-k31-ring-pd-mono (K3 mono decode behind the Mooncake consumer under DCP). Prefill keeps ATOM_SRC_NIGHTLY.
+  # PREFILL_ATOM_SRC (optional file): the same for prefill nodes only, e.g. src/atom-k31-tp8-prefill-r2.
+  SRC=$ATOM_SRC_NIGHTLY
+  [ "$ROLE" = decode ] && [ -f $RUN_DIR/DECODE_ATOM_SRC ] && SRC=$(cat $RUN_DIR/DECODE_ATOM_SRC)
+  [ "$ROLE" = prefill ] && [ -f $RUN_DIR/PREFILL_ATOM_SRC ] && SRC=$(cat $RUN_DIR/PREFILL_ATOM_SRC)
+  IMG=$IMG_NIGHTLY; MOUNTS="-v $SRC/atom:/app/ATOM/atom:ro $MC5584_MOUNTS"
   PRE="python3 -c 'import atom, mooncake.engine; from mooncake.allocator import HipGemAllocator; print(atom.__file__, mooncake.engine.__file__, HipGemAllocator)'"
 elif [ "$PROFILE" != endpoints ] && [ "$PROFILE" != endpoints-dspark ]; then
   echo "serve.sh: unknown image profile $PROFILE"; exit 2
@@ -73,6 +79,33 @@ RINGSHIM_MODE=lib
 ENV
   # MegaMoEInternode's NIC rings and per-QP atomic buffer must live in pinned host memory for GPU-direct RDMA on these VFs.
   printf '%s\n' "${ARGV[@]}" | grep -qx mega && PRE="gcc -O2 -shared -fPIC -o /scratch/ringshim3.so $W/src/tools/ringshim3.c -ldl -lpthread && export LD_PRELOAD=/scratch/ringshim3.so"
+fi
+# nightly1204 only, both optional run-dir files (absent = unchanged behaviour):
+# NIGHTLY_GEMM: lines "<prefill|decode|all> <dir>"; each dir's mounts.env defines NIGHTLY_GEMM_MOUNTS (tuned aiter GEMM rows
+#   for this image, e.g. src/gemm-k31-tp8dcp8-prefill / -decode), mounted on the nodes of that role.
+# NIGHTLY_EXTRA_MOUNTS: extra docker arguments (e.g. "-v src:dst:ro"), one per line, added on every node.
+if [ "$PROFILE" = nightly1204 ]; then
+  if [ -f $RUN_DIR/NIGHTLY_GEMM ]; then
+    while read -r GR GD; do
+      if [ -n "$GD" ] && { [ "$GR" = all ] || [ "$GR" = "$ROLE" ]; }; then
+        NIGHTLY_GEMM_MOUNTS=""; source $GD/mounts.env; MOUNTS="$MOUNTS $NIGHTLY_GEMM_MOUNTS"
+      fi
+    done < $RUN_DIR/NIGHTLY_GEMM
+  fi
+  if [ -f $RUN_DIR/NIGHTLY_EXTRA_MOUNTS ]; then MOUNTS="$MOUNTS $(grep -v '^#' $RUN_DIR/NIGHTLY_EXTRA_MOUNTS | tr '\n' ' ')"; fi
+  # NIGHTLY_DECODE_MOUNTS: the same, decode nodes only (e.g. the amd_kernels checkout for ATOM_K3_AKR_MOE, R10).
+  if [ "$ROLE" = decode ] && [ -f $RUN_DIR/NIGHTLY_DECODE_MOUNTS ]; then
+    MOUNTS="$MOUNTS $(grep -v '^#' $RUN_DIR/NIGHTLY_DECODE_MOUNTS | tr '\n' ' ')"
+  fi
+  # NIGHTLY_AITER (optional): lines "<prefill|decode|all> <dir>"; each dir is an aiter overlay (driver/make_aiter_overlay.sh)
+  # whose mounts.env defines AITER_EXTRA_MOUNTS, e.g. src/aiter-qr-rs-ag. Check it first with check_overlay_base.sh.
+  if [ -f $RUN_DIR/NIGHTLY_AITER ]; then
+    while read -r AR AD; do
+      if [ -n "$AD" ] && { [ "$AR" = all ] || [ "$AR" = "$ROLE" ]; }; then
+        AITER_EXTRA_MOUNTS=""; source $AD/mounts.env; MOUNTS="$MOUNTS $AITER_EXTRA_MOUNTS"
+      fi
+    done < $RUN_DIR/NIGHTLY_AITER
+  fi
 fi
 
 NAME=$CPREFIX-$NODE

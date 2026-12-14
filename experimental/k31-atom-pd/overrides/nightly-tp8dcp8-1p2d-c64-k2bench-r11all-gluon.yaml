@@ -1,0 +1,57 @@
+# r11all-gluon = what runs/20261211T0742Z_dsa-srv-r11all and *_dsa-srv-r11all-gsm8k ran (all six flags, the SWA Gluon read included).
+# R11-all standalone bench (node 190): r10check (r3-fmoe flags: akr MoE chain, mono "0", long-row top-k) on the
+# r4-dsa decode tree (src/atom-k31-tp8-decode-r4-dsa) plus its DSA + drafter flags. notes/TP8_DCP8_DSA_DRAFTER_2026-12-11.md.
+# R10 pre-flight (standalone, node 177): the monooff-akr arm + R9 decode flags (MONO_DCP_PD_DECODE "0", the long-row
+# top-k split on the decode aiter overlay src/aiter-topk-longrow-ov). Launch: NIGHTLY_AITER="decode <overlay>" + the
+# amd_kernels NIGHTLY_EXTRA_MOUNTS, TREE=src/atom-k31-tp8-decode-r3-fmoe.
+# Fused latent-MoE chain arm (ATOM_K3_AKR_MOE, src/atom-k31-tp8-decode-r3-fmoe) of the mono-off realistic bench;
+# launch with NIGHTLY_EXTRA_MOUNTS="-v $W/ext/amd-kernels/amd_kernels:/opt/venv/lib/python3.12/site-packages/amd_kernels:ro".
+# Mono-OFF arm of nightly-tp8dcp8-1p2d-c64-k2bench.yaml (the realistic-routing decode bench): the decode's production path
+# at every B (vLLM's C=64 recipe leaves its mono kernels off; mono is being turned off for the next P/D runs). Baseline
+# for the fused latent-MoE chain port (notes/TP8_DCP8_FUSED_MOE_CHAIN_2026-12-11.md).
+# K2-bandwidth bench (notes/TP8_DCP8_MONO_K2_BANDWIDTH_2026-12-11.md): one standalone TP8/DCP8 decode (Mooncake
+# consumer built, no transfers) with R7's decode settings (r2c tree, mono to 80 rows, max-num-seqs 24) plus R8's graphs
+# for every B in 1..24, MNBT 8192 so it prefills its own 100-140K contexts, and the torch profiler dir for one-off
+# windows. R7's quant (no indexer wq_b exclude). Not for P/D runs. Driver: notes/tp8dcp8/k2bw/bench_server.sh.
+name_suffix: -nightly-tp8dcp8-1p2d-c64-k2bench-r11all-gluon
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null          # PP-stage split, no effect at TP8
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      HSA_USERPTR_FOR_PAGED_MEM: "0"         # GTT host tier (held the full hour in 0146Z)
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "72"       # was 96; 8 x (72 + 48) = 960 GB on NUMA 0
+      OFFLOAD_STATE_CPU_SIZE: "48"           # was 16 (499 entries ~ 300 s); 48 -> ~1.5K entries
+      OFFLOAD_STATE_SUPERSEDE: null          # "1" only if the supersede port is in the prefill tree
+      ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120" # ROCm/ATOM#4335
+      ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "4096"
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      # ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD: "1000000"   # only if D2 passed (row-shard off, INT4 quick-reduce)
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      ATOM_K3_MONO_DCP_PD_DECODE: "0"        # as R9
+      ATOM_K3_MONO_MAX_ROWS: null
+      ATOM_K3_AKR_MOE: "1"                   # r3-fmoe tree: the amd_kernels latent-MoE chain (needs the amd_kernels mount)
+      AITER_TOPK_DECODE_LONG_ROW_SPLIT: "1"  # R9: long-row DCP top-k split (needs the aiter-topk-longrow-ov overlay)
+      ATOM_K3_DSA_INDEXER_STREAM: "1"        # r4-dsa: DSA indexer exchange on the alt stream
+      ATOM_K3_DSA_FUSED_COMBINE: "1"         # r4-dsa: W_UV + DCP LSE combine + gate in one amd_kernels launch
+      ATOM_K3_DSPARK_FC_TP: "1"              # r4-dsa: draft context fc split over TP
+      ATOM_K3_DSPARK_CTX_KV_FUSED: "1"       # r4-dsa: draft context K/V write in one launch
+      ATOM_K3_DSPARK_SWA_GLUON: "1"          # r4-dsa: draft SWA read on aiter's Gluon attention
+      ATOM_K3_DSPARK_QK_FUSED: "1"           # r4-dsa: draft block-pass q/k norm + RoPE + K/V write in one launch
+      ATOM_TORCH_PROFILER_DIR: /logs/torch_prof  # POST /start_profile windows (bench DEC_PROF=1 only)
+    args:
+      gpu-memory-utilization: 0.90
+      max-num-batched-tokens: 8192
+      max-num-seqs: 24                       # R7/R8 decode
+      cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]'  # R8

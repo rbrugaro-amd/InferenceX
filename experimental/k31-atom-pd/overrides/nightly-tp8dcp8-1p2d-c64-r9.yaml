@@ -1,0 +1,100 @@
+# R9 = R7 with mono OFF on the decode + the long-row DCP top-k split + decode graphs for every size 1..24.
+#   ATOM_K3_MONO_DCP_PD_DECODE "0": production decode path. vLLM's C=64 recipe leaves its mono kernels off (they lose at
+#     32+ rows); standalone on 177 with real-text prompts, mono = production at B=16 (36.82 vs 36.72 ms), and mono steps
+#     holding a >=500K request run top-k / DCP merge / sparse MLA 2-5x slower (+7.1 ms vs +1.2 ms with mono off).
+#     notes/TP8_DCP8_DECODE_LONGROW_TOPK_2026-12-11.md, notes/VLLM_VS_ATOM_TRACE_COMPARE_2026-12-11.md.
+#   AITER_TOPK_DECODE_LONG_ROW_SPLIT "1": aiter overlay src/aiter-topk-longrow-ov on the decode (branch
+#     infx/aiter-topk-longrow 8cf76c697; #6329 part/merge body, multi-CTA long rows). Bit-identical top-k, GSM8K 0.9875 (mono on).
+#   R8's bf16 indexer wq_b is dropped (mono indexer is moot with mono off): decode quant config back to R7's.
+# Perf only (no gate). Launch: runs/r9_launch.sh.
+# R7 = R6 with decode max-num-seqs 24 (R5: decode KV peak 22-24%, slot waits 2-3 s mean at 16).
+# R5 = nightly-tp8dcp8-1p2d-c64-r4.yaml + the quantized / grouped row-tail gathers on the prefill
+# (notes/TP8_DCP8_ROWTAIL_GATHERS_2026-12-10.md; tree src/atom-k31-tp8-prefill-r5 = prefill-r4 f485b802c + 2 commits,
+# branch infx/k31-tp8dcp8-prefill-r5 on rbrugaro-amd/ATOM). All three are exact (bit-identical layer output, checked in
+# the server with ATOM_K3_ROW_TAIL_WIRE_CHECK on the real experts):
+#   ATOM_K3_ROW_TAIL_MOE_INPUT_FP8=1  MoE-input gather moves the shared gate_up's per-token FP8 input + scales (half the bytes)
+#   ATOM_K3_ROW_TAIL_ROUTED_WIRE=1    route + MXFP4-quantize the latent on the owner; gather top-k + fp4 + e8m0 scales
+#                                     (2,032 B a row) instead of logits + bf16 latent (8,960 B)
+#   ATOM_K3_ROW_TAIL_AG_GROUPED=1     the multi-tensor gathers (the two above, the LOCAL_ATTN_RES fp8 mix + scales) in one
+#                                     ca all_gatherv launch each
+# Launch: R2=1 ROWTAIL_AITER=1 PREFILL_ATOM_SRC=$PWD/src/atom-k31-tp8-prefill-r5
+#   DECODE_ATOM_SRC=$PWD/src/atom-k31-tp8-decode-r2b OVERRIDE=$PWD/overrides/nightly-tp8dcp8-1p2d-c64-r5.yaml
+#   bash driver/launch_tp8dcp8.sh
+# R4 = nightly-tp8dcp8-1p2d-c64-r3.yaml + the P/D finishing-step fixes on the prefill
+# (notes/TP8_DCP8_PD_FINISH_OVERHEAD_2026-12-10.md; tree src/atom-k31-tp8-prefill-r4 = prefill-r3 b3c7230e6 + pd-finish):
+#   ATOM_PD_PRODUCER_DEFER_OUTPUT=1     deferred output on the K3 (recurrent-state) producer, ROCm/ATOM #4289 + #4352
+#   ATOM_REPLAYSSM_HOST_PREFILL_PARK=1  no `nonzero` host sync in each prefill step's ReplaySSM metadata
+#   ATOM_KDA_HOST_CU_SEQLENS=1          no cu_seqlens read-back at the first KDA layer
+#   2-node 1P1D A/B (real AL, rowtail-comm base): long-context prefill 13.8K -> 14.9K tok/s (+8.3%), GSM8K 0.995; defer alone
+#   +6.0% at a saturated long load. NOT ATOM_PD_DEFER_SYNC_SCHEDULE (#4379: gives the gain back). Each handoff lands one
+#   prefill step later (~0.4-0.6 s TTFT at low load).
+# Launch: R2=1 ROWTAIL_AITER=1 PREFILL_ATOM_SRC=$PWD/src/atom-k31-tp8-prefill-r4
+#   DECODE_ATOM_SRC=$PWD/src/atom-k31-tp8-decode-r2b OVERRIDE=$PWD/overrides/nightly-tp8dcp8-1p2d-c64-r4.yaml
+#   bash driver/launch_tp8dcp8.sh
+# R3 = nightly-tp8dcp8-1p2d-c64-r2-int8rowtail.yaml + the prefill r3 tree's row-tail items (all validated on one node,
+# solo prefill 8K steps at 136K context, fly INT8 row tail):
+#   #8 ATOM_K3_ROW_TAIL_LOCAL_FRONT=1 + ATOM_K3_ROW_TAIL_FLY_AG_CA=1: 375.2 -> 356.7 ms (-4.9%), GSM8K 0.990
+#      (notes/TP8_DCP8_ROUTER_LOCAL_ROWS_2026-12-10.md)
+#   #9 ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES=1: -6.1%, GSM8K 0.985/0.990 (notes/TP8_DCP8_ATTNRES_LOCAL_ROWS_2026-12-10.md)
+#   + ATOM_STEP_PROFILE=1 ([STEP-PROF]/[FWD-PROF]/[PD-SEND-PROF] lines, P/D finishing-step diagnosis; commit 6a873257f).
+# The combination is unit-tested (bit for bit on CPU fakes) but has no combined server A/B yet:
+# notes/tp8dcp8/prefill_r3/unit_tests.sh, then a solo A/B before the 3-node run.
+# Launch: R2=1 ROWTAIL_AITER=1 PREFILL_ATOM_SRC=$PWD/src/atom-k31-tp8-prefill-r3
+#   DECODE_ATOM_SRC=$PWD/src/atom-k31-tp8-decode-r2b OVERRIDE=$PWD/overrides/nightly-tp8dcp8-1p2d-c64-r3.yaml
+#   bash driver/launch_tp8dcp8.sh
+# R2 + validated single-node pieces (notes/TP8_DCP8_KERNEL_WORK_PLAN_2026-12-10.md "Validation results"): prefill MoE
+# row-tail reduce-scatters in fly INT8 (-7.3% per 8K step, GSM8K 0.9925; overlap off). Launch with ROWTAIL_AITER=1
+# PREFILL_ATOM_SRC=src/atom-k31-tp8-rowtail-comm DECODE_ATOM_SRC=src/atom-k31-tp8-decode-r2b (mono on, -5..-15% step).
+# R2: 1P TP8/DCP8 + 2D TP8/DCP8 (vLLM layout), C=64. notes/TP8_DCP8_KERNEL_WORK_PLAN_2026-12-10.md section 3.
+# Prefill tree src/atom-k31-tp8-prefill-r2 (2316b3a7a + #4335 + #4258 + #4061 [+ #4324] + stream priority [+ supersede]);
+# decode tree src/atom-k31-tp8-decode-r2 (mono 7f5d7675e + #3622 + #3628 + #4226).
+# Trees and TP8 GEMM tables come from the launcher: R2=1 driver/launch_tp8dcp8.sh (PREFILL_ATOM_SRC, DECODE_ATOM_SRC,
+# TP8_GEMM=1). As built (2026-12-10): #4324 not taken; #4323 (pinned-upload numpy fill) taken; supersede ported but off
+# here (OFFLOAD_STATE_SUPERSEDE null; -r2-supersede.yaml turns it on).
+name_suffix: -nightly-tp8dcp8-1p2d-c64-r9
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_K3_ROW_TAIL_COMM: "fly"
+      ATOM_K3_ROW_TAIL_FLY_LEVEL: "int8"
+      ATOM_K3_ROW_TAIL_FLY_AG_CA: "1"          # exact row-tail gathers on ca's IPC gather (#8 branch)
+      ATOM_K3_ROW_TAIL_LOCAL_FRONT: "1"        # #8: router gate + latent down on local rows
+      ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES: "1"     # #9: next layer's AttnRes mix on local rows
+      ATOM_STEP_PROFILE: "1"                   # step-prof 6a873257f (stacked in r3)
+      ATOM_PD_PRODUCER_DEFER_OUTPUT: "1"       # r4: deferred producer output (#4289 + #4352 port)
+      ATOM_REPLAYSSM_HOST_PREFILL_PARK: "1"    # r4: no nonzero sync in prefill ReplaySSM metadata
+      ATOM_KDA_HOST_CU_SEQLENS: "1"            # r4: no cu_seqlens read-back at the first KDA layer
+      ATOM_K3_ROW_TAIL_MOE_INPUT_FP8: "1"      # r5: FP8 MoE-input gather (exact)
+      ATOM_K3_ROW_TAIL_ROUTED_WIRE: "1"        # r5: owner-routed MXFP4 wire instead of logits + bf16 latent (exact)
+      ATOM_K3_ROW_TAIL_AG_GROUPED: "1"         # r5: multi-tensor gathers in one ca all_gatherv launch
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null          # PP-stage split, no effect at TP8
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      HSA_USERPTR_FOR_PAGED_MEM: "0"         # GTT host tier (held the full hour in 0146Z)
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "72"       # was 96; 8 x (72 + 48) = 960 GB on NUMA 0
+      OFFLOAD_STATE_CPU_SIZE: "48"           # was 16 (499 entries ~ 300 s); 48 -> ~1.5K entries
+      OFFLOAD_STATE_SUPERSEDE: null          # "1" only if the supersede port is in the prefill tree
+      ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120" # ROCm/ATOM#4335
+      ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "4096"
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      # ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD: "1000000"   # only if D2 passed (row-shard off, INT4 quick-reduce)
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      ATOM_K3_MONO_DCP_PD_DECODE: "0"        # R9: production decode path (no Kimi-K3 mono)
+      AITER_TOPK_DECODE_LONG_ROW_SPLIT: "1"  # R9: long-row DCP top-k split (decode aiter overlay)
+      # one mid-hour torch-profiler window on decode0 (POST /start_profile), to split P/D vs standalone step time
+      ATOM_TORCH_PROFILER_DIR: /logs/torch_prof
+    args:
+      gpu-memory-utilization: 0.90
+      # R5 decodes peaked at 22-24% KV with 2-3 s mean slot waits at 16: raise the slot cap (our recipe, not vLLM's)
+      max-num-seqs: 24
+      cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]'

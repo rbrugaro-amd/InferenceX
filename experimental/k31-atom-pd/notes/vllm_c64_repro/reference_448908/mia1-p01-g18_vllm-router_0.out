@@ -1,0 +1,38 @@
+pyxis: importing docker image: registry-1.docker.io#vllm/vllm-openai-rocm:sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
+pyxis: imported docker image: registry-1.docker.io#vllm/vllm-openai-rocm:sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
+Running setup script: /configs/raise-memlock-soft-limit.sh (fallback /configs/patches/raise-memlock-soft-limit.sh)
+RLIMIT_MEMLOCK of pid 252167: soft 8388608 -> -1
+Both --prefill-policy and --decode-policy are specified. The main --policy flag will be ignored for PD mode.
+DEBUG: Server startup function called
+DEBUG: Initializing logging
+DEBUG: Logging initialized
+DEBUG: Initializing Prometheus metrics
+DEBUG: Prometheus metrics initialized
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1025:[0m Starting router on 0.0.0.0:8000 | mode: VllmPrefillDecode { prefill_urls: [], decode_urls: [], prefill_policy: Some(KvAware { router_temperature: 0.0, kv_penalty_host: 0.8, kv_penalty_external: 0.6, kv_penalty_disk: 0.3, static_kv_event_sources: {} }), decode_policy: Some(KvAware { router_temperature: 0.0, kv_penalty_host: 0.8, kv_penalty_external: 0.6, kv_penalty_disk: 0.3, static_kv_event_sources: {} }), discovery_address: Some("0.0.0.0:36367") } | policy: KvAware { router_temperature: 0.0, kv_penalty_host: 0.8, kv_penalty_external: 0.6, kv_penalty_disk: 0.3, static_kv_event_sources: {} } | kv_connector: MoriIO | max_payload: 512MB
+DEBUG: Creating HTTP client
+DEBUG: HTTP client created
+DEBUG: Creating AppContext
+DEBUG: AppContext created
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1129:[0m Single router mode (enable_igw=false)
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::factory[0m[2m:[0m [2msrc/routers/factory.rs[0m[2m:[0m[2m29:[0m Creating VllmPDRouter with prefill_urls: [], decode_urls: [], discovery: Some("0.0.0.0:36367")
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::factory[0m[2m:[0m [2msrc/routers/factory.rs[0m[2m:[0m[2m88:[0m Creating VllmPDRouter with service discovery at: Some("0.0.0.0:36367")
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_pd_router[0m[2m:[0m [2msrc/routers/http/vllm_pd_router.rs[0m[2m:[0m[2m2460:[0m VllmPDRouter::new called in discovery mode with address: 0.0.0.0:36367
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_pd_router[0m[2m:[0m [2msrc/routers/http/vllm_pd_router.rs[0m[2m:[0m[2m2471:[0m Starting vLLM service discovery on 0.0.0.0:36367
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_service_discovery[0m[2m:[0m [2msrc/routers/http/vllm_service_discovery.rs[0m[2m:[0m[2m175:[0m Starting vLLM service discovery listener on 0.0.0.0:36367
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_pd_router[0m[2m:[0m [2msrc/routers/http/vllm_pd_router.rs[0m[2m:[0m[2m2477:[0m VllmPDRouter created successfully with pure service discovery, kv_connector=MoriIO
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::factory[0m[2m:[0m [2msrc/routers/factory.rs[0m[2m:[0m[2m108:[0m VllmPDRouter instance created successfully
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1141:[0m Started health checker for workers with 60s interval
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1156:[0m Started request queue with size: 100, timeout: 60s
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1192:[0m Router ready | workers: []
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::middleware[0m[2m:[0m [2msrc/middleware.rs[0m[2m:[0m[2m421:[0m Starting concurrency queue processor
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1270:[0m Starting server on 0.0.0.0:8000
+[2m2026-12-03 16:50:04[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_service_discovery[0m[2m:[0m [2msrc/routers/http/vllm_service_discovery.rs[0m[2m:[0m[2m198:[0m ZMQ service discovery bound to tcp://0.0.0.0:36367
+[2m2026-12-03 16:58:32[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_service_discovery[0m[2m:[0m [2msrc/routers/http/vllm_service_discovery.rs[0m[2m:[0m[2m284:[0m MoRI-IO transfer mode set to Write
+[2m2026-12-03 16:58:32[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_service_discovery[0m[2m:[0m [2msrc/routers/http/vllm_service_discovery.rs[0m[2m:[0m[2m315:[0m 🔵Add Decode [HTTP:10.24.112.125:6100, ZMQ:host:10.24.112.125,handshake:26016,notify:27016]
+[2m2026-12-03 16:58:32[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_service_discovery[0m[2m:[0m [2msrc/routers/http/vllm_service_discovery.rs[0m[2m:[0m[2m315:[0m 🔵Add Decode [HTTP:10.24.112.110:6100, ZMQ:host:10.24.112.110,handshake:26008,notify:27008]
+[2m2026-12-03 17:00:50[0m [32m INFO[0m [2mvllm_router_rs::routers::http::vllm_service_discovery[0m[2m:[0m [2msrc/routers/http/vllm_service_discovery.rs[0m[2m:[0m[2m298:[0m 🔵Add Prefill [HTTP:10.24.112.109:6100, ZMQ:host:10.24.112.109,handshake:26000,notify:27000]
+[2026-12-03T18:21:32.556] error: *** STEP 55945.16 ON mia1-p01-g18 CANCELLED AT 2026-12-03T18:21:32 DUE to SIGNAL Terminated ***
+[2m2026-12-03 18:21:32[0m [32m INFO[0m [2mvllm_router_rs::server[0m[2m:[0m [2msrc/server.rs[0m[2m:[0m[2m1319:[0m Received terminate signal, starting graceful shutdown
+[2m2026-12-03 18:21:32[0m [32m INFO[0m [2mvllm_router_rs::kv_index::discovery[0m[2m:[0m [2msrc/kv_index/discovery.rs[0m[2m:[0m[2m575:[0m kv_index supervisor shut down
+[2m2026-12-03 18:21:32[0m [32m INFO[0m [2mvllm_router_rs::kv_index::discovery[0m[2m:[0m [2msrc/kv_index/discovery.rs[0m[2m:[0m[2m575:[0m kv_index supervisor shut down
+[2m2026-12-03 18:21:32[0m [33m WARN[0m [2mvllm_router_rs::middleware[0m[2m:[0m [2msrc/middleware.rs[0m[2m:[0m[2m461:[0m Concurrency queue processor shutting down

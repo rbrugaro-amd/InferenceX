@@ -1,0 +1,43 @@
+# Long-row DCP decode top-k A/B (notes/TP8_DCP8_DECODE_LONGROW_TOPK_2026-12-11.md), arm on, tuning (8K-key parts): the rowcap80 D3 bench override
+# (standalone decode, mono to 80 rows) plus max-num-seqs 24 with graphs 1..16, so B <= 16 replays a graph and B = 17
+# runs eager (the ATOM_DCP_TOPK_DUMP hook fires only in eager steps). Arms differ only in AITER_TOPK_DECODE_LONG_ROW_SPLIT.
+# Needs the aiter overlay src/aiter-topk-longrow-ov on the decode (NIGHTLY_AITER) and tree src/atom-k31-tp8-decode-r2d-topk.
+# Not for P/D runs.
+name_suffix: -nightly-tp8dcp8-d3bench-rowcap80-longrow-on-e8192
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null          # PP-stage split, no effect at TP8
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      HSA_USERPTR_FOR_PAGED_MEM: "0"         # GTT host tier (held the full hour in 0146Z)
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "72"       # was 96; 8 x (72 + 48) = 960 GB on NUMA 0
+      OFFLOAD_STATE_CPU_SIZE: "48"           # was 16 (499 entries ~ 300 s); 48 -> ~1.5K entries
+      OFFLOAD_STATE_SUPERSEDE: null          # "1" only if the supersede port is in the prefill tree
+      ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120" # ROCm/ATOM#4335
+      ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "4096"
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      # ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD: "1000000"   # only if D2 passed (row-shard off, INT4 quick-reduce)
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      ATOM_K3_MONO_DCP_PD_DECODE: "1"        # only if D3 passed; else null and DECODE_ATOM_SRC unset
+      ATOM_K3_MONO_MAX_ROWS: "80"            # mono up to 16 x 5-token verifies (r2c tree)
+      ATOM_DCP_TOPK_DUMP: /logs/topk_dump     # debug hook (eager steps only)
+      ATOM_TORCH_PROFILER_DIR: /logs/torch_prof   # only on POST /start_profile (longmix_bench MIX_PROF=1)
+      AITER_TOPK_DECODE_LONG_ROW_SPLIT: "1"
+      AITER_TOPK_DECODE_LONG_ROW_SPLIT_PART_ELEMENTS: "8192"   # tuning arm: parts of ~8K keys
+      AITER_TOPK_DECODE_LONG_ROW_SPLIT_MAX_PARTS: "16"
+    args:
+      gpu-memory-utilization: 0.90
+      max-num-batched-tokens: 8192
+      max-num-seqs: 24
+      cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]'

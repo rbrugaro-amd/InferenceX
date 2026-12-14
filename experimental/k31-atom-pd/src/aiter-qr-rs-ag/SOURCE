@@ -1,0 +1,28 @@
+aiter overlay for the TP8/DCP8 row-tail collectives microbench (plan item #3, validation D1).
+notes/TP8_DCP8_KERNEL_WORK_PLAN_2026-12-10.md, group (B) "aiter overlay src/aiter-qr-rs-ag".
+
+Image aiter: b1bf2baa8 (rocm/atom-dev:nightly_202612041506, image profile nightly1204; aiter at /app/aiter-test).
+Branch: rbrugaro-amd/aiter infx/aiter-qr-rs-ag-b1bf2baa (39f2e1a6), built in a /tmp partial clone because the
+workspace clone (aiter/) cannot fetch ("pack has N unresolved deltas"):
+  5dcad4e2 + b72405c8  ROCm/aiter#8968 (pei.zhang, open): QuickReduce reduce-scatter, 8 ranks (gfx950) + ragged input.
+                       Cherry-picks, clean: the PR's base (18c13ef2, 11-30) is an ancestor of b1bf2baa8 and its files
+                       are unchanged in between.
+  39f2e1a6             ROCm/aiter#9522 (Ville Pietila, open, head c1cb4b56) squashed: Lamport quick RS/AG (FlyDSL) and
+                       the Lamport two-stage all-reduce branch it is stacked on. Net diff over its main base eff01283,
+                       textually clean on b1bf2baa8 + #8968; imports resolve. Main's #9196 / #9260 hunks in five of the
+                       same files are NOT included (files = image + PR).
+Files: aiter/ and csrc/ files of the branch (mounted, BASE_MD5 = image copies, "new" = absent in the image);
+op_tests/ copies (not mounted); patches/ = git format-patch b1bf2baa8..39f2e1a6. Built with driver/make_aiter_overlay.sh.
+
+Caveats (all unverified on GPU):
+- #8968's qr_reduce_scatter is the QuickReduce INT4 codec (its test allows 0.3 relative L2 error per 64-element
+  block, measured <= 0.17); it is NOT bf16-exact. The bf16-exact option is #9522's FlyQuickRsAg level FP.
+- csrc/kernels/quick_reduce_scatter.cu only takes effect after module_quick_reduce_scatter is rebuilt in the
+  container: remove /app/aiter-test/aiter/jit/module_quick_reduce_scatter.so (container-local) before the first call
+  (the D1 script does this). Without the rebuild, the new Python would call the image's 4-rank-only module.
+- #9522 also changes the stock quick all-reduce (policy, ladders, mesh/ring/hier kernels, communicator_cuda.py,
+  custom_all_reduce.py, parallel_state.py). Mounting this overlay on a serving node changes its all-reduce. Use it for
+  the microbench only until the ATOM wiring (#3) exists; src/aiter-qr-rs holds #8968 alone (2 files).
+- Run op_tests from a copy under /app/aiter-test/op_tests (their sys.path puts the repo root first, and this dir's
+  partial aiter/ must not shadow the image's package).
+Check on a node: bash driver/check_overlay_base.sh infx-k31-atom-nightly:20261204 src/aiter-qr-rs-ag

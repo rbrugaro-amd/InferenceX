@@ -1,0 +1,1903 @@
+[
+  {
+    "sha": "cef82729f10b2aa89c7b5bca9a935b9f409904f4",
+    "node_id": "C_kwDOVKF3bdoAKGNlZjgyNzI5ZjEwYjJhYTg5YzdiNWJjYTlhOTM1YjlmNDA5OTA0ZjQ",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-10-18T17:08:54Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:27Z"
+      },
+      "message": "Run the model runner on a High-priority stream\n\nHIP builds Normal-priority parallel streams for every instantiated graph and\nbinds each to the least-used of GPU_MAX_HW_QUEUES hardware queues, so the\nbinding rotates from one graph to the next. When it lands on the launch\nstream's queue the graph's side branch runs in order behind the main branch.\nFor Kimi-K3 the side branch is the shared expert: with GPU_MAX_HW_QUEUES=2\nevery even captured batch size, 32 included, ran it after the routed MoE.\n\nHIP pools hardware queues per priority, so a High-priority launch stream can\nnever share a queue with a graph's parallel streams. Only the stream a graph\nis replayed from matters, not the one it was captured on, so making it the\nrunner thread's current stream covers FULL, PIECEWISE, draft and TBO graphs.\n\nATOM_HIGH_PRIORITY_COMPUTE_STREAM=1 enables it; off by default.\n\nThis replaces the ATOM_GRAPH_QUEUE_PAD idle-stream padding of the previous\nrevision. Padding worked through a tie-break in HIP's least-used-queue\nchoice rather than by construction, covered only the manual FULL capture\npath, and leaked a raw HIP stream per capture size. Queue pooling by\npriority gives the same separation structurally, with no streams to own.\n\nMeasured on MI355X, ROCm 7.2.4:\n\n  - Standalone 16-graph dual-stream bench, captured on a Normal stream:\n    serialized graphs drop from 7/16 to 0/16 at GPU_MAX_HW_QUEUES=2 and\n    from 4/16 to 0/16 at 4.\n  - Overlap of a graph's own side branch under GEMM contention is within\n    1% of a Normal launch stream that does not collide, at every size\n    tried, so the priority does not cost anything where it already worked.\n  - A High-priority launch stream never delayed independent Normal-stream\n    work. Where the two collided on one queue at GPU_MAX_HW_QUEUES=2, the\n    separate priority pool is what let them run concurrently.\n  - Kimi-K3 8x MI355X, C32 128k/1k decode trace: all 8556 shared-expert\n    branches at bs32 start before the main branch ends (p50 -10.0 us);\n    without it none of them did. The bs32 decode step goes 62.7 -> 58.1 ms.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "8863650359e2ed31b8e1615e16732abd2e48b411",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/8863650359e2ed31b8e1615e16732abd2e48b411"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/cef82729f10b2aa89c7b5bca9a935b9f409904f4",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/cef82729f10b2aa89c7b5bca9a935b9f409904f4",
+    "html_url": "https://github.com/ROCm/ATOM/commit/cef82729f10b2aa89c7b5bca9a935b9f409904f4",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/cef82729f10b2aa89c7b5bca9a935b9f409904f4/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6",
+        "html_url": "https://github.com/ROCm/ATOM/commit/3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6"
+      }
+    ]
+  },
+  {
+    "sha": "3e195d6579dce28f09a895a7bc07dbde206f3383",
+    "node_id": "C_kwDOVKF3bdoAKDNlMTk1ZDY1NzlkY2UyOGYwOWE4OTVhN2JjMDdkYmRlMjA2ZjMzODM",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-10-21T20:06:04Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Skip the High-priority compute stream when TBO is enabled",
+      "tree": {
+        "sha": "40a4fa32a0e4292e004440951bb578753740629b",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/40a4fa32a0e4292e004440951bb578753740629b"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/3e195d6579dce28f09a895a7bc07dbde206f3383",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/3e195d6579dce28f09a895a7bc07dbde206f3383",
+    "html_url": "https://github.com/ROCm/ATOM/commit/3e195d6579dce28f09a895a7bc07dbde206f3383",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/3e195d6579dce28f09a895a7bc07dbde206f3383/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "cef82729f10b2aa89c7b5bca9a935b9f409904f4",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/cef82729f10b2aa89c7b5bca9a935b9f409904f4",
+        "html_url": "https://github.com/ROCm/ATOM/commit/cef82729f10b2aa89c7b5bca9a935b9f409904f4"
+      }
+    ]
+  },
+  {
+    "sha": "072a4abdb2638e291083ca6380fa9778417bcb40",
+    "node_id": "C_kwDOVKF3bdoAKDA3MmE0YWJkYjI2MzhlMjkxMDgzY2E2MzgwZmE5Nzc4NDE3YmNiNDA",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-10-23T01:47:13Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Order the staged slot gather against the forward's stream\n\nThe High-priority compute stream is per thread, so a KV-transfer send\nworker no longer shares a stream with the forward and cannot rely on\nimplicit ordering. _execute_block_slot_transfer now takes the prefill's\nkv_cache_ready_event and gathers on _send_worker_stream() after waiting\non it, as the staged index and MLA paths do. record_kv_cache_ready was\nreturning early for backends that stage only slots, which would have\nleft that event None on exactly this path.\n\nAlso from review: one helper builds every stream the runner computes on,\nso the decode pool cannot drift from _enter_compute_stream in priority\nor device; the docstring and the env-var doc say the switch is per\nthread; and the decision moved to atom/model_engine/compute_stream.py so\nits branches can be covered without a GPU, which importing ModelRunner\nrules out (aiter resolves the chip architecture at import).\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "2d906bf243710039aaf9a53f878ca81434b42fcf",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/2d906bf243710039aaf9a53f878ca81434b42fcf"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/072a4abdb2638e291083ca6380fa9778417bcb40",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/072a4abdb2638e291083ca6380fa9778417bcb40",
+    "html_url": "https://github.com/ROCm/ATOM/commit/072a4abdb2638e291083ca6380fa9778417bcb40",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/072a4abdb2638e291083ca6380fa9778417bcb40/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "3e195d6579dce28f09a895a7bc07dbde206f3383",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/3e195d6579dce28f09a895a7bc07dbde206f3383",
+        "html_url": "https://github.com/ROCm/ATOM/commit/3e195d6579dce28f09a895a7bc07dbde206f3383"
+      }
+    ]
+  },
+  {
+    "sha": "e5c71964c9ee24e728cf83c5d68d7dc66b1ed815",
+    "node_id": "C_kwDOVKF3bdoAKGU1YzcxOTY0YzllZTI0ZTcyOGNmODNjNWQ2OGQ3ZGM2NmIxZWQ4MTU",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-13T00:26:26Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Hand the chunked final-state transfer its prefill ready event\n\nThe chunked path sends mutable recurrent/SWA state once, after the final\nforward, and never passed an event. With a gather_slot backend and a\nconsumer staging address that reached the new RuntimeError and failed every\nchunked P/D transfer that stages state, with the flag off as well. The call\nnow looks the event up by the producer's own request id, the key\nrecord_kv_cache_ready and get_finished use, and the parameter lost its\ndefault so the next caller cannot leave it out silently.\n\nThe slot was also acquired before that check, and released only past the\nraise. SlotPool.acquire has no timeout, so the pool would never fill again\nand the send workers would wait on it for good. The check now runs before\nthe acquire, and a try/finally releases the slot however the transfer\nleaves: gather failure, a raise from the RDMA path, or success.\n\nEvery existing test set _gather_slot to None, which is why the first of\nthese reached CI. Covered now, on CPU: the chunked final-state call with a\ngather staged, which fails without the first fix and strands the slot\nwithout the second; the non-chunked path handing the gather its event; and\nthe slot-only branch of record_kv_cache_ready, the one V4/V4.1 compressor\nstate takes.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "3112c2881d564c0d38416c6129e007a233a0333e",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/3112c2881d564c0d38416c6129e007a233a0333e"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/e5c71964c9ee24e728cf83c5d68d7dc66b1ed815",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/e5c71964c9ee24e728cf83c5d68d7dc66b1ed815",
+    "html_url": "https://github.com/ROCm/ATOM/commit/e5c71964c9ee24e728cf83c5d68d7dc66b1ed815",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/e5c71964c9ee24e728cf83c5d68d7dc66b1ed815/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "072a4abdb2638e291083ca6380fa9778417bcb40",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/072a4abdb2638e291083ca6380fa9778417bcb40",
+        "html_url": "https://github.com/ROCm/ATOM/commit/072a4abdb2638e291083ca6380fa9778417bcb40"
+      }
+    ]
+  },
+  {
+    "sha": "256d93557bfd10afb653cf460c99b656036de561",
+    "node_id": "C_kwDOVKF3bdoAKDI1NmQ5MzU1N2JmZDEwYWZiNjUzY2Y0NjBjOTliNjU2MDM2ZGU1NjE",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-13T00:26:33Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Follow the runner's compute priority in the RapidServe prefill pool\n\nThe decode pool's full-CU fallback moved to the compute priority, but the\nprefill one stayed a plain Normal stream, so the flag never reached\nRapidServe prefill and decode outranked it. One builder makes the fallback\nfor both pools.\n\n_new_compute_priority_stream's docstring claimed every stream the runner\ncomputes on, which the prefill pool disproved and the CU-masked streams\nnever did: those come from _stream_with_cu_mask and stay Normal, which is\nsound because HIP pools masked queues in queueWithCUMaskPool_ and they\ncannot share a queue with a graph's parallel streams either.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "2c905d1fae24de5240100221423a5f68d18d918b",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/2c905d1fae24de5240100221423a5f68d18d918b"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/256d93557bfd10afb653cf460c99b656036de561",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/256d93557bfd10afb653cf460c99b656036de561",
+    "html_url": "https://github.com/ROCm/ATOM/commit/256d93557bfd10afb653cf460c99b656036de561",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/256d93557bfd10afb653cf460c99b656036de561/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "e5c71964c9ee24e728cf83c5d68d7dc66b1ed815",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/e5c71964c9ee24e728cf83c5d68d7dc66b1ed815",
+        "html_url": "https://github.com/ROCm/ATOM/commit/e5c71964c9ee24e728cf83c5d68d7dc66b1ed815"
+      }
+    ]
+  },
+  {
+    "sha": "0925a16ee8a4821a611b360cb500dd92ddb6d90c",
+    "node_id": "C_kwDOVKF3bdoAKDA5MjVhMTZlZThhNDgyMWE2MTFiMzYwY2I1MDBkZDkyZGRiNmQ5MGM",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-13T21:58:55Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Update the remaining _execute_block_slot_transfer callers\n\nTwo test files added on main after this branch forked call\n_execute_block_slot_transfer positionally and broke once\nkv_cache_ready_event became required.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "c15a3216ef9cf1084180b210798bdac8a6cc01a3",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/c15a3216ef9cf1084180b210798bdac8a6cc01a3"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/0925a16ee8a4821a611b360cb500dd92ddb6d90c",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/0925a16ee8a4821a611b360cb500dd92ddb6d90c",
+    "html_url": "https://github.com/ROCm/ATOM/commit/0925a16ee8a4821a611b360cb500dd92ddb6d90c",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/0925a16ee8a4821a611b360cb500dd92ddb6d90c/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "256d93557bfd10afb653cf460c99b656036de561",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/256d93557bfd10afb653cf460c99b656036de561",
+        "html_url": "https://github.com/ROCm/ATOM/commit/256d93557bfd10afb653cf460c99b656036de561"
+      }
+    ]
+  },
+  {
+    "sha": "5681b1f31fb74757c8504c623761b6916b5dbc9f",
+    "node_id": "C_kwDOVKF3bdoAKDU2ODFiMWYzMWZiNzQ3NTdjODUwNGM2MjM3NjFiNjkxNmI1ZGJjOWY",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-13T21:59:00Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Wait for the landed state scatter before the request is done receiving\n\nThe notify listener scatters a staging slot into the compute slot with an\nasync copy on its own thread's stream. Decode no longer shares that stream\nonce the runner computes on a High-priority one, so the request could reach\ndone_recving while the scatter was still in flight, and the next RDMA write\ncould land on a staging row the scatter was still reading.\n\nAlso covers the failure arm of the producer-side staged gather, where a raise\nfrom the gather or the RDMA write has to return the slot or SlotPool.acquire's\nlack of a timeout parks every later send worker for good.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "17dc7ba307e607873f278399f785fa03dfd872dc",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/17dc7ba307e607873f278399f785fa03dfd872dc"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/5681b1f31fb74757c8504c623761b6916b5dbc9f",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/5681b1f31fb74757c8504c623761b6916b5dbc9f",
+    "html_url": "https://github.com/ROCm/ATOM/commit/5681b1f31fb74757c8504c623761b6916b5dbc9f",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/5681b1f31fb74757c8504c623761b6916b5dbc9f/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "0925a16ee8a4821a611b360cb500dd92ddb6d90c",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/0925a16ee8a4821a611b360cb500dd92ddb6d90c",
+        "html_url": "https://github.com/ROCm/ATOM/commit/0925a16ee8a4821a611b360cb500dd92ddb6d90c"
+      }
+    ]
+  },
+  {
+    "sha": "e9640649c787cd1c5d5c52751d05d86fc7b7f8dc",
+    "node_id": "C_kwDOVKF3bdoAKGU5NjQwNjQ5Yzc4N2NkMWM1ZDVjNTI3NTFkMDVkODZmYzdiN2Y4ZGM",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-13T21:59:18Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Run the compute stream priority tests without a GPU\n\nThe stream builders were only exercised behind a CUDA-build gate, so the\ncoverage valarLip asked for never ran in CI. The tests now compile the five\nbuilders out of module source against a fake torch.cuda, which checks the\ndevice and priority each one asks for -- including that the RapidServe\nprefill and decode pools agree -- on CPU.\n\nAlso drops a stale comment about postprocess always running on the default\nstream, and moves the ATOM_HIGH_PRIORITY_COMPUTE_STREAM details out of its\ntable row into a section below the table.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "564a637e07d56550a6638a4969412ec9da9355ed",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/564a637e07d56550a6638a4969412ec9da9355ed"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/e9640649c787cd1c5d5c52751d05d86fc7b7f8dc",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/e9640649c787cd1c5d5c52751d05d86fc7b7f8dc",
+    "html_url": "https://github.com/ROCm/ATOM/commit/e9640649c787cd1c5d5c52751d05d86fc7b7f8dc",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/e9640649c787cd1c5d5c52751d05d86fc7b7f8dc/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "5681b1f31fb74757c8504c623761b6916b5dbc9f",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/5681b1f31fb74757c8504c623761b6916b5dbc9f",
+        "html_url": "https://github.com/ROCm/ATOM/commit/5681b1f31fb74757c8504c623761b6916b5dbc9f"
+      }
+    ]
+  },
+  {
+    "sha": "19a918ab1ef50a49670cb185ff525721a73fb2c7",
+    "node_id": "C_kwDOVKF3bdoAKDE5YTkxOGFiMWVmNTBhNDk2NzBjYjE4NWZmNTI1NzIxYTczZmIyYzc",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-16T17:19:04Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Synchronize the staging stream even when the gather raises\n\ngather_slot copies arena by arena, so a raise partway through leaves the\nearlier copies in flight. The slot went back to the pool anyway, letting the\nnext send worker take a row that was still being written. Guard it with the\ntry/finally the two sibling gathers already use.\n\nAlso fixes the forward header's claim that postprocess stays on the default\nstream, which contradicted the corrected comment below it.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "a2c628bbadfc91f1b18ce735179f39c73f7e9e0a",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/a2c628bbadfc91f1b18ce735179f39c73f7e9e0a"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/19a918ab1ef50a49670cb185ff525721a73fb2c7",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/19a918ab1ef50a49670cb185ff525721a73fb2c7",
+    "html_url": "https://github.com/ROCm/ATOM/commit/19a918ab1ef50a49670cb185ff525721a73fb2c7",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/19a918ab1ef50a49670cb185ff525721a73fb2c7/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "e9640649c787cd1c5d5c52751d05d86fc7b7f8dc",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/e9640649c787cd1c5d5c52751d05d86fc7b7f8dc",
+        "html_url": "https://github.com/ROCm/ATOM/commit/e9640649c787cd1c5d5c52751d05d86fc7b7f8dc"
+      }
+    ]
+  },
+  {
+    "sha": "e7c9bbce2f6b235a74678ddc617506c79dc2e990",
+    "node_id": "C_kwDOVKF3bdoAKGU3YzliYmNlMmY2YjIzNWE3NDY3OGRkYzYxNzUwNmM3OWRjMmU5OTA",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-16T17:21:59Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Move the compute stream builders next to the flag they read\n\nThe builders need only torch and the flag, so they do not have to sit on the\nrunner, which a CPU test cannot import because aiter resolves the chip\narchitecture through rocminfo on the way in. The flag tests now import them\ninstead of compiling them out of the module source; only the RapidServe pool\nbuilders, which are genuinely runner methods, are still extracted.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "e167a89da8fdc9511047ef8c8682ddc1c5bf4798",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/e167a89da8fdc9511047ef8c8682ddc1c5bf4798"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/e7c9bbce2f6b235a74678ddc617506c79dc2e990",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/e7c9bbce2f6b235a74678ddc617506c79dc2e990",
+    "html_url": "https://github.com/ROCm/ATOM/commit/e7c9bbce2f6b235a74678ddc617506c79dc2e990",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/e7c9bbce2f6b235a74678ddc617506c79dc2e990/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "19a918ab1ef50a49670cb185ff525721a73fb2c7",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/19a918ab1ef50a49670cb185ff525721a73fb2c7",
+        "html_url": "https://github.com/ROCm/ATOM/commit/19a918ab1ef50a49670cb185ff525721a73fb2c7"
+      }
+    ]
+  },
+  {
+    "sha": "edd7308890bcd981c1f7224c4b9b1e53453f1fd9",
+    "node_id": "C_kwDOVKF3bdoAKGVkZDczMDg4OTBiY2Q5ODFjMWY3MjI0YzRiOWIxZTUzNDUzZjFmZDk",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-18T19:22:03Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Pass the ready event in the slot transfer caller main added\n\n_run_slot_transfer came in with the main merge (#3069) and passes only the\nsix arguments that predate kv_cache_ready_event, so the four tests behind it\nfail with TypeError.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "cb5a8c96c59626bd66de5516807a960c46797be9",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/cb5a8c96c59626bd66de5516807a960c46797be9"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/edd7308890bcd981c1f7224c4b9b1e53453f1fd9",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/edd7308890bcd981c1f7224c4b9b1e53453f1fd9",
+    "html_url": "https://github.com/ROCm/ATOM/commit/edd7308890bcd981c1f7224c4b9b1e53453f1fd9",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/edd7308890bcd981c1f7224c4b9b1e53453f1fd9/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "e7c9bbce2f6b235a74678ddc617506c79dc2e990",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/e7c9bbce2f6b235a74678ddc617506c79dc2e990",
+        "html_url": "https://github.com/ROCm/ATOM/commit/e7c9bbce2f6b235a74678ddc617506c79dc2e990"
+      }
+    ]
+  },
+  {
+    "sha": "1b169e027f901f004f5c0b2e9d11df467c6b58b2",
+    "node_id": "C_kwDOVKF3bdoAKDFiMTY5ZTAyN2Y5MDFmMDA0ZjVjMGIyZTlkMTFkZjQ2N2M2YjU4YjI",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-18T19:22:10Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Scatter the landed state slot on a private stream\n\nThe sync before the slot returns to the pool ran on the notify listener's\ncurrent stream. With ATOM_HIGH_PRIORITY_COMPUTE_STREAM off that is the null\nstream, which the decode forward is also enqueued on, so every landed state\nslot held the listener -- and every notification behind it -- until the\nin-flight decode step drained. That is a new per-request cost on the default\nV4/V4.1/GDN P/D path.\n\nThe scatter now runs on a private per-thread stream, as the send side's\ngathers do, so the wait covers the copy alone and never the forward. The\nstaging row is still quiet before it goes back to the pool, in both modes.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "7c3b2994af43ed26c27c00e0869d26cb8d1459ac",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/7c3b2994af43ed26c27c00e0869d26cb8d1459ac"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/1b169e027f901f004f5c0b2e9d11df467c6b58b2",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/1b169e027f901f004f5c0b2e9d11df467c6b58b2",
+    "html_url": "https://github.com/ROCm/ATOM/commit/1b169e027f901f004f5c0b2e9d11df467c6b58b2",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/1b169e027f901f004f5c0b2e9d11df467c6b58b2/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "edd7308890bcd981c1f7224c4b9b1e53453f1fd9",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/edd7308890bcd981c1f7224c4b9b1e53453f1fd9",
+        "html_url": "https://github.com/ROCm/ATOM/commit/edd7308890bcd981c1f7224c4b9b1e53453f1fd9"
+      }
+    ]
+  },
+  {
+    "sha": "262ff87537e0689b83a4938946b19dfbb8d0cd95",
+    "node_id": "C_kwDOVKF3bdoAKDI2MmZmODc1MzdlMDY4OWI4M2E0OTM4OTQ2YjE5ZGZiYjhkMGNkOTU",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-19T19:38:12Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Switch to the High stream only once the weights are loaded\n\nThe loader hands each weight_loader to a thread pool, and those threads\nlaunch on the default stream, which a non-blocking stream is not ordered\nagainst. Switching before the load left the init zero_s able to land after a\nloaded weight, and process_weights_after_loading and the aiter shuffles able\nto read before the last copy did -- the drain only waits on future.result(),\nand the loader takes no CUDA sync. The result would be silently wrong\nweights, and it could not happen before, when everything shared one stream.\n\nenter_compute_stream already drains the device before it switches, so moving\nthe call past the model and drafter loads is the whole fix. Capture and the\nfirst forward are still after it, and only the stream a graph is launched\nfrom matters.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "999c5fe38824fd5ba6e3a6f0e7e897e03c555c0b",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/999c5fe38824fd5ba6e3a6f0e7e897e03c555c0b"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/262ff87537e0689b83a4938946b19dfbb8d0cd95",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/262ff87537e0689b83a4938946b19dfbb8d0cd95",
+    "html_url": "https://github.com/ROCm/ATOM/commit/262ff87537e0689b83a4938946b19dfbb8d0cd95",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/262ff87537e0689b83a4938946b19dfbb8d0cd95/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "1b169e027f901f004f5c0b2e9d11df467c6b58b2",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/1b169e027f901f004f5c0b2e9d11df467c6b58b2",
+        "html_url": "https://github.com/ROCm/ATOM/commit/1b169e027f901f004f5c0b2e9d11df467c6b58b2"
+      }
+    ]
+  },
+  {
+    "sha": "1cd5d97443738b40f353fb579bb9c986ea44934e",
+    "node_id": "C_kwDOVKF3bdoAKDFjZDVkOTc0NDM3MzhiNDBmMzUzZmI1NzliYjljOTg2ZWE0NDkzNGU",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-19T19:38:12Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Return the staging row when the scatter raises\n\nThe gather side got this in round 4; the scatter kept the row and skipped the\nsynchronize, and SlotPool.acquire has no timeout, so one lost row parks every\nlater receive.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "6dde8951d460ffde6af39117dbbfc112da15711b",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/6dde8951d460ffde6af39117dbbfc112da15711b"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/1cd5d97443738b40f353fb579bb9c986ea44934e",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/1cd5d97443738b40f353fb579bb9c986ea44934e",
+    "html_url": "https://github.com/ROCm/ATOM/commit/1cd5d97443738b40f353fb579bb9c986ea44934e",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/1cd5d97443738b40f353fb579bb9c986ea44934e/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "262ff87537e0689b83a4938946b19dfbb8d0cd95",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/262ff87537e0689b83a4938946b19dfbb8d0cd95",
+        "html_url": "https://github.com/ROCm/ATOM/commit/262ff87537e0689b83a4938946b19dfbb8d0cd95"
+      }
+    ]
+  },
+  {
+    "sha": "d1aafd571d0c3c3e8c7db4d68f28946835a28dec",
+    "node_id": "C_kwDOVKF3bdoAKGQxYWFmZDU3MWQwYzNjM2U4YzdkYjRkNjhmMjg5NDY4MzVhMjhkZWM",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-19T20:28:32Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Release the staging row even if the scatter sync raises\n\nThe gather side keeps the release in its own outer finally; folding both into\none meant a synchronize that raised skipped the release, which is where HIP\nsurfaces an earlier fault, so the likeliest case rather than the rarest.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "f76d52bf37948dd4ddd0cbb8d0410b92ca4c1da7",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/f76d52bf37948dd4ddd0cbb8d0410b92ca4c1da7"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/d1aafd571d0c3c3e8c7db4d68f28946835a28dec",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/d1aafd571d0c3c3e8c7db4d68f28946835a28dec",
+    "html_url": "https://github.com/ROCm/ATOM/commit/d1aafd571d0c3c3e8c7db4d68f28946835a28dec",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/d1aafd571d0c3c3e8c7db4d68f28946835a28dec/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "1cd5d97443738b40f353fb579bb9c986ea44934e",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/1cd5d97443738b40f353fb579bb9c986ea44934e",
+        "html_url": "https://github.com/ROCm/ATOM/commit/1cd5d97443738b40f353fb579bb9c986ea44934e"
+      }
+    ]
+  },
+  {
+    "sha": "57fa48a2cb817524c35be5a3e39b4ce7502d0026",
+    "node_id": "C_kwDOVKF3bdoAKDU3ZmE0OGEyY2I4MTc1MjRjMzViZTVhM2UzOWI0Y2U3NTAyZDAwMjY",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-20T17:56:06Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:34Z"
+      },
+      "message": "Serve both staging gathers and the scatter from one thread stream\n\n_recv_scatter_stream was _send_worker_stream with another attribute name. A\nconnector is either a producer or a consumer, so no thread uses both, and\nthreading.local already gives each thread its own; one role-neutral\n_thread_stream covers the send gathers and the listener's scatter alike.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "15f9f20e1330c7ed0b82afce552f1edb9cbaf406",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/15f9f20e1330c7ed0b82afce552f1edb9cbaf406"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/57fa48a2cb817524c35be5a3e39b4ce7502d0026",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/57fa48a2cb817524c35be5a3e39b4ce7502d0026",
+    "html_url": "https://github.com/ROCm/ATOM/commit/57fa48a2cb817524c35be5a3e39b4ce7502d0026",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/57fa48a2cb817524c35be5a3e39b4ce7502d0026/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "d1aafd571d0c3c3e8c7db4d68f28946835a28dec",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/d1aafd571d0c3c3e8c7db4d68f28946835a28dec",
+        "html_url": "https://github.com/ROCm/ATOM/commit/d1aafd571d0c3c3e8c7db4d68f28946835a28dec"
+      }
+    ]
+  },
+  {
+    "sha": "558ba63ec38427cca03034d1990e878b19c83772",
+    "node_id": "C_kwDOVKF3bdoAKDU1OGJhNjNlYzM4NDI3Y2NhMDMwMzRkMTk5MGU4NzhiMTljODM3NzI",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-20T17:56:06Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:58Z"
+      },
+      "message": "Correct the stream comments and the flag's doc note\n\n- The notify listener is always on the null stream: set_stream is per thread.\n  What the flag changes is whether the decode forward is there too.\n- _gather_mla_rows is _write_staging_slot since the main merge.\n- V4 sets tbo_comm_stream_priority = -1 as well as V4.1.\n- Stop calling the runner's stream the default one where the flag can move it:\n  post_verify, prefill_forward's sync, the dual-stream MoE doc row.\n- Note that a plugin frontend ignores the flag, having no ModelRunner.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "944cbf1f4c684def1971cb4b344144271b03f91c",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/944cbf1f4c684def1971cb4b344144271b03f91c"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/558ba63ec38427cca03034d1990e878b19c83772",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/558ba63ec38427cca03034d1990e878b19c83772",
+    "html_url": "https://github.com/ROCm/ATOM/commit/558ba63ec38427cca03034d1990e878b19c83772",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/558ba63ec38427cca03034d1990e878b19c83772/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "57fa48a2cb817524c35be5a3e39b4ce7502d0026",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/57fa48a2cb817524c35be5a3e39b4ce7502d0026",
+        "html_url": "https://github.com/ROCm/ATOM/commit/57fa48a2cb817524c35be5a3e39b4ce7502d0026"
+      }
+    ]
+  },
+  {
+    "sha": "29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5",
+    "node_id": "C_kwDOVKF3bdoAKDI5YTA0ZDA0ZTFmZTU5NjVhOGZlM2I1MTE0NWU3MmNmM2FiN2VkYTU",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-11-24T02:00:12Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T01:40:58Z"
+      },
+      "message": "Keep the tests in step with main's renames\n\nThe rebase dropped the merge commits that carried these, so they have to be\nrestated on top:\n- test_mha_landing.py (new on main) fakes the staging stream helper, renamed\n  here to _thread_stream; left alone it would set an attribute nothing reads.\n- test_pd_pp.py: main renamed _mla_staging to _kv_staging.\n- the __init__ ordering test matched the load calls by exact name, and main has\n  restructured them since; match by name shape so a rename cannot retire the\n  test silently.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "586b8bb9e16072b7b97a3a261c2d101d17c27d47",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/586b8bb9e16072b7b97a3a261c2d101d17c27d47"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5",
+    "html_url": "https://github.com/ROCm/ATOM/commit/29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "558ba63ec38427cca03034d1990e878b19c83772",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/558ba63ec38427cca03034d1990e878b19c83772",
+        "html_url": "https://github.com/ROCm/ATOM/commit/558ba63ec38427cca03034d1990e878b19c83772"
+      }
+    ]
+  },
+  {
+    "sha": "bf70c90b10c956651e156b091a6a3e133a438748",
+    "node_id": "C_kwDOVKF3bdoAKGJmNzBjOTBiMTBjOTU2NjUxZTE1NmIwOTFhNmEzZTEzM2E0Mzg3NDg",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T02:24:29Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T02:24:29Z"
+      },
+      "message": "Say where the flag is inert next to ATOM_GRAPH_SIDE_STREAMS\n\n#3748 landed after this branch opened and covers a different binding: a branch\nqueue sharing a command processor pipe with the launch queue, rather than being\nthat queue. Neither substitutes for the other, but its default turns graph side\nstreams off on MI355X above four hardware queues, which every DeepSeek-V4 and\nV4.1 recipe sets, and a graph with no branch has nothing for this flag to keep\nout of the launch queue. Also note that the measurement's two queues collide\ntwice as often as the unset default of four.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "810a08884003276dc8074483ed4dd630c6636a45",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/810a08884003276dc8074483ed4dd630c6636a45"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/bf70c90b10c956651e156b091a6a3e133a438748",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/bf70c90b10c956651e156b091a6a3e133a438748",
+    "html_url": "https://github.com/ROCm/ATOM/commit/bf70c90b10c956651e156b091a6a3e133a438748",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/bf70c90b10c956651e156b091a6a3e133a438748/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5",
+        "html_url": "https://github.com/ROCm/ATOM/commit/29a04d04e1fe5965a8fe3b51145e72cf3ab7eda5"
+      }
+    ]
+  },
+  {
+    "sha": "c73c2bc857c008b2d4025217ccf8605b13232562",
+    "node_id": "C_kwDOVKF3bdoAKGM3M2MyYmM4NTdjMDA4YjJkNDAyNTIxN2NjZjg2MDViMTMyMzI1NjI",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T02:29:57Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-01T02:29:57Z"
+      },
+      "message": "Name the recipes that set GPU_MAX_HW_QUEUES above four\n\nThe note said every DeepSeek-V4 and V4.1 recipe does. Four of the ten do (the\nagentic and mesh ones, at five); the rest leave it unset, as Kimi-K3 does, and\nkeep their graph side streams.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "9f7391b75478d188bca04325d35c896bc78d8b3e",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/9f7391b75478d188bca04325d35c896bc78d8b3e"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/c73c2bc857c008b2d4025217ccf8605b13232562",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/c73c2bc857c008b2d4025217ccf8605b13232562",
+    "html_url": "https://github.com/ROCm/ATOM/commit/c73c2bc857c008b2d4025217ccf8605b13232562",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/c73c2bc857c008b2d4025217ccf8605b13232562/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "bf70c90b10c956651e156b091a6a3e133a438748",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/bf70c90b10c956651e156b091a6a3e133a438748",
+        "html_url": "https://github.com/ROCm/ATOM/commit/bf70c90b10c956651e156b091a6a3e133a438748"
+      }
+    ]
+  },
+  {
+    "sha": "dbc4c893984e2e6f562eb6e014970916fb20e178",
+    "node_id": "C_kwDOVKF3bdoAKGRiYzRjODkzOTg0ZTJlNmY1NjJlYjZlMDE0OTcwOTE2ZmIyMGUxNzg",
+    "commit": {
+      "author": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-02T00:02:36Z"
+      },
+      "committer": {
+        "name": "nehmathe",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-02T00:02:36Z"
+      },
+      "message": "Merge main into fix/graph-parallel-stream-queue-pad\n\nOne conflict, in MooncakeConnector's transfer state. Main (#3865) moved\nthe staging reserve, page staging flag and landing spec earlier in the\nstate setup, next to where this branch had renamed the send workers'\nthread-local streams. The resolution keeps main's placement of the\nthree and this branch's `_thread_streams`.\n\nMain's new tests/test_pd_send_process.py copies the harness's stream\nhelper onto the send process's connector by name, so it takes the\nhelper's new name, `_thread_stream`.\n\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "tree": {
+        "sha": "6428d68ff852f3d87248b0ba8a61bec7237f3191",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/6428d68ff852f3d87248b0ba8a61bec7237f3191"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/dbc4c893984e2e6f562eb6e014970916fb20e178",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/dbc4c893984e2e6f562eb6e014970916fb20e178",
+    "html_url": "https://github.com/ROCm/ATOM/commit/dbc4c893984e2e6f562eb6e014970916fb20e178",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/dbc4c893984e2e6f562eb6e014970916fb20e178/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "c73c2bc857c008b2d4025217ccf8605b13232562",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/c73c2bc857c008b2d4025217ccf8605b13232562",
+        "html_url": "https://github.com/ROCm/ATOM/commit/c73c2bc857c008b2d4025217ccf8605b13232562"
+      },
+      {
+        "sha": "227df9bfac9124f0cab8f068fafa3069c93ce47f",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/227df9bfac9124f0cab8f068fafa3069c93ce47f",
+        "html_url": "https://github.com/ROCm/ATOM/commit/227df9bfac9124f0cab8f068fafa3069c93ce47f"
+      }
+    ]
+  },
+  {
+    "sha": "160b9c13a7bf1c649148d85042eac3c30bf3ddfc",
+    "node_id": "C_kwDOVKF3bdoAKDE2MGI5YzEzYTdiZjFjNjQ5MTQ4ZDg1MDQyZWFjM2MzMGJmM2RkZmM",
+    "commit": {
+      "author": {
+        "name": "nehmathe2",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-02T03:30:45Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-02T03:30:45Z"
+      },
+      "message": "Merge branch 'main' into fix/graph-parallel-stream-queue-pad",
+      "tree": {
+        "sha": "ab59d2b485de6a81faf20f4a63d0f4c32c0e2f6e",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/ab59d2b485de6a81faf20f4a63d0f4c32c0e2f6e"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/160b9c13a7bf1c649148d85042eac3c30bf3ddfc",
+      "comment_count": 0,
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrD5DlCRC1aQ7uu5UhlAAAWAIQAJQjbwB5laMjSt+I/iGM7uaP\nWUwkUFku9XjHXgLBE36ajMJvkHFw+KRiX88QxSzrOUnexlVRBBEwtYz8U3jKq1ju\nbGFEamG9HR74FtyTEwqKEkYe7TPzbQuigOprD4nhwgr04wmuCKOD98/45YoVc5Pn\nYLGRBI4/ZzpxFY2+m1MiQclMstnlyVRoJmZrRwK/O3vMvQZ7rvkx9kPz94e8J1La\nHNvtaFEDw8sjtFCG0d6tvddOlPEbNEraU19awiVYC5Vn0hiYS5oOPu91V1U9IASc\nafYHw7puZliSOiWZ9JNMvlXpxRbuJJKEEScy6d1y+dmNk/cp4mJOckfIKn6bZdKb\nxYkHJukVM7w8NXMFEF/RzeldGjJoBgnF3y62mMSSn0l2zDop6BXmz1SgzcYGACzd\nAw6zdiiJEIea3b0pa7phbgSbiIZO62CiNU3OJQl79wUjpYdH5LsnR+okQL1cVkaR\nsjSBOlx9ttfiIB9T/UUp8NyaIkt4sDasMnCrD/6JOKye/HHyjgDsaw/5VFk/3HOc\n9AmVO4ugxRXNqveoCcKeMrr6O5DoTI7jFGdYR3Aa2Au0zNmlWxmyWJfHg/tEu4tP\ndMP5l6D9tGsPJaNkRrSAY+ZXE+pXIWVIlXIDeTa/8eynwLWT//Ss2JkFEAbgaxyE\nZ3/5paXMUCmLWm+z4zOz\n=XXYA\n-----END PGP SIGNATURE-----\n",
+        "payload": "tree ab59d2b485de6a81faf20f4a63d0f4c32c0e2f6e\nparent dbc4c893984e2e6f562eb6e014970916fb20e178\nparent 5011db3048e6270e50a22ceaa377285222c54dfd\nauthor nehmathe2 <nehmathe@amd.com> 1796182245 -0800\ncommitter GitHub <noreply@github.com> 1796182245 -0800\n\nMerge branch 'main' into fix/graph-parallel-stream-queue-pad",
+        "verified_at": "2026-12-02T03:30:45Z"
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/160b9c13a7bf1c649148d85042eac3c30bf3ddfc",
+    "html_url": "https://github.com/ROCm/ATOM/commit/160b9c13a7bf1c649148d85042eac3c30bf3ddfc",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/160b9c13a7bf1c649148d85042eac3c30bf3ddfc/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "web-flow",
+      "id": 19864447,
+      "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/web-flow",
+      "html_url": "https://github.com/web-flow",
+      "followers_url": "https://api.github.com/users/web-flow/followers",
+      "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+      "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+      "organizations_url": "https://api.github.com/users/web-flow/orgs",
+      "repos_url": "https://api.github.com/users/web-flow/repos",
+      "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/web-flow/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "dbc4c893984e2e6f562eb6e014970916fb20e178",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/dbc4c893984e2e6f562eb6e014970916fb20e178",
+        "html_url": "https://github.com/ROCm/ATOM/commit/dbc4c893984e2e6f562eb6e014970916fb20e178"
+      },
+      {
+        "sha": "5011db3048e6270e50a22ceaa377285222c54dfd",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/5011db3048e6270e50a22ceaa377285222c54dfd",
+        "html_url": "https://github.com/ROCm/ATOM/commit/5011db3048e6270e50a22ceaa377285222c54dfd"
+      }
+    ]
+  },
+  {
+    "sha": "f818c2a3fc07d516cb3ac662caa1df86e49a6d86",
+    "node_id": "C_kwDOVKF3bdoAKGY4MThjMmEzZmMwN2Q1MTZjYjNhYzY2MmNhYTFkZjg2ZTQ5YTZkODY",
+    "commit": {
+      "author": {
+        "name": "nehmathe2",
+        "email": "nehmathe@amd.com",
+        "date": "2026-12-02T04:31:54Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-02T04:31:54Z"
+      },
+      "message": "Merge branch 'main' into fix/graph-parallel-stream-queue-pad",
+      "tree": {
+        "sha": "d688289ecb5b53bd70116a8e76878b77e3aab296",
+        "url": "https://api.github.com/repos/ROCm/ATOM/git/trees/d688289ecb5b53bd70116a8e76878b77e3aab296"
+      },
+      "url": "https://api.github.com/repos/ROCm/ATOM/git/commits/f818c2a3fc07d516cb3ac662caa1df86e49a6d86",
+      "comment_count": 0,
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrD586CRC1aQ7uu5UhlAAAg6QQACgWuQyaE8ZcqNUY+sIZbsRn\nd0xk9ixHgE0EKXt+TbvQBOxx5cp4FGkedXN2p3K4ra4u7tXJ3fi1rLc8qsl+nyI5\nbuougatQ1SXNpuXg3r1xXIqEHroGopx7s8l6VDlaCbMJ+iF5J2//i+OwNYPPNclr\nZlWEdB8+07JQ7OCPz80OHQ80QyG2Q+QuBkhqtQ6eWwd7sZCndzDKpaZU2Bq+otvT\nYRzkT+YLpj9c/eodIipiUndln3kAb3Or9/LTOZ3kdsMWG8Yj1OMiOuKHeXlH6tTA\n5RldyRuxQ/rHeGGkDfNY9qgSwfj2NIV/7KWGnv6i3auxv0gpd1e1pQ5bEYHhij43\nr5+1zF9AoKvRq/PNe8HfCEVFEvJERiVl9vDDWNUtHjBYx+5NykhUDgUssOIWh3iD\nF1HgeW+MAiXkfoFF3RhO2SETh5xCrasSJq9SLscwLqSMVgug5gILlOnrY+clwmWd\nxSQcdEpQSz+s6m3bA02LW8NTlozkyaiN8YhADp7+Ljbba9szkpx4IDmaGVRYuaVo\nUjWaNRQmln7DmKDH/a/XmF0X0a0z9uCmjq1+CvAJPv/xSeZXZmSqe8bLkmAObxlE\nepRu6PCVzu8/ndSl5S5hb3BuoVBxFl1IFm6wqGTOY1nsXBNHeHNSa/tHQfXppF/b\nH3FmRWSmmn93eCoLT+JQ\n=gIzn\n-----END PGP SIGNATURE-----\n",
+        "payload": "tree d688289ecb5b53bd70116a8e76878b77e3aab296\nparent 160b9c13a7bf1c649148d85042eac3c30bf3ddfc\nparent 61d8946c51a696b9e428adf39d53821895be53ee\nauthor nehmathe2 <nehmathe@amd.com> 1796185914 -0800\ncommitter GitHub <noreply@github.com> 1796185914 -0800\n\nMerge branch 'main' into fix/graph-parallel-stream-queue-pad",
+        "verified_at": "2026-12-02T04:31:54Z"
+      }
+    },
+    "url": "https://api.github.com/repos/ROCm/ATOM/commits/f818c2a3fc07d516cb3ac662caa1df86e49a6d86",
+    "html_url": "https://github.com/ROCm/ATOM/commit/f818c2a3fc07d516cb3ac662caa1df86e49a6d86",
+    "comments_url": "https://api.github.com/repos/ROCm/ATOM/commits/f818c2a3fc07d516cb3ac662caa1df86e49a6d86/comments",
+    "author": {
+      "login": "nehmathe2",
+      "id": 249335819,
+      "node_id": "U_kgDODtyQCw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/249335819?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/nehmathe2",
+      "html_url": "https://github.com/nehmathe2",
+      "followers_url": "https://api.github.com/users/nehmathe2/followers",
+      "following_url": "https://api.github.com/users/nehmathe2/following{/other_user}",
+      "gists_url": "https://api.github.com/users/nehmathe2/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/nehmathe2/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/nehmathe2/subscriptions",
+      "organizations_url": "https://api.github.com/users/nehmathe2/orgs",
+      "repos_url": "https://api.github.com/users/nehmathe2/repos",
+      "events_url": "https://api.github.com/users/nehmathe2/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/nehmathe2/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "web-flow",
+      "id": 19864447,
+      "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/web-flow",
+      "html_url": "https://github.com/web-flow",
+      "followers_url": "https://api.github.com/users/web-flow/followers",
+      "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+      "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+      "organizations_url": "https://api.github.com/users/web-flow/orgs",
+      "repos_url": "https://api.github.com/users/web-flow/repos",
+      "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/web-flow/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "160b9c13a7bf1c649148d85042eac3c30bf3ddfc",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/160b9c13a7bf1c649148d85042eac3c30bf3ddfc",
+        "html_url": "https://github.com/ROCm/ATOM/commit/160b9c13a7bf1c649148d85042eac3c30bf3ddfc"
+      },
+      {
+        "sha": "61d8946c51a696b9e428adf39d53821895be53ee",
+        "url": "https://api.github.com/repos/ROCm/ATOM/commits/61d8946c51a696b9e428adf39d53821895be53ee",
+        "html_url": "https://github.com/ROCm/ATOM/commit/61d8946c51a696b9e428adf39d53821895be53ee"
+      }
+    ]
+  }
+]

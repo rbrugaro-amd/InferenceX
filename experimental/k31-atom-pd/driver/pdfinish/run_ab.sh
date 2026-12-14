@@ -9,6 +9,7 @@
 #   prof        src/atom-k31-tp8-step-prof, ...-pdfinish-prof.yaml       (base + ATOM_TORCH_PROFILER_DIR, for the probe phase)
 #   nosync      src/atom-k31-tp8-pd-finish, ...-pdfinish-nosync.yaml     (ATOM_REPLAYSSM_HOST_PREFILL_PARK + ATOM_KDA_HOST_CU_SEQLENS)
 #   nosync-defer                          ...-pdfinish-nosync-defer.yaml (+ ATOM_PD_PRODUCER_DEFER_OUTPUT)
+#   r4          src/atom-k31-tp8-prefill-r4, ...-pdfinish-r4.yaml        (nosync-defer + r3 row-tail flags = R4 prefill env)
 # Writes runs/PD_OVERHEAD_LOCK for the whole A/B; a file runs/PD_OVERHEAD_STOP stops it after the current arm's stop.
 # RESUME_RUN=<run_dir>: the first arm is that already-launched run (its bench already queued): wait, stop, analyze.
 W=/shared_nfs/rbrugaro/infx_k31_atom; cd $W
@@ -26,6 +27,7 @@ for arm in ${@:-base defer defer-sync}; do
     prof) SRC=$W/src/atom-k31-tp8-step-prof; OV=$W/overrides/nightly-tp8dcp8-1p1d-pdfinish-prof.yaml ;;
     nosync) SRC=$W/src/atom-k31-tp8-pd-finish; OV=$W/overrides/nightly-tp8dcp8-1p1d-pdfinish-nosync.yaml ;;
     nosync-defer) SRC=$W/src/atom-k31-tp8-pd-finish; OV=$W/overrides/nightly-tp8dcp8-1p1d-pdfinish-nosync-defer.yaml ;;
+    r4) SRC=$W/src/atom-k31-tp8-prefill-r4; OV=$W/overrides/nightly-tp8dcp8-1p1d-pdfinish-r4.yaml ;;
     *) say "unknown arm $arm"; continue ;;
   esac
   if [ -n "$RESUME_RUN" ]; then RUN=$RESUME_RUN; RESUME_RUN=; say "$arm: resuming $RUN"; else

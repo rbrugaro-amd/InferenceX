@@ -1,0 +1,586 @@
+{
+ "path": "runs/20261210T1201Z_k31-pdfinish-prof-1h/prefill0/torch_prof/rank_0/Kimi-K3.1-Pro_ts_20261210_122623_891.pt.trace.json.gz",
+ "steps": [
+  {
+   "i": 0,
+   "cpu_ms": 240.66,
+   "gpu_span_ms": 465.42,
+   "busy_ms": 463.47,
+   "idle_ms": 1.95,
+   "n_kernels": 4546,
+   "n_gaps_gt20us": 9,
+   "biggest_gaps_us": [
+    170,
+    136,
+    106,
+    83,
+    66
+   ],
+   "cat_ms": {
+    "Norm/quant/elementwise/misc": 188.16,
+    "MoE fp4 GEMM (stage1/stage2)": 47.64,
+    "Dense GEMM a8w8 (fp8)": 47.04,
+    "Dense GEMM bf16": 46.83,
+    "DSA indexer (logits + top-k + k cache)": 29.91,
+    "MLA attention (sparse attn + metadata + rope/cache)": 29.17,
+    "AttnRes fused": 26.33,
+    "MoE routing/sort/quant/reduce": 16.12,
+    "Comm: all-gather (DCP)": 14.57,
+    "KDA (conv1d + chunk kernels + gated norm + state)": 13.41,
+    "Comm: all-reduce (TP)": 4.14,
+    "Memcpy/memset": 0.15
+   },
+   "period_ms": 603.91
+  },
+  {
+   "i": 1,
+   "cpu_ms": 3900.7,
+   "gpu_span_ms": 3919.59,
+   "busy_ms": 378.28,
+   "idle_ms": 3541.31,
+   "n_kernels": 3331,
+   "n_gaps_gt20us": 99,
+   "biggest_gaps_us": [
+    3031257,
+    150056,
+    144430,
+    61987,
+    26942
+   ],
+   "cat_ms": {
+    "Comm: all-reduce (TP)": 274.11,
+    "Comm: all-gather (DCP)": 73.81,
+    "MoE fp4 GEMM (stage1/stage2)": 5.65,
+    "Norm/quant/elementwise/misc": 4.91,
+    "Dense GEMM a8w8 (fp8)": 3.62,
+    "Dense GEMM bf16": 3.46,
+    "DSA indexer (logits + top-k + k cache)": 3.45,
+    "Memcpy/memset": 3.27,
+    "KDA (conv1d + chunk kernels + gated norm + state)": 1.97,
+    "AttnRes fused": 1.71,
+    "MoE routing/sort/quant/reduce": 1.55,
+    "MLA attention (sparse attn + metadata + rope/cache)": 0.79
+   }
+  }
+ ],
+ "top_kernels": [
+  [
+   "Comm: all-reduce (TP)",
+   "aiter::lamportAllReduceTwoShotWaveSplit<std::bfloat16_t, 8, false>(std::bfloat16_t const*, std::bfloat16_t const*, std::",
+   274.11,
+   279
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "quick_rs_ag_0",
+   170.98,
+   460
+  ],
+  [
+   "Comm: all-gather (DCP)",
+   "ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<4096ul>)",
+   49.1,
+   144
+  ],
+  [
+   "Comm: all-gather (DCP)",
+   "aiter::allgather_vec<half, 8>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, half*, int, int)",
+   39.27,
+   48
+  ],
+  [
+   "AttnRes fused",
+   "_attn_res_fused_kernel",
+   28.04,
+   372
+  ],
+  [
+   "MLA attention (sparse attn + metadata + rope/cache)",
+   "aiter::mla_a8w8_qh16_qseqlen1_gqaratio16_ps",
+   26.8,
+   48
+  ],
+  [
+   "MoE fp4 GEMM (stage1/stage2)",
+   "gemm1_a4w4_port_fp4_h3584_i384_ne896_bm64_cached_sep_situv2_xcd2",
+   26.28,
+   92
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t256x256x64x2_ks1_w2x4x1_gm4_bias0_lnt_phti_0",
+   26.21,
+   92
+  ],
+  [
+   "Dense GEMM a8w8 (fp8)",
+   "kernel_gemm_0",
+   26.0,
+   722
+  ],
+  [
+   "Comm: all-gather (DCP)",
+   "aiter::allgather_lastdim<std::bfloat16_t, 8>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int",
+   25.21,
+   1
+  ],
+  [
+   "MoE fp4 GEMM (stage1/stage2)",
+   "gemm2_a4w4_port_hmax8192_imax384_bm64_bn256_bk128_reduce_tk16_bhoist_apf_spart16x1_bf16lds_dw_pa64_sblk32_fp8out_v2_bias",
+   21.36,
+   92
+  ],
+  [
+   "DSA indexer (logits + top-k + k cache)",
+   "_gluon_fp8_mqa_logits_kernel_NUM_HEADS_32_HEAD_SIZE_128_BLOCK_KV_64_NUM_WARPS_2_NUM_BUFFERS_2_NUM_CHAINS_2_USE_BUFFER_LO",
+   21.12,
+   24
+  ],
+  [
+   "Dense GEMM a8w8 (fp8)",
+   "flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x8_k7168",
+   20.11,
+   69
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "moe_reduction_fp8_bf16_t16_n3584_m0e0d0_w1_s32_r3712_b512",
+   10.26,
+   92
+  ],
+  [
+   "Dense GEMM bf16",
+   "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT224x256x64_MI16x16x1_SN_LDSB1_AFC0_AFEM1_AFEM1_ASEM1_CLR1_CADS0_DTLA0_DTL",
+   9.47,
+   92
+  ],
+  [
+   "DSA indexer (logits + top-k + k cache)",
+   "radix_topk_one_block_decode_mixed_k2048_b1024_w64_v0_s1_packed",
+   7.52,
+   24
+  ],
+  [
+   "Memcpy/memset",
+   "Memcpy DtoH (Device -> Host)",
+   5.76,
+   15
+  ],
+  [
+   "Dense GEMM bf16",
+   "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT144x256x64_MI16x16x1_SN_LDSB0_AFC0_AFEM1_AFEM1_ASEM1_CLR1_CADS0_DTLA0_DTL",
+   5.61,
+   24
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "_causal_conv1d_fwd_kernel",
+   4.96,
+   138
+  ],
+  [
+   "Dense GEMM bf16",
+   "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT224x128x64_MI16x16x1_SN_LDSB1_AFC0_AFEM1_AFEM1_ASEM1_CLR1_CADS0_DTLA0_DTL",
+   4.78,
+   92
+  ],
+  [
+   "Comm: all-reduce (TP)",
+   "aiter::allreduce_prototype_twoshot<aiter::AllReduceTwoshot<__half, aiter::CodecQ4<__half, 8>, true>, __half>(__half cons",
+   4.14,
+   3
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "_ZN5aiter37dynamic_per_token_scaled_quant_kernelIDF16bDB8_Li32EEEvPT0_PfPT_PKfiPKii",
+   3.92,
+   232
+  ],
+  [
+   "MoE fp4 GEMM (stage1/stage2)",
+   "gemm1_a4w4_port_fp4_h3584_i384_ne896_bm16_iq_sep_native_scale_situv2_xcd4",
+   3.68,
+   92
+  ],
+  [
+   "Dense GEMM a8w8 (fp8)",
+   "_batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant_kernel_HAS_BIAS_0_BLOCK_SIZE_M_32_BLOCK_SIZE_N_",
+   3.09,
+   96
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul> >(int, at::n",
+   3.08,
+   184
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "k2_c_gluon_C_32_K_128_V_128_BW_128_HAS_H_IN_1_STORE_FINAL_1_STATE_V_FIRST_1_PAGED_CACHE_0_PAGED_H_IN_0_NUM_WARPS_8_NORM_",
+   2.8,
+   69
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "k1_prepare_gluon_C_32_K_128_BC_16_IS_VARLEN_1_HAS_BIAS_1",
+   2.75,
+   138
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_gather_kernel<16, int>(char*, char*, int*, int, long, long, long, long, bool)",
+   2.51,
+   96
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_templated_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>, Trivi",
+   2.35,
+   184
+  ],
+  [
+   "MoE fp4 GEMM (stage1/stage2)",
+   "gemm2_a4w4_port_hmax8192_imax384_bm16_bn128_bk128_nt_atomic_bhoist_apf_spart4x2_bf16lds_v2_biasabi7_valid_tokens",
+   1.97,
+   92
+  ],
+  [
+   "DSA indexer (logits + top-k + k cache)",
+   "_gluon_fp8_mqa_logits_kernel_NUM_HEADS_32_HEAD_SIZE_128_BLOCK_KV_64_NUM_WARPS_2_NUM_BUFFERS_2_NUM_CHAINS_1_USE_BUFFER_LO",
+   1.82,
+   24
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "_rmsnorm_gated_fp8_per_token_kernel",
+   1.8,
+   138
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "aiter::topk_reg_kernel<hip_bfloat16, 14, true, false, true, false, float>(hip_bfloat16*, float const*, float*, int*, uns",
+   1.74,
+   184
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "k2_ab_fused_gluon_C_32_K_128_V_128_BW_64_NUM_WARPS_4",
+   1.7,
+   69
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_c",
+   1.49,
+   276
+  ],
+  [
+   "MLA attention (sparse attn + metadata + rope/cache)",
+   "_dcp_sparse_prefill_kv_index_kernel",
+   1.45,
+   48
+  ],
+  [
+   "Drafter (DSpark propose + draft KV)",
+   "aiter::bf16gemm_bf16_tn_256x256",
+   1.44,
+   1
+  ],
+  [
+   "MLA attention (sparse attn + metadata + rope/cache)",
+   "kn_get_mla_metadata_v1_2_parallel<MlaMetadataV12Traits<128, false, 1, true, false>, 4096>(MlaMetadataV1KernelParameter)",
+   1.4,
+   2
+  ],
+  [
+   "DSA indexer (logits + top-k + k cache)",
+   "topk_per_row_decode_k2048_w64_v0_s1_packed",
+   1.38,
+   24
+  ],
+  [
+   "Dense GEMM a8w8 (fp8)",
+   "flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x8_k1536",
+   1.3,
+   24
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::direct_copy_kernel_cuda(at:",
+   1.29,
+   291
+  ],
+  [
+   "DSA indexer (logits + top-k + k cache)",
+   "_indexer_nope_quant_and_cache",
+   1.24,
+   48
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "_ZN5aiter27situv2_and_mul_quant_kernelILi64ELi16ELi768ELb1ELb0EEEvPDB8_PKDF16bPfiffff",
+   1.23,
+   184
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "aiter::opus_moe_sorting_entry<aiter::MoeSortingChunkPlaceKernel<aiter::MoeSortingChunkProblem<false, true> >, aiter::Moe",
+   1.21,
+   92
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t48x64x128x4_kst5_w1x4x1_gm0_bias0_lnt_pft_0",
+   1.21,
+   92
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "aiter::dynamic_per_group_scaled_quant_kernel<std::bfloat16_t, opus::fp4_t, 32, 32, false, 64, true, false, 0, false, fal",
+   1.18,
+   92
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t64x128x64x4_kst5_w4x2x1_gm0_bias0_lnt_pft_0",
+   1.12,
+   92
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::float8_copy_kernel_c",
+   1.01,
+   48
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "aiter::mxfp4_moe_sort_kernel<256, 32, 16, 32, false>(unsigned char*, unsigned char*, int const*, int const*, int, int, i",
+   0.98,
+   92
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<4, at::native::bfloat16tofloat32_copy_kernel_cuda(at::TensorIteratorBase&)::{l",
+   0.93,
+   92
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "aiter::add_rmsnorm_quant_kernel<std::bfloat16_t, std::bfloat16_t, 256, 16, false, false, true, 1, false>(std::bfloat16_t",
+   0.88,
+   184
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t128x64x64x2_ks1_w4x1x1_gm0_bias0_lnt_pft_0",
+   0.77,
+   69
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native::index_put_kernel_impl<at::native::",
+   0.74,
+   138
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<4, at::native::bfloat16_copy_kernel_cuda(at::TensorIteratorBase&)::{lambda(flo",
+   0.71,
+   92
+  ],
+  [
+   "MLA attention (sparse attn + metadata + rope/cache)",
+   "_ZN5aiter45fused_qk_rope_concat_and_cache_mla_seg_kernelIDF16bDB8_S1_Li512ELi64ELi0ELb1ELb1ELi8ELi4ELb1ELb0ELb0ELb0ELb1E",
+   0.71,
+   24
+  ],
+  [
+   "MLA attention (sparse attn + metadata + rope/cache)",
+   "_fused_sigmoid_mul_fp8_per_token_quant_kernel",
+   0.63,
+   48
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t64x32x64x7_kst5_w4x1x1_gm0_bias0_lnt_pft_0",
+   0.62,
+   92
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl_nocast<at::native::bfloat16tofloat32_co",
+   0.6,
+   138
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "aiter::mxfp4_moe::moe_sort_quant::sort_quant_kernel_impl<896, 16, 16, 3584, 128, 1024, true, false>(int, __hip_bfloat16 ",
+   0.59,
+   92
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "_gather_kda_state_kernel",
+   0.55,
+   138
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "_ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li256ELi8ELi1ELb0ELb0ELb0ELb0ELb1ELb1ELb0EEEvPT0_PvPT_S6_S6_PKS5",
+   0.5,
+   48
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "triton_poi_fused_add_0",
+   0.46,
+   10
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "k2_c_gluon_C_32_K_128_V_128_BW_64_HAS_H_IN_1_STORE_FINAL_1_STATE_V_FIRST_1_PAGED_CACHE_0_PAGED_H_IN_0_NUM_WARPS_4_NORM_0",
+   0.44,
+   69
+  ],
+  [
+   "MoE routing/sort/quant/reduce",
+   "aiter::opus_moe_sorting_entry<aiter::MoeSortingChunkCountKernel<aiter::MoeSortingChunkProblem<false, true> >, aiter::Moe",
+   0.43,
+   92
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<16, at::native::FillFunctor<c10::Float8_e4m3fn>, std::array<char*, 1ul> >(int,",
+   0.39,
+   48
+  ],
+  [
+   "Memcpy/memset",
+   "Memcpy DtoD (Device -> Device)",
+   0.31,
+   60
+  ],
+  [
+   "KDA (conv1d + chunk kernels + gated norm + state)",
+   "_copy_checkpoints_kernel",
+   0.31,
+   69
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t16x16x64x3_ks1_w1x1x1_gm0_bias0_lnt_pft_0",
+   0.3,
+   69
+  ],
+  [
+   "DSA indexer (logits + top-k + k cache)",
+   "aiter::cp_gather_indexer_k_quant_cache_kernel<8, 32>(char const*, char*, char*, int const*, int const*, int, long, long,",
+   0.29,
+   48
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::_scatter_gather_elementwise_kernel<256, 4, at::native::_cuda_scatter_gather_internal_kernel<false, at::nativ",
+   0.28,
+   51
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "triton_poi_fused_copy_select_0",
+   0.28,
+   2
+  ],
+  [
+   "MLA attention (sparse attn + metadata + rope/cache)",
+   "kn_mla_reduce_v1_ps<MlaReduceKernelV1Traits<512, 16, 1>, float, std::bfloat16_t>(MlaReduceKernelV1Params, MlaReduceKerne",
+   0.27,
+   48
+  ],
+  [
+   "Drafter (DSpark propose + draft KV)",
+   "at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<2u>, unsigne",
+   0.24,
+   2
+  ],
+  [
+   "Memcpy/memset",
+   "Memcpy HtoD (Host -> Device)",
+   0.22,
+   35
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<int>, std::array<char*, 3ul> >(int, at::native:",
+   0.21,
+   48
+  ],
+  [
+   "Dense GEMM bf16",
+   "hgemm_bf16_t64x64x64x8_kst5_w4x2x1_gm0_bias0_lnt_pft_0",
+   0.21,
+   24
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<int>, std::array<char*, 2ul> >(int, at::n",
+   0.2,
+   50
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at::TensorIteratorBa",
+   0.19,
+   48
+  ],
+  [
+   "Norm/quant/elementwise/misc",
+   "compute_cuda_kernel<long>(long const*, long const*, long*, long, long)",
+   0.16,
+   2
+  ],
+  [
+   "Dense GEMM a8w8 (fp8)",
+   "ck::kernel_gemm_xdl_cshuffle_v3_multi_d_b_preshuffle<ck::GridwiseGemmMultiD_xdl_cshuffle_v3_b_preshuffle<ck::tensor_layo",
+   0.16,
+   25
+  ]
+ ],
+ "comm_split": [
+  [
+   "Comm: all-reduce (TP)",
+   "aiter::all_reduce_",
+   "void aiter::lamportAllReduceTwoShotWaveSplit<std::bfloat16_t",
+   274.11
+  ],
+  [
+   "Comm: all-gather (DCP)",
+   "nccl:_all_gather_base",
+   "ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<4096ul>)",
+   49.1
+  ],
+  [
+   "Comm: all-gather (DCP)",
+   "?",
+   "void aiter::allgather_vec<half, 8>(aiter::RankData*, aiter::",
+   39.27
+  ],
+  [
+   "Comm: all-gather (DCP)",
+   "?",
+   "void aiter::allgather_lastdim<std::bfloat16_t, 8>(aiter::Ran",
+   25.21
+  ],
+  [
+   "Comm: all-reduce (TP)",
+   "aiter::qr_all_reduce",
+   "void aiter::allreduce_prototype_twoshot<aiter::AllReduceTwos",
+   4.14
+  ],
+  [
+   "Comm: all-reduce (TP)",
+   "nccl:broadcast",
+   "ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<4096ul>)",
+   0.01
+  ]
+ ]
+}

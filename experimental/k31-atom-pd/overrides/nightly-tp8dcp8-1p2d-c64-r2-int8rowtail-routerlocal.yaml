@@ -1,0 +1,46 @@
+# = nightly-tp8dcp8-1p2d-c64-r2-int8rowtail.yaml + plan item #8 on the prefill (notes/TP8_DCP8_ROUTER_LOCAL_ROWS_2026-12-10.md):
+# router gate + latent down on local rows (ATOM_K3_ROW_TAIL_LOCAL_FRONT) and exact row-tail gathers on ca's IPC gather
+# (ATOM_K3_ROW_TAIL_FLY_AG_CA). Launch with ROWTAIL_AITER=1 PREFILL_ATOM_SRC=src/atom-k31-tp8-router-local
+# DECODE_ATOM_SRC=src/atom-k31-tp8-decode-r2b.
+# R2 + validated single-node pieces (notes/TP8_DCP8_KERNEL_WORK_PLAN_2026-12-10.md "Validation results"): prefill MoE
+# row-tail reduce-scatters in fly INT8 (-7.3% per 8K step, GSM8K 0.9925; overlap off). Launch with ROWTAIL_AITER=1
+# PREFILL_ATOM_SRC=src/atom-k31-tp8-rowtail-comm DECODE_ATOM_SRC=src/atom-k31-tp8-decode-r2b (mono on, -5..-15% step).
+# R2: 1P TP8/DCP8 + 2D TP8/DCP8 (vLLM layout), C=64. notes/TP8_DCP8_KERNEL_WORK_PLAN_2026-12-10.md section 3.
+# Prefill tree src/atom-k31-tp8-prefill-r2 (2316b3a7a + #4335 + #4258 + #4061 [+ #4324] + stream priority [+ supersede]);
+# decode tree src/atom-k31-tp8-decode-r2 (mono 7f5d7675e + #3622 + #3628 + #4226).
+# Trees and TP8 GEMM tables come from the launcher: R2=1 driver/launch_tp8dcp8.sh (PREFILL_ATOM_SRC, DECODE_ATOM_SRC,
+# TP8_GEMM=1). As built (2026-12-10): #4324 not taken; #4323 (pinned-upload numpy fill) taken; supersede ported but off
+# here (OFFLOAD_STATE_SUPERSEDE null; -r2-supersede.yaml turns it on).
+name_suffix: -nightly-tp8dcp8-1p2d-c64-r2-int8rt-rl
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_K3_ROW_TAIL_COMM: "fly"
+      ATOM_K3_ROW_TAIL_FLY_LEVEL: "int8"
+      ATOM_K3_ROW_TAIL_LOCAL_FRONT: "1"
+      ATOM_K3_ROW_TAIL_FLY_AG_CA: "1"
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null          # PP-stage split, no effect at TP8
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      HSA_USERPTR_FOR_PAGED_MEM: "0"         # GTT host tier (held the full hour in 0146Z)
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "72"       # was 96; 8 x (72 + 48) = 960 GB on NUMA 0
+      OFFLOAD_STATE_CPU_SIZE: "48"           # was 16 (499 entries ~ 300 s); 48 -> ~1.5K entries
+      OFFLOAD_STATE_SUPERSEDE: null          # "1" only if the supersede port is in the prefill tree
+      ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120" # ROCm/ATOM#4335
+      ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "4096"
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      # ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD: "1000000"   # only if D2 passed (row-shard off, INT4 quick-reduce)
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      ATOM_K3_MONO_DCP_PD_DECODE: "1"        # only if D3 passed; else null and DECODE_ATOM_SRC unset
+    args:
+      gpu-memory-utilization: 0.90

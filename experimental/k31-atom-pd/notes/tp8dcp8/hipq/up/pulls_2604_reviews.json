@@ -1,0 +1,548 @@
+[
+  {
+    "id": 5545873079,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABSo9Otw",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "Reviewed at c9963a084. I also read the HIP runtime source this relies on: ROCm/clr at `rocm-7.1.1` and `rocm-7.2.4`, where the relevant functions are identical. The \"least-used queue\" model in the docstring holds. But it also shows that the padding works through a tie-break, not by construction, and points to a fix that doesn't need padding.\n\n**How a stream gets a hardware queue**\n- A stream binds a queue at creation and keeps it until it is destroyed. `VirtualGPU::create` calls `Device::acquireQueue` (`rocvirtual.cpp:1831`). Idle queues are released only with `DEBUG_HIP_DYNAMIC_QUEUES=1`, which defaults to false.\n- Queues are pooled **per priority**, Low / Normal / High (`queuePool_[qIndex]`). CU-masked streams have a separate pool (`queueWithCUMaskPool_`). Each pool is capped at `GPU_MAX_HW_QUEUES`.\n- Once a pool is full, `Device::getQueueFromPool` (`rocdevice.cpp:2825`) picks the queue with the **lowest refCount** (`std::min_element`). Ties go to the first entry in map order, and `QueueCompare` (`rocdevice.hpp:681`) orders by the `hsa_queue_t*` address, or by queue id under dynamic queues.\n- A graph's parallel streams are created at instantiate in `GraphExec::CreateStreams` (`hip_graph_internal.cpp:806`). There are up to `DEBUG_HIP_FORCE_GRAPH_QUEUES` of them, they are **always `Priority::Normal`**, and they live as long as the GraphExec. Successive graphs therefore spread least-used across the Normal pool and periodically land on the launch stream's queue. That matches the odd/even pattern you saw.\n\n**What that means for the padding.** When counts are equal, the `n - 1` pad streams take the first `n - 1` queues in address order, and the graph's parallel stream gets the one that sorts last. This keeps the parallel stream off the launch queue only while the launch queue does not sort last, which is likely here because it was created first. If the counts start uneven (some other stream created along the way) or the address order differs, every graph's parallel stream can land on the launch queue deterministically. Nothing in the mechanism targets \"not the launch queue\".\n\n**A structural alternative (not measured).** Since pools are per priority and graph parallel streams are always Normal, capturing and replaying the graphs from a **High-priority stream** puts the launch queue in a different pool, so a Normal-priority parallel stream can never share it. Examples are `torch.cuda.Stream(priority=-1)` or `hipStreamCreateWithPriority`; a CU-masked stream would also work. That needs no pad streams, leaks nothing, and covers every capture path that launches from that stream (PIECEWISE, draft, attn_ffn). It is worth checking that a High-priority launch queue has no scheduling side effects on the other streams.\n\n**Coverage and lifetime of the current version**\n- `_pad_graph_queues()` runs only before the manual FULL capture. The PIECEWISE branch `continue`s before it, and PIECEWISE is the default for every model except V4.1 (`config.py:2418-2423`). So `ATOM_GRAPH_QUEUE_PAD=auto` silently does nothing there, including with `ATOM_DUAL_STREAM_PIECEWISE=1`.\n- The draft graphs captured afterwards by `drafter.warmup_draft_graphs` get no pad, although DSpark passes `alt_stream` into them, so they also carry a dual-stream branch.\n- `capture_tbo_graph` can instantiate more than one parallel stream, but the pad count is fixed at `queues - 1` (unverified).\n- `ATOM_GRAPH_QUEUE_PAD` is not in `PERFORMANCE_KEYS` (`atom/benchmarks/results/metadata.py`), so runs with and without it record identical metadata despite a ~2% difference.\n\nDetails inline.\n",
+    "state": "COMMENTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5545873079",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5545873079"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-10-16T09:41:39Z",
+    "commit_id": "c9963a08412c1b9c40f072087c2fb25874121089"
+  },
+  {
+    "id": 5596143766,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABTY5glg",
+    "user": {
+      "login": "ZhangLirong-amd",
+      "id": 219599949,
+      "node_id": "U_kgDODRbUTQ",
+      "avatar_url": "https://avatars.githubusercontent.com/u/219599949?u=a7af39366c8b53d8fc5baf6fd9ee5834a0e886cd&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/ZhangLirong-amd",
+      "html_url": "https://github.com/ZhangLirong-amd",
+      "followers_url": "https://api.github.com/users/ZhangLirong-amd/followers",
+      "following_url": "https://api.github.com/users/ZhangLirong-amd/following{/other_user}",
+      "gists_url": "https://api.github.com/users/ZhangLirong-amd/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/ZhangLirong-amd/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/ZhangLirong-amd/subscriptions",
+      "organizations_url": "https://api.github.com/users/ZhangLirong-amd/orgs",
+      "repos_url": "https://api.github.com/users/ZhangLirong-amd/repos",
+      "events_url": "https://api.github.com/users/ZhangLirong-amd/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/ZhangLirong-amd/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "Two issues before this can go in:\n\n**1. The description doesn't match the code.** The description describes `ATOM_GRAPH_QUEUE_PAD=auto`, which creates `GPU_MAX_HW_QUEUES - 1` idle streams via `hipStreamCreateWithFlags` (`_pad_graph_queues`). The code implements something different: `ATOM_HIGH_PRIORITY_COMPUTE_STREAM`, which moves the runner thread onto a High-priority stream. There is no `_pad_graph_queues` in the diff. So the results here don't validate the current implementation: +2.2% TPS, bs32 69.7 → 66.4 ms, and the SWE-Bench accuracy. Could you update the description and rerun the profile (even batch sizes overlapping), the end-to-end benchmark, and accuracy with this version?\n\n**2. It cancels V4.1's TBO comm-stream priority.** `UBatchWrapper` takes its compute stream from the main thread's `torch.cuda.current_stream()` (`ubatch_wrapper.py:118`). With this flag on, that becomes the High-priority stream. V4.1 already creates the TBO comm stream at `priority=-1` (`DeepseekV41MetadataBuilder.tbo_comm_stream_priority`), so communication runs ahead of the other microbatch's compute. With both streams at High, that ordering is gone. And by this PR's own reasoning (hardware queues are pooled per priority), compute and comm now share a pool, which is the queue-sharing serialization this PR is trying to avoid. Please either skip the switch when TBO is enabled, or document that the two must not be combined.\n",
+    "state": "COMMENTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5596143766",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5596143766"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-10-21T07:12:39Z",
+    "commit_id": "5191020f5d68cb2d1cc0486f75df00fbdef69818"
+  },
+  {
+    "id": 5608242408,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABTkb86A",
+    "user": {
+      "login": "ZhangLirong-amd",
+      "id": 219599949,
+      "node_id": "U_kgDODRbUTQ",
+      "avatar_url": "https://avatars.githubusercontent.com/u/219599949?u=a7af39366c8b53d8fc5baf6fd9ee5834a0e886cd&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/ZhangLirong-amd",
+      "html_url": "https://github.com/ZhangLirong-amd",
+      "followers_url": "https://api.github.com/users/ZhangLirong-amd/followers",
+      "following_url": "https://api.github.com/users/ZhangLirong-amd/following{/other_user}",
+      "gists_url": "https://api.github.com/users/ZhangLirong-amd/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/ZhangLirong-amd/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/ZhangLirong-amd/subscriptions",
+      "organizations_url": "https://api.github.com/users/ZhangLirong-amd/orgs",
+      "repos_url": "https://api.github.com/users/ZhangLirong-amd/repos",
+      "events_url": "https://api.github.com/users/ZhangLirong-amd/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/ZhangLirong-amd/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "",
+    "state": "DISMISSED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5608242408",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5608242408"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-10-22T01:31:50Z",
+    "commit_id": "7bb3b6b4d264f83583d6d6d5351e5e59c7da6ad5"
+  },
+  {
+    "id": 5610569379,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABTmp-ow",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "Thanks for switching to the priority-pool approach and for the overlap measurement. Re-read at 7bb3b6b4d. Description, TBO guard and the decode pool all look right to me; one thing I think needs handling before the flag is used with P/D, and two small ones inline.\n\n**Mooncake slot-state gather loses its ordering with the forward.** `_execute_block_slot_transfer` (`mooncake_connector.py:3048-3053`, outside this diff) runs on a `_send_executor` thread and does `self._gather_slot(src_slot, pool_idx)` followed by `torch.cuda.current_stream().synchronize()`. `torch.cuda.set_stream` is per thread, so that thread's current stream is still the default stream. Until now the forward also ran on the default stream, so the gather was implicitly queued behind the prefill's slot/compressor-state writes. With the flag on, the forward runs on the High stream (a torch stream, which does not sync with the default stream, as the new comment notes), and this path neither receives `kv_cache_ready_event` nor waits on anything. A gather can then copy compressor state the prefill has not finished writing into staging, and decode continues from it. The window is small (the transfer usually starts well after the prefill), so it would show up as rare, load-dependent accuracy loss on V4/V4.1 P/D rather than a crash. The staged-index path already handles this by waiting on the ready event on `_send_worker_stream()`; passing `kv_cache_ready_event` into `_execute_block_slot_transfer` and doing the same before `_gather_slot` would fix it.\n\n(I also checked the HIP side for RapidServe's constrained mode: CU-masked streams come from `queueWithCUMaskPool_`, a separate pool, so the masked decode streams can't share a queue with the graph's Normal streams either. No change needed there.)",
+    "state": "COMMENTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5610569379",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5610569379"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-10-22T07:21:49Z",
+    "commit_id": "7bb3b6b4d264f83583d6d6d5351e5e59c7da6ad5"
+  },
+  {
+    "id": 5715070590,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABVKUOfg",
+    "user": {
+      "login": "valar-cop",
+      "id": 350155023,
+      "node_id": "U_kgDOFN7xDw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/350155023?u=659f95f3c75f81862bc6a15ae3942682088ee36e&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valar-cop",
+      "html_url": "https://github.com/valar-cop",
+      "followers_url": "https://api.github.com/users/valar-cop/followers",
+      "following_url": "https://api.github.com/users/valar-cop/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valar-cop/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valar-cop/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valar-cop/subscriptions",
+      "organizations_url": "https://api.github.com/users/valar-cop/orgs",
+      "repos_url": "https://api.github.com/users/valar-cop/repos",
+      "events_url": "https://api.github.com/users/valar-cop/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valar-cop/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "not ready yet.. the mooncake change breaks chunked P/D transfer even without the flag\n\nany perf number? ci never ran on this head commit, and no test for the chunked path..",
+    "state": "COMMENTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5715070590",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "NONE",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5715070590"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-10-30T16:05:24Z",
+    "commit_id": "9ffd7cfa1a75a6931c464a46542b3c0f4406c585"
+  },
+  {
+    "id": 5873902591,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABXhyj_w",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (4)\n\n1. **Pass the ready event to the chunked final-state transfer.** `mooncake_connector.py:2821-2829` calls `_execute_block_slot_transfer` without `kv_cache_ready_event` and without `blocks_only`, so whenever `_gather_slot` is set and `consumer_staging_addr != 0` it hits the new `RuntimeError` at `:3772`. That breaks every chunked P/D transfer that uses slot staging, even with the flag off (credit @valar-cop). Look up the request's event as `:2465` does, or wait on the handoff/last-chunk event, and pass it through. The `= None` default at `:3535` hides this, so make the parameter required.\n2. **Don't leak the staging slot when the transfer raises.** `_staging_slots.acquire()` runs at `:3767` before the raise at `:3772`, and the only release is at `:3812`, which the raise skips. The send-worker handler doesn't release it either, and `SlotPool.acquire` has no timeout, so the pool drains and the send workers hang (credit @valar-cop). Check the event before calling `acquire`, and release the slot in a `try/finally`.\n3. **Add a test for the staged slot gather.** Every existing test sets `_gather_slot = None` (`tests/test_pd_chunked_transfer.py:604`, `tests/test_gdn_state_relocation.py:469`), which is why item 1 got through CI. Cover three things: the chunked final-state call with `_gather_slot` set, the non-chunked wait-then-gather, and the slot-only branch of `record_kv_cache_ready` (`:1640`).\n4. **Make the RapidServe prefill pool match the decode pool, or document why it shouldn't.** `model_runner.py:4876` still builds the prefill fallback with `torch.cuda.Stream()` at Normal priority, while the decode fallback at `:4897` is now High. As a result, the flag doesn't cover RapidServe prefill, and decode now outranks it (credit @valar-cop). Either build it with `_new_compute_priority_stream()` or state the limitation. Also fix the `_new_compute_priority_stream` docstring (`:989`): \"every stream the runner computes on\" is false, because the prefill and CU-masked streams don't go through it.\n\n---\n<sub>Re-reviewed at 9ffd7cfa1a. Already fixed: TBO guard (`compute_stream.py:28`), per-thread semantics in the docstring and env doc, the shared stream builder for the decode pool, CPU tests for the flag-off/TBO/on branches, the updated description and numbers, and `PERFORMANCE_KEYS`. Pre Checkin is green; the heavy CI jobs haven't run.</sub>\n",
+    "state": "CHANGES_REQUESTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5873902591",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5873902591"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-12T11:48:03Z",
+    "commit_id": "9ffd7cfa1a75a6931c464a46542b3c0f4406c585"
+  },
+  {
+    "id": 5892873657,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABXz4duQ",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (3)\n\n1. **Update the five tests that still call `_execute_block_slot_transfer` without the new argument.** `kv_cache_ready_event` is now a required positional parameter (`mooncake_connector.py:3690`), but `tests/test_mha_pp_pd_transfer.py:172` and `tests/test_v41_index_layout.py:236` still pass six arguments. As a result, `test_a_producer_that_may_not_cut_heads_is_refused[True]`, `test_the_state_slot_path_refuses_a_head_cut` and the three cases of `test_pd_checks_physical_layout_before_writing` fail with `TypeError` at this head. All five pass at the merge base `5b744ee31`. Pass `None` in both places, as you did in `test_deepseek_v4_transfer_regions.py`. Pre Checkin hasn't run on this head (the workflows are `action_required`), which is why CI hasn't caught this yet.\n2. **Order the consumer's slot scatter before decode reads the state.** This is the receive-side twin of the gather fix. `_complete_recv` (`mooncake_connector.py:4452-4456`) runs on the `mooncake-notify-listener` thread. It enqueues `_scatter_slot`, an async `copy_` (`deepseek_v4_attn.py:4719`), on that thread's default stream, with no event and no sync. It then releases the staging slot and adds the request to `done_recving`. With the flag on, the decode forward runs on the High stream, so nothing makes its read of `compute_slot` wait for the scatter. V4/V4.1 P/D decode can then start from a partly written compressor state. Probe: `probes/test_probe_consumer_scatter.py`. A `torch.cuda.current_stream().synchronize()` right after the scatter, before `release(pool_idx)`, fixes it. It also stops the next RDMA from overwriting a staging row that a scatter is still reading. Also add a CPU test.\n3. **Make the RapidServe pool test run on CPU CI, and cover the failure arm of the new `finally`.** `test_rapidserve_prefill_and_decode_pools_share_a_priority` and the other two `needs_cuda_build` tests use only `_FakeStream`/`_FakeEvent`, but they are skipped whenever there is no device. That means the item-4 fix from the last round is never exercised by Pre Checkin. Also add a case where `_rdma_write` or `_gather_slot` raises and assert that `_staging_slots.free == [0]`. Nits: `model_runner.py:5048` (\"postprocess ... always runs on default stream\") is now wrong when the flag is on. The `docs/environment_variables.md` row is about 1.5k characters; consider moving the HIP mechanism and the Kimi numbers into a note below the table.\n\n---\n<sub>Re-reviewed at 2eace40805. Already fixed: chunked final-state call now gets the request's ready event, keyed by `state.req_id` (`:2909`), and the parameter has no default; the event is checked before `acquire` (`:3897`) and the slot is released in `try/finally` (`:3945-3950`); staged-gather tests for the chunked path, the missing-event path and the slot-only `record_kv_cache_ready` branch (the non-chunked test only checks the argument plumbing); the prefill pool and the decode pool now share `_new_pool_fallback_stream` (`model_runner.py:5355`, `:5376`), and the `_new_compute_priority_stream` docstring is corrected.</sub>\n",
+    "state": "CHANGES_REQUESTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5892873657",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5892873657"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-13T14:37:13Z",
+    "commit_id": "2eace40805a165291a19026ce15e96c3cd1afc6f"
+  },
+  {
+    "id": 5900246586,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABX66eOg",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (2)\n\n1. **Synchronize the send-worker stream before the staging slot goes back to the pool, even when the gather raises.** In `_execute_block_slot_transfer` (`mooncake_connector.py:3908-3914`), `stream.synchronize()` only runs if `_gather_slot` returns. The `finally` at `:3945-3950` still releases the slot when it raises. `gather_slot` (`deepseek_v4_attn.py:4700`) loops over the arenas, so if a later copy raises, the earlier copies are still in flight on a stream nobody waits on, and the next worker can take the same row. The two sibling gathers already handle this with a `finally: stream.synchronize()`: `_gather_mla_rows` (`:3604`) and `_execute_staged_index_layer_chunk` (`:3631-3635`, whose comment says \"even a gather that raised must have finished writing it\"). Use the same `try/finally` here. Probe: `probes/test_probe_gather_raise_sync.py`. In `test_a_raised_staged_slot_transfer_returns_its_slot[_gather_slot]`, also assert `stream.synchronized == 1`.\n2. **Fix the other stale \"default stream\" comment, and get CI to run on this head.** `model_runner.py:5021-5023` (the `forward` header) still says postprocess \"stays on the default stream\", which contradicts the comment you fixed at `:5048-5050` in the same function. All five workflows are `action_required` at 41dcb8c55, so Pre Checkin and the GPU jobs haven't run since 9ffd7cf. Optional: `tests/test_high_priority_compute_stream.py` compiles and `exec`s methods pulled from the module source. `test_model_runner_staging_fence.py` only inspects the AST. Moving `_new_compute_priority_stream`/`_enter_compute_stream` into `compute_stream.py` as free functions (they need only `torch` and the flag) would let the test import them directly.\n\n---\n<sub>Re-reviewed at 41dcb8c553. Already fixed: the five stale `_execute_block_slot_transfer` callers now pass `None` (`test_mha_pp_pd_transfer.py:173`, `test_v41_index_layout.py:236-245`), and all five tests pass on CPU. The consumer scatter is now followed by `torch.cuda.current_stream(self._cuda_device).synchronize()` before `release` and `done_recving` (`mooncake_connector.py:4463`), with an order test (`test_pd_pp.py:1238`). The RapidServe pool test and the flag tests run without a GPU (8/8 pass on CPU). There is a failure-arm test for `_gather_slot`/`_rdma_write` raising. The `:5048` comment is updated, and the env doc moved into a note below the table.</sub>\n",
+    "state": "COMMENTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5900246586",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5900246586"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-14T01:03:30Z",
+    "commit_id": "41dcb8c553536267cea27f248d9094634aa26904"
+  },
+  {
+    "id": 5953986352,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABYuKfMA",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (2)\n\n1. **Pass `None` in the `_execute_block_slot_transfer` caller that came in with the main merge.** `_run_slot_transfer` (`tests/test_pd_pp.py:2087-2095`, added on main by #3069) still passes seven arguments. Because `kv_cache_ready_event` is now required, `test_pp_stage_relayouts_kv_and_splits_kda_state_for_a_dcp_tp_consumer` and the three `test_a_tp_split_the_state_cannot_take_is_refused` cases fail with `TypeError` at this head (4 failed / 361 passed on CPU). Add `None` after `\"req-1\"`. Pre Checkin would catch this, but all seven workflows on 7b66c6ec4 are `action_required`.\n2. **Stop the consumer's scatter sync from waiting for the decode forward when the flag is off.** The sync I suggested last round runs `torch.cuda.current_stream(self._cuda_device).synchronize()` (`mooncake_connector.py:4709`) on the `mooncake-notify-listener` thread. With the flag off, that stream is the null stream, and the decode forward is enqueued there too. So every landed state slot blocks the listener, and every notification queued behind it, until the in-flight decode step drains. That is a new per-request cost on the default V4/V4.1/GDN P/D path. Run `_scatter_slot` under `with torch.cuda.stream(s)` on a private listener stream (as `_send_worker_stream()` does on the send side), then call `s.synchronize()`. This orders the scatter in both modes, still protects the staging row, and never waits on the forward. In `test_a_landed_state_slot_is_scattered_before_the_request_is_done`, assert the sync targets that stream.\n\nMinor, optional: `atom/models/deepseek_v41/mono/round/post_verify.py:31` and the `ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD` doc row still say \"default stream\", which is wrong when the flag is on. The ast+exec pool-builder test could import a free `pool_fallback_stream(compute_stream, device)` from `compute_stream.py` instead.\n\n---\n<sub>Re-reviewed at 7b66c6ec44. Already fixed: the staged slot gather now runs in `try/finally: stream.synchronize()` (`mooncake_connector.py:4149-4160`), and the raise test asserts `stream.synchronized == 1`. The `forward` header comment is corrected (`model_runner.py:4949`). The stream builders moved into `compute_stream.py` as free functions, so the flag tests import them directly. All three production callers pass the ready event. The flag/TBO/pool tests pass on CPU.</sub>\n",
+    "state": "CHANGES_REQUESTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5953986352",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5953986352"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-18T09:38:56Z",
+    "commit_id": "7b66c6ec447bbbb30f6c87d05a027b8334fc1218"
+  },
+  {
+    "id": 5968206731,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABY7ubiw",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (1)\n\n1. **Switch the runner onto the High stream only after the weights are loaded.** With `ATOM_HIGH_PRIORITY_COMPUTE_STREAM=1`, `enter_compute_stream` runs at `model_runner.py:879`, before `_build_and_load_model` (`:944`) and `drafter.load_model` (`:976`). Weight loading hands each `weight_loader` call to a thread pool (`loading_core.py:228-231`, 16 threads by default). Those threads launch on the legacy null stream, which a non-blocking torch stream is not ordered against. Two things on the High stream are left unordered against them. The parameter init `zero_`s (e.g. `moe.py:1687`) can land after a loaded weight. `process_weights_after_loading` and the aiter shuffles (`loader.py:395-407`) can read before the last copy lands, because the drain (`loading_core.py:334-337`) only waits on `future.result()`. Loaders whose last GPU op is a device kernel are exposed: `_zero_pad_tail` (`linear.py:242`, via `:2110`/`:2906`), and copies into narrowed views (`moe.py:4808-4810`, `linear.py:2893-2897`, `qwen4_exp.py:218/226`). The window is small, but the result would be silently wrong weights, and this could not happen before, because everything shared one stream. Fix: call `enter_compute_stream` after the model and drafter are loaded (it already does `torch.cuda.synchronize` first), or do `torch.cuda.synchronize(device)` before and after the threaded load.\n\nNits (optional):\n- `post_verify.py:31`, the `ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD` doc row and `model_runner.py:5358` still say \"default stream\".\n- In `_complete_recv` (`mooncake_connector.py:4603-4607`), if `_scatter_slot` raises, the stream is not synchronized and the staging row is never released. The gather side now has a `try/finally` for this.\n\nPre-existing (not blocking; this PR does not cause it): `block_manager.py:2107` queues a paged-state checkpoint restore for a remote-prefill request that hits the local prefix cache, and Mooncake never cancels it. On an idle decode node the restore runs in the request's first decode, after the transferred state was scattered (`scheduler.py:3151-3155`), so it overwrites it. Consider `cancel_queued_restore` for `do_remote_prefill`, as `native_state_scheduler.py:583` already does for offload.\n\nCI: every workflow except the docs build is `action_required` at this head, so Pre Checkin and the GPU jobs have not run.\n\n---\n<sub>Re-reviewed at cfe05cbec5 (Deep; 4 hunters, 4 verifiers, 1 gap pass). Already fixed: `_run_slot_transfer` passes `None` (`tests/test_pd_pp.py:2131-2140`). The landed-state scatter runs on a private stream and is synchronized before release and `done_recving` (`mooncake_connector.py:4603-4606`), with a test that forbids waiting on the current stream. This does not race a slot's previous owner, because `_post_queued_write_requests` synchronizes the device before any write request goes out (`:2209`).</sub>\n",
+    "state": "CHANGES_REQUESTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5968206731",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5968206731"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-19T01:59:06Z",
+    "commit_id": "cfe05cbec54ea2475f7a6a3f71ad9a8f72431abe"
+  },
+  {
+    "id": 5968398108,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABY76HHA",
+    "user": {
+      "login": "valar-cop",
+      "id": 350155023,
+      "node_id": "U_kgDOFN7xDw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/350155023?u=659f95f3c75f81862bc6a15ae3942682088ee36e&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valar-cop",
+      "html_url": "https://github.com/valar-cop",
+      "followers_url": "https://api.github.com/users/valar-cop/followers",
+      "following_url": "https://api.github.com/users/valar-cop/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valar-cop/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valar-cop/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valar-cop/subscriptions",
+      "organizations_url": "https://api.github.com/users/valar-cop/orgs",
+      "repos_url": "https://api.github.com/users/valar-cop/repos",
+      "events_url": "https://api.github.com/users/valar-cop/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valar-cop/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "some changes needed..\n\nci green.",
+    "state": "COMMENTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5968398108",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "NONE",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5968398108"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-19T02:23:56Z",
+    "commit_id": "cfe05cbec54ea2475f7a6a3f71ad9a8f72431abe"
+  },
+  {
+    "id": 5992102333,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABZSg5vQ",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (3)\n\n1. **Reuse `_send_worker_stream()` for the receive-side scatter instead of copying it.** `_recv_scatter_stream()` and `self._recv_scatter_streams` (`mooncake_connector.py:2287-2300`, `:1245`) are the same four statements as `_send_worker_stream()` / `_send_worker_streams` (`:2275`, `:1244`) apart from the attribute name. A connector is either a producer or a consumer (`:1062-1065`), so no thread ever uses both, and `threading.local` already gives each thread its own stream. Keep one helper with a role-neutral name (e.g. `_thread_stream()`), call it from `_complete_recv` (`:4596`) and the four send sites, and update the test fakes (`test_pd_pp.py:1346/1401/2309/2373/2835`, `test_pd_chunked_transfer.py:686`, `test_pd_mla_landing.py:846`, `test_pd_mla_staging.py:151/268/527/794-795`). We checked this change on a copy: same pass/fail counts as head.\n2. **Fix the stream comments that are wrong at this head.** This covers the PR's own new text plus the round-6 nits, which are still open:\n   - `mooncake_connector.py:2290-2292` and `:4593-4595`: \"the listener's current stream is the null stream unless the runner moved off it\". `set_stream` is per thread, so the listener is always on the null stream. What the flag changes is whether decode also runs there. Suggested: \"this thread's current stream is the null stream, which is also the forward's stream unless ATOM_HIGH_PRIORITY_COMPUTE_STREAM moved the runner off it, so synchronizing it would hold every notification behind the in-flight decode step.\"\n   - `:4045-4046`: \"As in `_gather_mla_rows`\". No function has that name; it means `_write_staging_slot`.\n   - `compute_stream.py:25` and the docs note's TBO paragraph say only V4.1 runs a High TBO comm stream. V4 sets `tbo_comm_stream_priority = -1` too (`deepseek_v4_attn.py:462`).\n   - Still \"default stream\" when the flag is on: `post_verify.py:31`, the `ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD` row (`docs/environment_variables.md:282`), and `model_runner.py:5222-5223` / `:5258`.\n   - Also say in the doc note that plugin mode (vLLM/SGLang) ignores the flag, because `ModelRunner` never runs there.\n3. **Bring the description, i.e. the squash text, in line with the code.**\n   - \"There are no extra streams to own or destroy\" is no longer true: the PR adds per-listener scatter streams and High pool fallback streams.\n   - test_envs is now 127 passed (117 before), not 111/101.\n   - `_enter_compute_stream` is now `compute_stream.enter_compute_stream`.\n   - Add a section on the Mooncake changes that also run with the flag off, all on DeepSeek-V4 P/D:\n     - the slot gather now runs on the send-worker stream after `wait_event`, and raises if the ready event is missing;\n     - `record_kv_cache_ready` now also records for slot-only producers;\n     - the scatter now runs on a private stream, which is synchronized before the row is released and before `done_recving`.\nPre-existing (not required for this PR): if `_scatter_slot` or its sync raises in `_complete_recv`, the request never reaches `done_recving` or `failed_recving` and waits forever. The PR now returns the row, but the request is still lost; routing the raise to `_fail_recv(req_id)` would fix that. The `block_manager.py:2107` queued-restore issue from last round is still open.\n\n---\n<sub>Reviewed at 7c583c38ca (Deep; 4 hunters, 6 verifiers, 1 gap pass, plus an independent pass B). Already fixed: the High-stream switch now runs after the model and drafter load (`model_runner.py:969`, with a test), a raised scatter returns its staging row even if `synchronize` raises, and all r1-r5 asks. Checked and fine: the scatter cannot race a slot's previous owner, because of the device sync at `:2198`; the per-prefill ready event (about 1-2.5 µs) is what the required-event design needs. CI: every workflow except docs is `action_required`, so nothing ran at this head.</sub>\n",
+    "state": "CHANGES_REQUESTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5992102333",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-5992102333"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-11-20T11:41:02Z",
+    "commit_id": "7c583c38caf6ce5b380209909f03ff478d819317"
+  },
+  {
+    "id": 6145273314,
+    "node_id": "PRR_kwDOQQ5Hkc8AAAABbklt4g",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?u=ac3c08fa8ee88d18cff37d76416331dabc717ba7&v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "## ⚠️ Action required before merge (5)\n\nThanks for the round. All three items from the 11-20 review are done at this head, and nothing from earlier rounds has regressed:\n\n1. **One per-thread stream helper.** `_thread_stream()` / `_thread_streams` (`mooncake_connector.py:1396`, `:2504`) serves the four send sites and `_complete_recv` (`:3633/3752/3932/4304/4868`). The old names are gone from the repo, and the fakes are renamed.\n2. **Stream comments.** The listener wording (`:4858-4867`), `_write_staging_slot` (`:4313`), \"V4 and V4.1\" (`compute_stream.py:25` and the doc note), the \"default stream\" leftovers (`post_verify.py:30`, the dual-stream doc row, `model_runner.py:5254-5259/5283-5285/5609-5611/5654-5655`) and the plugin-mode note are all fixed.\n3. **Squash text.** It is rewritten, including the Mooncake changes that also run with the flag off. One count has gone stale again (item 5).\n\nStill fine from earlier rounds: the switch runs after the model and the drafter load (`model_runner.py:1065`, guarded by the AST test), the ready event and `try/finally` on every staging path, and the scatter's nested `finally`.\n\nWhat's left:\n\n1. **Drop `ModelRunner.compute_stream` (`model_runner.py:1065`).** This is newly raised under our rule against mode-specific state on shared classes.\n   - The field is `None` unless the flag is set. Its only reader is the flag branch in `RapidServeModelRunner._new_pool_fallback_stream` (`:5550-5559`), and the test sets it by hand (`test_high_priority_compute_stream.py:221`).\n   - The pool builders run on the runner thread, so the fallback stream can simply follow that thread's current stream: `torch.cuda.Stream(device, priority=torch.cuda.current_stream(device).priority)`, as a free function in `compute_stream.py`.\n   - Then `enter_compute_stream` needs no return value, and the field, the method, the branch and the `new_compute_priority_stream` import in `model_runner.py` can all go. The pool test gets simpler too.\n2. **Fix the two comments the rename left behind** (`mooncake_connector.py:2502-2513`).\n   - The section header still says `# Send worker streams`, but the helper now serves the listener too. \"Per-thread staging streams\" would be accurate.\n   - The docstring says \"the null stream the decode forward also runs on\". On a producer, that forward is the prefill, so say \"the forward\".\n3. **Use the full three-line header on the two new files.** `atom/model_engine/compute_stream.py:1-2` and `tests/test_high_priority_compute_stream.py:1-2` are missing `# Copyright (c) 2026 ATOM Project Contributors`, which CLAUDE.md requires on every new file. The year should also be 2026, not 2024-2026.\n4. **Trim what the change doesn't need.**\n   - `tests/test_envs.py:448-467` runs a 9-case matrix of the shared `_flag_env` parser through this one flag. `_flag_env` has its own tests. Keep the default-off test (`:470`) and a single `\"1\"` case.\n   - The `ATOM_GRAPH_SIDE_STREAMS` paragraph in the doc note (`docs/environment_variables.md:353-365`) is 13 lines. It names recipes and their `GPU_MAX_HW_QUEUES` values, which will go stale on the next recipe edit, and its \"does not renumber the queues\" claim is inferred, not measured. Two sentences are enough: \"Inert in a graph when `ATOM_GRAPH_SIDE_STREAMS=0` (no branches to bind). The two address different bindings: a branch queue that shares the launch queue's pipe vs. one that is the launch queue.\" The recipe breakdown can stay in the PR description.\n5. **Squash text.** \"`tests/test_envs.py`: 144 passed (134 on main)\" is 150 (140 on main) at this head. Please also link a ROCm/clr issue for the launch-queue reuse, so that \"can stay off once the runtime stops reusing the launch queue\" has something to track.\n\nNot blocking: the end-to-end gain is measured only at `GPU_MAX_HW_QUEUES=2`, which no recipe ships. The doc already says to expect less at the default of four. If you have a Kimi-K3 C32 A/B at the default, adding it to the description would tell users whether turning the flag on is worth it.\n\n## Root cause vs patch\n- **Root problem:** HIP's `GraphExec::CreateStreams` binds a graph's Normal-priority parallel streams to the least-used Normal queue and never excludes the launch stream's queue.\n- **Clean root fix:** in ROCm/clr, skip the launch queue when binding.\n- **Inside ATOM:** launching from a High-priority stream puts the launch queue in another pool, so the two cannot collide by construction. That is the cheapest correct option on the ATOM side, and better than pad streams or dropping the branches (`ATOM_GRAPH_SIDE_STREAMS=0` gives up the overlap).\n- **The Mooncake changes are root fixes:** explicit ready-event waits and per-thread streams replace ordering that used to hold only because everything ran on the null stream.\n- **Patch-like parts:** the opt-in runtime workaround has no upstream issue to retire it, and the runner carries a flag-only field (item 1).\n\nVerdict: right direction, with patch-like parts.\n\n---\n<sub>Re-reviewed at f818c2a3fc (round 8, passes A+B). True delta: 7c583c38ca replayed onto 61d8946c51 (main) vs head, i.e. the helper merge, comment and doc fixes, the `ATOM_GRAPH_SIDE_STREAMS` note and three main merges; this head merges cleanly with main. Already fixed: all r1-r7 asks. CPU: the touched tests pass (the flag and env tests 159/159; connector tests pass apart from local `jsonschema`/aiter-stub gaps unrelated to this PR). CI: Read the Docs failed in 9 s with docs identical to c73c2bc85, which passed, so it looks like infra (please re-run); Pre Checkin and the GPU jobs are `action_required` and have not run at this head.</sub>\n",
+    "state": "CHANGES_REQUESTED",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-6145273314",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "author_association": "COLLABORATOR",
+    "is_copilot_code_review": false,
+    "copilot_code_review_effort": null,
+    "_links": {
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#pullrequestreview-6145273314"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "submitted_at": "2026-12-02T05:30:18Z",
+    "commit_id": "f818c2a3fc07d516cb3ac662caa1df86e49a6d86"
+  }
+]

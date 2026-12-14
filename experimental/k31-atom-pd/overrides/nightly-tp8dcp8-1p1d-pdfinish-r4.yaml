@@ -1,0 +1,46 @@
+# 1P1D pdfinish arm on the r4 prefill tree: nosync-defer + the r3 row-tail flags = the R4 prefill env
+# (overrides/nightly-tp8dcp8-1p2d-c64-r4.yaml) with 1 decode node. notes/TP8_DCP8_REPROFILE_2026-12-10.md section 3.
+# FIX ARM (prefill host syncs removed + deferred producer output). Base arm: nightly-tp8dcp8-1p1d-pdfinish.yaml.
+# P/D finishing-step repro (notes/TP8_DCP8_PD_FINISH_OVERHEAD_2026-12-10.md): 1P TP8/DCP8 + 1D TP8/DCP8 on two nodes.
+# Derived from nightly-tp8dcp8-1p2d-c64-r2-int8rowtail.yaml (same prefill env/args) with one decode node and the step
+# profiler on the prefill (ATOM_STEP_PROFILE=1: [STEP-PROF] engine lines, [FWD-PROF] TP0 forward lines, [PD-SEND-PROF]).
+# Launch: PREFILL_ATOM_SRC=src/atom-k31-tp8-pd-finish (instrumented, cf934a683 + profiler), DECODE_ATOM_SRC as r2b,
+# ROWTAIL_AITER=1, TP8_GEMM=1, SKIP_GATE=1, PERF_CLIENT=0 (servers up; load from driver/pdfinish/pdfinish_load.py).
+# The fix arm adds its flag through PDFINISH_FIX_ENV (driver/pdfinish/ab.sh), not here.
+name_suffix: -nightly-tp8dcp8-1p1d-pdfinish-r4
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_K3_ROW_TAIL_COMM: "fly"
+      ATOM_K3_ROW_TAIL_FLY_LEVEL: "int8"
+      ATOM_K3_ROW_TAIL_FLY_AG_CA: "1"          # r3/r4 row tail (as nightly-tp8dcp8-1p2d-c64-r4.yaml)
+      ATOM_K3_ROW_TAIL_LOCAL_FRONT: "1"
+      ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES: "1"
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      HSA_USERPTR_FOR_PAGED_MEM: "0"
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "72"
+      OFFLOAD_STATE_CPU_SIZE: "48"
+      OFFLOAD_STATE_SUPERSEDE: null
+      ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120"
+      ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "4096"
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      ATOM_STEP_PROFILE: "1"
+      ATOM_REPLAYSSM_HOST_PREFILL_PARK: "1"  # fix: no nonzero sync in prefill metadata prep
+      ATOM_KDA_HOST_CU_SEQLENS: "1"          # fix: no cu_seqlens read-back at the first KDA layer
+      ATOM_PD_PRODUCER_DEFER_OUTPUT: "1"     # + deferred output on the producer (#4289 + #4352)
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 1
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      ATOM_K3_MONO_DCP_PD_DECODE: "1"
+    args:
+      gpu-memory-utilization: 0.90

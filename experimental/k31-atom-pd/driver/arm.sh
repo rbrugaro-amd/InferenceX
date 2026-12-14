@@ -26,7 +26,8 @@ done
 mkdir -p $RUN_DIR/router
 docker rm -f $CPREFIX-router >/dev/null 2>&1 || true
 mapfile -t RARGV < <(jq_ "'\n'.join(p['router'])")
-docker run -d --name $CPREFIX-router --network host -v /shared_nfs:/shared_nfs -v $RUN_DIR/router:/logs \
+# nofile: the image default soft limit (1024) runs out at C=512 (a client socket + a backend socket per request).
+docker run -d --name $CPREFIX-router --network host --ulimit nofile=1048576:1048576 -v /shared_nfs:/shared_nfs -v $RUN_DIR/router:/logs \
   --entrypoint bash $IMG_PREFILL -c "exec \"\$@\" > /logs/router.log 2>&1" router "${RARGV[@]}" >/dev/null
 for i in $(seq 60); do curl -s -m 5 localhost:$ROUTER_PORT/health >/dev/null 2>&1 && break; sleep 5; done
 say "router up"
@@ -61,7 +62,9 @@ fi
 
 [ "$CLIENT" = 1 ] || { say "CLIENT=0: servers left up for inspection"; exit 0; }
 EXP=$(python3 -c "import json;print(json.load(open('$PLAN'))['recipe'])")
-mkdir -p $RUN_DIR/results $NODE_SCRATCH/agentx-runtime $W/hf-home
+mkdir -p $RUN_DIR/results $NODE_SCRATCH/agentx-runtime $W/hf-home $NODE_SCRATCH/tmp
+# aiperf copies the dataset mmap to $TMPDIR; node root disks (/tmp) fill up (162 at 100% on 2026-12-11)
+export TMPDIR=$NODE_SCRATCH/tmp
 say "client: AgentX C$(jq_ "p['conc']") 3600 s -> $RUN_DIR/results"
 (
   set -a

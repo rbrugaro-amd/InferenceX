@@ -1,0 +1,53 @@
+# vLLM Kimi-K3.1-Pro FP4 AgentX C=64 reproduction on Spur (1P TP8/DCP8/EP8 + 2D TP8/DCP8, 24 MI355X).
+# Read by driver/vllm/render_vllm.py on top of the pinned recipe override_1p2d_c64 (InferenceX 95e548ee4). Everything
+# here is a Spur-side change and is listed in the plan's "deviations"; the recipe's own args/env are not restated.
+# Reference: InferenceX run 47059382670 attempt 2, id 448908: 2,740 out tok/s, TTFT p50 1.63 s, ITL p50 8.89 ms.
+name_suffix: -spur-repro
+conc: 64
+duration: 3600
+synthetic_al: golden          # rejection_sample_method synthetic + synthetic_acceptance_length (golden 3.363)
+expect_golden_al: 3.363       # the value the reference run used; render fails if infx's golden table changed
+paths:
+  model: /shared_nfs/huggingface_models/Kimi-K3.1-Pro          # revision d9e99b07 = the reference snapshot
+  draft: /shared_nfs/huggingface_models/Kimi-K3.1-Pro-DSpark   # Inferact/Kimi-K3.1-Pro-DSpark @e4e6e626
+
+# Torch profiler. In this build (vLLM 0.0.0+g278c367a1d20) VLLM_TORCH_PROFILER_DIR alone does NOT enable the
+# profiler (the reference run set it and logged "Unknown vLLM environment variable"); /start_profile and /stop_profile
+# are only mounted when --profiler-config sets profiler=torch (entrypoints/serve/profile/api_router.py). The env var is
+# still needed on ROCm: it turns on VLLM_ROCM_PROMOTE_TORCH_SYMBOLS (env_override.py), without which rocprofiler-sdk
+# never registers and the trace is CPU-only. The reference run had it set too (/workspace), so the promotion is parity.
+# Settings: no Python stacks or shapes (size), gzip, no API-server frontend trace, default activities (CPU + GPU).
+extra_args:
+  prefill:
+    profiler-config: '{"profiler":"torch","torch_profiler_dir":"/logs/torch_prof","torch_profiler_with_stack":false,"torch_profiler_record_shapes":false,"torch_profiler_use_gzip":true,"ignore_frontend":true}'
+  decode:
+    profiler-config: '{"profiler":"torch","torch_profiler_dir":"/logs/torch_prof","torch_profiler_with_stack":false,"torch_profiler_record_shapes":false,"torch_profiler_use_gzip":true,"ignore_frontend":true}'
+# Spur fabric (site substitutions of the same kind as @fabric.rdma-devices): MoRI uses every RDMA device when
+# MORI_RDMA_DEVICES is unset (mori hip_gem_allocator.hpp: "all if unset"), and Spur VMs also expose mlx5_0 (the VM's
+# own NIC); the reference nodes had only rdma0-7. GID index 1 = the routable RoCE v2 GID (fc01::/16) on the ionic VFs;
+# index 0 is link-local. Mooncake runs on these nodes use the same (MC_GID_INDEX=1).
+extra_env:
+  prefill:
+    VLLM_TORCH_PROFILER_DIR: /logs/torch_prof
+    MORI_RDMA_DEVICES: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+    MORI_IB_GID_INDEX: "1"
+  decode:
+    VLLM_TORCH_PROFILER_DIR: /logs/torch_prof
+    MORI_RDMA_DEVICES: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+    MORI_IB_GID_INDEX: "1"
+  umbp-pool:
+    MORI_RDMA_DEVICES: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+    MORI_IB_GID_INDEX: "1"
+    # DEVIATION (2026-12-11 smoke): the recipe's 1,799 GB pool (899.5 GB THP on each NUMA node, prefaulted) does not
+    # prefault on the Spur VMs in useful time: NUMA 0 fills in ~2 min, NUMA 1 stalls (236: ~750 of 900 GB, then flat;
+    # 165: ~170 GB in 8 min) - THP direct compaction (defrag=madvise) after the page-cache eviction, no root to compact.
+    # Kept: the reference's NUMA-0 buffer (899.5 GB) only. Halves the per-node CPU tier (1.8 -> 0.9 TB).
+    UMBP_DRAM_CAPACITY: "899500000000"
+    UMBP_DRAM_NUMA_NODE: "0"
+profile:
+  start_after_s: 900      # 15 min into the measured hour ("Credit phase start: profiling" in client.log); was 25 min,
+                          # moved early (node expiry 04:13 UTC); ATOM R8 decode reached steady batch at 7-10 min
+  min_running_decode0: 0  # no batch-size guard (the goal is the kernel sequence, not a matched batch)
+  decode0_s: 20           # decode0 window
+  prefill0_delay_s: 30    # prefill0 window starts this long after decode0's stop_profile returns (no overlap)
+  prefill0_s: 8           # prefill steps are 0.3-1.5 s; 8 s covers several full steps on 8 ranks

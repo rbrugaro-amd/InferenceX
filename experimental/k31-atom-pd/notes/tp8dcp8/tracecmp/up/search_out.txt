@@ -1,0 +1,371 @@
+=== ROCm/ATOM | allreduce attnres | rem=ETag,
+8
+total 2
+  #2535 [merged 2026-10-16] upd 2026-10-16 feat(mono): GLM-5.2 and Kimi-K3 mono decode, with the kernels vendore…
+  #1788 [merged 2026-08-12] upd 2026-08-12 optimize attn res ref fla and fuse all possible part around it
+=== ROCm/ATOM | attn_res allreduce | rem=ETag,
+7
+total 1
+  #1788 [merged 2026-08-12] upd 2026-08-12 optimize attn res ref fla and fuse all possible part around it
+=== ROCm/ATOM | AttnRes fusion | rem=ETag,
+7
+total 5
+  #4413 [merged 2026-12-10] upd 2026-12-10 [k3-455-dev] Kimi-K3 c192 decode: K2-DP one weight pass at 81-128 rows, opt-in decode fusions (AttnRes quant, 
+  #3638 [open] upd 2026-11-26 Port Kimi column-tail and auxiliary dataflow to main
+  #2581 [merged 2026-11-13] upd 2026-11-13 feat(kimi-k3): DFlash GQA speculative draft model
+  #1965 [merged 2026-09-02] upd 2026-09-02 fuse kernels in kda
+  #1788 [merged 2026-08-12] upd 2026-08-12 optimize attn res ref fla and fuse all possible part around it
+=== ROCm/ATOM | side stream graph | rem=ETag,
+6
+total 228
+  #4393 [open] upd 2026-12-11 perf(dp-lm-head): measure the DP-sharded decode head's token bound at warmup (ATOM_DP_LM_HEAD_MAX_TOKENS overr
+  #3831 [open] upd 2026-12-11 perf(deepseek-v41): fuse and capture quantized prefill attention
+  #2994 [open] upd 2026-12-11 feat(kimi-k3): fuse o_proj's E8M0 activation quant into the MLA out gate
+  #2274 [open] upd 2026-12-11 [atom-rl] Enable Rollout Router Replay (R3)
+  #4190 [open] upd 2026-12-11 Fix gfx1250 fused A8W4 attention for DeepSeek-V4.1
+  #4117 [open] upd 2026-12-11 [DSV4.1 Mono] standalone paged indexer: multi-CTA long-row selection, wide steps, TP fixes
+  #4033 [open] upd 2026-12-11 [atomrl] SimWAM NAVSIM FlowGRPO example, its Lumen SDPA/norm switches, single-rank trainer fixes and navtest e
+  #4430 [open] upd 2026-12-11 [Feature] DWDP: Distributed Weight Data Parallelism for MoE prefill
+  #3443 [merged 2026-12-11] upd 2026-12-11 perf(dsv41): write the DSpark input taps straight into the drafter's aux buffer (level 0)
+  #4054 [open] upd 2026-12-11 fix(layernorm): add Wave32 Triton fallback for GemmaRMSNorm on RDNA (gfx1201)
+  #3810 [merged 2026-12-03] upd 2026-12-11 [M3] decode: QKV front chain (1-128 rows, eager and CUDA-graph-captured decode, default-on): fused qkv GEMM + 
+  #3788 [merged 2026-12-04] upd 2026-12-11 [MiniMax-M3] gfx950 aiter prefill index-top-16 gate: 512 without emission, a rows×width work gate with it
+  #3721 [merged 2026-12-03] upd 2026-12-11 [MiniMax-M3.1] DSpark draft: sharded greedy Markov block, one atomic-max launch per position
+  #4034 [open] upd 2026-12-11 [atomrl] SimWAM NAVSIM: exact gate, Triton RoPE, RMSNorm backward and LayerNorm + modulate on AITER ops
+  #3460 [open] upd 2026-12-11 feat(v4): enable prefill TBO for mixed batches
+  #3995 [merged 2026-12-11] upd 2026-12-11 Fuse SGLang Qwen4Exp QSA page-table metadata fill
+  #3444 [open] upd 2026-12-11 perf(h2d): upload only the block-table rows the device lacks, only as wide as they are
+  #4199 [open] upd 2026-12-11 perf(dsv4): issue the router GEMM before forking the shared expert
+  #4207 [open] upd 2026-12-11 perf(dsv41): A8W4 attention adopts aiter's fused Q/O ASM contract (ROCm/aiter#8809)
+  #4080 [open] upd 2026-12-11 [feat] recapture: drain, record the CUDA graphs again in place, all-engines vote; a failed capture degrades to
+  #4386 [open] upd 2026-12-11 [DeepSeek V4.1][gfx942] Fuse single-token query projection, Q RoPE and BF16 KV window writes
+  #4191 [open] upd 2026-12-11 Support native eager mixed prefill and decode on DeepSeek V4.1
+  #2961 [open] upd 2026-12-10 perf(mla): opt-in opus flat-row decode for DCP8/DCP1 MTP (ATOM_OPUS_MLA)
+  #4402 [merged 2026-12-10] upd 2026-12-10 perf(engram): cap the side-stream UVA lookup grid at 32 programs per layer
+  #4209 [merged 2026-12-10] upd 2026-12-10 [k3-455-dev] Kimi-K3 latent MoE: router gate + latent down-projection as one GEMM
+  #4125 [open] upd 2026-12-10 [Model] Add multi-family DFlash2 speculative decoding
+  #4031 [merged 2026-12-10] upd 2026-12-10 [atomrl] Qwen3-8B and Qwen3-30B-A3B train-inference logprob consistency
+  #3881 [merged 2026-12-10] upd 2026-12-10 Budget and retain eager mixed caches before graph capture
+  #3431 [open] upd 2026-12-10 [Sgl Atom][Native][perf] cut Qwen4Exp prefill host overhead: HC, GDN, output-gate, QSA and q/k-norm Triton wra
+  #2995 [open] upd 2026-12-10 feat(kimi-k3): fuse down_proj's E8M0 activation quant into SiTUv2
+=== ROCm/ATOM | GPU_MAX_HW_QUEUES | rem=ETag,
+5
+total 22
+  #4033 [open] upd 2026-12-11 [atomrl] SimWAM NAVSIM FlowGRPO example, its Lumen SDPA/norm switches, single-rank trainer fixes and navtest e
+  #3746 [open] upd 2026-12-09 fix(runner): the startup memory profile covers a DP group's unsplit TBO prefill
+  #3749 [open] upd 2026-12-09 fix(engine): ATOM_WARMUP_PREFILL_BUCKETS=1 builds every prefill row count's kernels at startup
+  #2737 [open] upd 2026-12-04 [DCP] Prefetch the next MLA layer's cached-prefix KV all-gathers on a high-priority side stream (opt-in)
+  #4157 [closed] upd 2026-12-04 [atomrl] rl_trainer: skip barriers and broadcasts at world size 1; opt-in HW-queue cap for FSDP2 at ws=2
+  #2604 [open] upd 2026-12-02 fix(cudagraph): run the model runner on a High-priority stream so graph side streams never share its queue
+  #3726 [closed] upd 2026-11-30 [DSV41] MegaMoE improvements for DEP8
+  #3748 [merged 2026-11-27] upd 2026-11-27 fix(graphs): ATOM_GRAPH_SIDE_STREAMS=0 records every CUDA graph on one stream
+  #3532 [open] upd 2026-11-20 ci(agentic): add the DSv4.1 DEP8 c256 cell (8192-token prefill budget, decode interval 96)
+  #2039 [closed] upd 2026-11-06 perf(dpa): sync forward metadata over device group
+  #2654 [merged 2026-10-26] upd 2026-10-26 fix(mtp): keep side-stream D2H sources alive until the copy runs
+  #2459 [closed] upd 2026-10-12 feat(offload): LMCache MP servers per NUMA node and a Mooncake Store L2 pooled across nodes (GLM-5.2 cpp4/dcp4
+  #1369 [closed] upd 2026-10-09 Enable TBO Support & Fix Accuracy Regressions for Kimi K2.5
+  #2352 [merged 2026-09-22] upd 2026-09-22 DeepSeek-V4.1-Flash: decode-path launch budget, native FP8 dispatch, and multimodal routing
+  #2300 [merged 2026-09-20] upd 2026-09-20 docker: pin ordering-edge HIP/HSA in native and nightly release images
+  #2277 [merged 2026-09-20] upd 2026-09-20 docs: update DeepSeek-V4 agentic PD recipe
+  #2209 [merged 2026-09-15] upd 2026-09-15 perf(moe): use fixed-slot MegaMoE for small decode graphs
+  #2219 [merged 2026-09-14] upd 2026-09-14 Recipe v4 pd agentic
+  #2068 [merged 2026-08-28] upd 2026-08-28 Update aiperf docker and recipe
+  #1553 [merged 2026-07-21] upd 2026-07-21 [feat][PCP] Enable PCP MoE-Merge+TBO for DeepSeek V4
+  #1218 [merged 2026-06-15] upd 2026-06-15 Use GPU_MAX_HW_QUEUES for tbo overlap
+  #499 [merged 2026-04-08] upd 2026-04-08 support dual stream in prepare decode
+=== ROCm/ATOM | hardware queue | rem=ETag,
+8
+total 113
+  #2994 [open] upd 2026-12-11 feat(kimi-k3): fuse o_proj's E8M0 activation quant into the MLA out gate
+  #2274 [open] upd 2026-12-11 [atom-rl] Enable Rollout Router Replay (R3)
+  #4091 [open] upd 2026-12-11 fix(mesh): MoRI-IO READ stops dispatching to an unreadable prefill pool; WRITE keeps serve-config pods for leg
+  #4090 [open] upd 2026-12-11 feat(mesh): vLLM MoRI-IO per-node peer addressing; refuse topologies not yet run on hardware
+  #4018 [open] upd 2026-12-11 [atomrl] Lumen conv: aiter_conv="flydsl", and the SimWAM Wan2.2 VAE example at NAVSIM GRPO shapes
+  #4033 [open] upd 2026-12-11 [atomrl] SimWAM NAVSIM FlowGRPO example, its Lumen SDPA/norm switches, single-rank trainer fixes and navtest e
+  #3989 [open] upd 2026-12-11 [AtomRL] Initialize FSDP2 models with CPU/meta and rank-zero broadcast
+  #4424 [open] upd 2026-12-11 perf(sglang): use block Markov argmax for greedy DeepSeek-V4.1 drafts
+  #4420 [open] upd 2026-12-11 perf(dspark): address slot-ordered draft keys directly on MI308X at wide batches
+  #4316 [open] upd 2026-12-11 perf(attention): tune MI308X CSA splits and warps for decode and DSpark verify
+  #4135 [open] upd 2026-12-11 [atomrl] Kimi K3 DSpark draft distillation in bf16
+  #4232 [open] upd 2026-12-11 [k3-455-dev] moriio fabric: DeepSeek-V4 P/D over the scale-up fabric (full SLOT regions, restart and identity 
+  #4415 [open] upd 2026-12-11 perf(moe): reduce TP row maxima for online MXFP4 to per-channel FP8
+  #3810 [merged 2026-12-03] upd 2026-12-11 [M3] decode: QKV front chain (1-128 rows, eager and CUDA-graph-captured decode, default-on): fused qkv GEMM + 
+  #3721 [merged 2026-12-03] upd 2026-12-11 [MiniMax-M3.1] DSpark draft: sharded greedy Markov block, one atomic-max launch per position
+  #4287 [open] upd 2026-12-11 [atomrl] Insight P2: offline analysis, RFC-layout reports, multi-node validation
+  #3995 [merged 2026-12-11] upd 2026-12-11 Fuse SGLang Qwen4Exp QSA page-table metadata fill
+  #4201 [open] upd 2026-12-11 perf(loader): return the pinned staging once the batched MoE load is done
+  #4313 [open] upd 2026-12-11 perf(dsv41): speed up long-prompt CSA and BF16 output projection on MI308X
+  #4340 [merged 2026-12-11] upd 2026-12-11 [rollout] Requantize MXFP8 weights in an RL weight sync, and pass IPC buckets along an ATOM engine's GPUs
+  #4409 [open] upd 2026-12-11 perf(quant): reuse tiled FP4 decode for online MXFP4 expert weights
+  #4376 [open] upd 2026-12-11 [atomrl] MORI pull weight sync: an optimized trainer-to-rollout pull that runs near the network floor using MO
+  #4417 [open] upd 2026-12-11 perf(quant): fuse packed MXFP4 gate/up conversion on MI308X TP4
+  #4402 [merged 2026-12-10] upd 2026-12-10 perf(engram): cap the side-stream UVA lookup grid at 32 programs per layer
+  #4319 [open] upd 2026-12-10 perf(dsv41): feed per-token FP8 from the mHC seam to attention on gfx942
+  #3727 [merged 2026-12-10] upd 2026-12-10 Fix FP8 block MoE loading for TP shards smaller than a quantization block
+  #4063 [merged 2026-12-10] upd 2026-12-10 [AtomRL] Insight P1: RL observability core, trainer instrumentation and RTL profiler plugin
+  #4281 [open] upd 2026-12-10 [SGLang plugin] DeepSeek-V4.1-Flash recipe: aiter aa62b8657 or later; DSpark's default admission delay and its
+  #4314 [open] upd 2026-12-10 fix(dspark): respect the device LDS budget for wide draft attention
+  #4031 [merged 2026-12-10] upd 2026-12-10 [atomrl] Qwen3-8B and Qwen3-30B-A3B train-inference logprob consistency
+=== ROCm/ATOM | fp4 index | rem=ETag,
+4
+total 326
+  #3644 [open] upd 2026-12-11 perf(dp): opt-in short-first prefill and confirmed prefix-owner routing
+  #3567 [open] upd 2026-12-11 feat(mesh): charge decode prompt tokens on the decode guard; add a least_load decode policy
+  #4436 [merged 2026-12-11] upd 2026-12-11 [DeepSeek-V4.1] Mono: place every layer build's K2b past the indexer regions (garbage column in 12-row decode 
+  #4375 [open] upd 2026-12-11 Memory: hold DCP's FP4 prefill indexer plane and cap torch's allocator (both off by default)
+  #3831 [open] upd 2026-12-11 perf(deepseek-v41): fuse and capture quantized prefill attention
+  #4389 [open] upd 2026-12-11 [DSA indexer] State the plane width as the top-k row bound on every score_topk call
+  #4117 [open] upd 2026-12-11 [DSV4.1 Mono] standalone paged indexer: multi-CTA long-row selection, wide steps, TP fixes
+  #4408 [merged 2026-12-11] upd 2026-12-11 mono(v4): no register spill in the index select at a 1M context
+  #4396 [open] upd 2026-12-11 mono(glm52): indexer-q quant in the refresh norm, a KV-allocation guard, and 8-row tiles
+  #3895 [open] upd 2026-12-11 [Kimi-K3.1] Mono decode: K1 / K2 hand-offs
+  #4426 [open] upd 2026-12-11 perf(quant): decode E2M1 byte pairs together in the eager MXFP4 loader
+  #4232 [open] upd 2026-12-11 [k3-455-dev] moriio fabric: DeepSeek-V4 P/D over the scale-up fabric (full SLOT regions, restart and identity 
+  #4415 [open] upd 2026-12-11 perf(moe): reduce TP row maxima for online MXFP4 to per-channel FP8
+  #3810 [merged 2026-12-03] upd 2026-12-11 [M3] decode: QKV front chain (1-128 rows, eager and CUDA-graph-captured decode, default-on): fused qkv GEMM + 
+  #3460 [open] upd 2026-12-11 feat(v4): enable prefill TBO for mixed batches
+  #3930 [merged 2026-12-11] upd 2026-12-11 MiniMax-M3.1: MegaMoE decode with SwiGLU-OAI, per-model BF16 combine wire, MegaMoE on every step; quant from t
+  #3315 [closed] upd 2026-12-11 fix(dsv41 mono): check the hi programs in every FP4 index layout they serve
+  #3316 [closed] upd 2026-12-11 feat(dsv41 mono): serve the hi monokernel decode at TP2
+  #3760 [merged 2026-12-11] upd 2026-12-11 [DSV4.1] FP8 KV cache on gfx942 without AITER MXFP8 sparse attention
+  #4207 [open] upd 2026-12-11 perf(dsv41): A8W4 attention adopts aiter's fused Q/O ASM contract (ROCm/aiter#8809)
+  #4250 [open] upd 2026-12-11 [Refactor] Keep MiniMax-M3 code out of shared components: M3 attention impls to minimax_m3/, model-side compil
+  #3560 [open] upd 2026-12-11 test(mono): name the compile-only builds' target with FLYDSL_GPU_ARCH, not ARCH alone
+  #4409 [open] upd 2026-12-11 perf(quant): reuse tiled FP4 decode for online MXFP4 expert weights
+  #4191 [open] upd 2026-12-11 Support native eager mixed prefill and decode on DeepSeek V4.1
+  #4294 [closed] upd 2026-12-11 Replay native DeepSeek V4.1 mixed batches with prefill token graphs
+  #2961 [open] upd 2026-12-10 perf(mla): opt-in opus flat-row decode for DCP8/DCP1 MTP (ATOM_OPUS_MLA)
+  #4397 [open] upd 2026-12-10 perf(dsv41): stage BF16 KV by logical page for long MI308X prefill
+  #3727 [merged 2026-12-10] upd 2026-12-10 Fix FP8 block MoE loading for TP shards smaller than a quantization block
+  #3881 [merged 2026-12-10] upd 2026-12-10 Budget and retain eager mixed caches before graph capture
+  #4300 [merged 2026-12-10] upd 2026-12-10 perf(minimax-m3): DSpark draft context write: split fc across TP, cache writes in one launch
+=== ROCm/ATOM | sparse mla decode | rem=ETag,
+3
+total 205
+  #3629 [open] upd 2026-12-11 feat(kimi-k3.1): send a PP prefill's index cache to a DCP decode
+  #4323 [open] upd 2026-12-11 MLA prefill: skip dense cached-prefix metadata on sparse-only steps; OMP_NUM_THREADS=4 in the Kimi-K3.1 recipe
+  #2274 [open] upd 2026-12-11 [atom-rl] Enable Rollout Router Replay (R3)
+  #4389 [open] upd 2026-12-11 [DSA indexer] State the plane width as the top-k row bound on every score_topk call
+  #4190 [open] upd 2026-12-11 Fix gfx1250 fused A8W4 attention for DeepSeek-V4.1
+  #4135 [open] upd 2026-12-11 [atomrl] Kimi K3 DSpark draft distillation in bf16
+  #3995 [merged 2026-12-11] upd 2026-12-11 Fuse SGLang Qwen4Exp QSA page-table metadata fill
+  #3760 [merged 2026-12-11] upd 2026-12-11 [DSV4.1] FP8 KV cache on gfx942 without AITER MXFP8 sparse attention
+  #4207 [open] upd 2026-12-11 perf(dsv41): A8W4 attention adopts aiter's fused Q/O ASM contract (ROCm/aiter#8809)
+  #2961 [open] upd 2026-12-10 perf(mla): opt-in opus flat-row decode for DCP8/DCP1 MTP (ATOM_OPUS_MLA)
+  #3727 [merged 2026-12-10] upd 2026-12-10 Fix FP8 block MoE loading for TP shards smaller than a quantization block
+  #4209 [merged 2026-12-10] upd 2026-12-10 [k3-455-dev] Kimi-K3 latent MoE: router gate + latent down-projection as one GEMM
+  #3431 [open] upd 2026-12-10 [Sgl Atom][Native][perf] cut Qwen4Exp prefill host overhead: HC, GDN, output-gate, QSA and q/k-norm Triton wra
+  #4061 [merged 2026-12-10] upd 2026-12-10 [Kimi-K3.1] DCP sparse prefill: owned-slot filter reads each top-k row as one tile
+  #3006 [merged 2026-12-10] upd 2026-12-10 perf(kimi-k3): mono MLA post / prep folds into K2 (ATOM_MONO_MLA_POST, ATOM_MONO_MLA_PREP)
+  #4373 [open] upd 2026-12-10 perf(dsa-indexer): dense HIP prefill scoring for the packed FP8 indexer (ATOM_DSA_PREFILL_DENSE_HIP, default o
+  #4150 [merged 2026-12-09] upd 2026-12-09 fix(mla): a captured verify gives each request q keys, not one (TP1 / DP-attention spec decode)
+  #3747 [open] upd 2026-12-09 fix(rapidserve): an eager decode process compiles its model before READY
+  #3646 [open] upd 2026-12-08 [ROCm][ATOMesh][CI] Add MiniMax-M3 MoRIIO write 1P1D and 2P1D gsm8k
+  #3622 [merged 2026-12-08] upd 2026-12-08 Reuse native sparse DCP decode plans across layers
+  #3491 [merged 2026-12-07] upd 2026-12-07 [gfx1250] NVFP4 MLA KV cache and decode for DeepSeek-R1
+  #3888 [open] upd 2026-12-07 [SGL ATOM] Upgrade SGLang to 0.5.23
+  #4228 [open] upd 2026-12-07 [DeepSeek-V4] MI450 A0: bf16 KV cache and no gfx1250 B0+ ASM decode (#4121)
+  #4237 [closed] upd 2026-12-05 fix(dsv41 mono): build mfma16s through FlyDSL rocdl.mfma_scale wrapper (FlyDSL 0.5.5 parse error)
+  #4226 [merged 2026-12-05] upd 2026-12-05 perf(engine): workers send outputs from the main thread; KV progress doorbell gets its own channel
+  #4059 [open] upd 2026-12-04 perf(dsv4): write wo_a's fp8 input from the gfx1250 ASM attention epilogue
+  #4001 [merged 2026-12-04] upd 2026-12-04 [DeepSeek-V4.1] Mono TP8: run kernel, Engram projection in the layer before, plain index lists, L20 compressor
+  #3994 [closed] upd 2026-12-04 Use measured row limits for Qwen4Exp hyper-connections on gfx942
+  #3723 [merged 2026-12-04] upd 2026-12-04 [MiniMax-M3.1] DSpark: block metadata and embedding in one kernel each; Gemma RMSNorm writes the MXFP8 input; 
+  #4127 [merged 2026-12-03] upd 2026-12-03 [MiniMax-M3.1] P/D prefill PP stage boundary over HIP IPC: SDMA copies into the next stage's ring, 2x in-fligh
+=== ROCm/ATOM | kda verify | rem=ETag,
+2
+total 157
+  #3629 [open] upd 2026-12-11 feat(kimi-k3.1): send a PP prefill's index cache to a DCP decode
+  #4372 [open] upd 2026-12-11 Scheduler: keep waiting prefixes and prompt-end state checkpoints for agentic reuse (off by default)
+  #4365 [open] upd 2026-12-11 [Kimi-K3.1] Fused KDA decode: two waves, launched lean past the first
+  #2994 [open] upd 2026-12-11 feat(kimi-k3): fuse o_proj's E8M0 activation quant into the MLA out gate
+  #4090 [open] upd 2026-12-11 feat(mesh): vLLM MoRI-IO per-node peer addressing; refuse topologies not yet run on hardware
+  #3443 [merged 2026-12-11] upd 2026-12-11 perf(dsv41): write the DSpark input taps straight into the drafter's aux buffer (level 0)
+  #3922 [open] upd 2026-12-11 Perf/kda conv1d opt
+  #3895 [open] upd 2026-12-11 [Kimi-K3.1] Mono decode: K1 / K2 hand-offs
+  #4413 [merged 2026-12-10] upd 2026-12-10 [k3-455-dev] Kimi-K3 c192 decode: K2-DP one weight pass at 81-128 rows, opt-in decode fusions (AttnRes quant, 
+  #3727 [merged 2026-12-10] upd 2026-12-10 Fix FP8 block MoE loading for TP shards smaller than a quantization block
+  #4181 [merged 2026-12-10] upd 2026-12-10 [Kimi-K3.1] Mono K1: lean staging where the default spills (K4 batch 5 / 9, bf16)
+  #4209 [merged 2026-12-10] upd 2026-12-10 [k3-455-dev] Kimi-K3 latent MoE: router gate + latent down-projection as one GEMM
+  #3896 [open] upd 2026-12-10 Kimi-K3.1 KDA prefill: paged FlashKDA state, aiter tile conv, checkpoint split
+  #3593 [merged 2026-12-10] upd 2026-12-10 feat(mesh): add native vLLM MoRI READ and WRITE routing
+  #4102 [merged 2026-12-10] upd 2026-12-10 [Kimi-K3.1] Run the released DSpark drafter: sliding-window GQA with its KV in a window ring
+  #3006 [merged 2026-12-10] upd 2026-12-10 perf(kimi-k3): mono MLA post / prep folds into K2 (ATOM_MONO_MLA_POST, ATOM_MONO_MLA_PREP)
+  #3637 [open] upd 2026-12-10 Merge Kimi BF16 MoE front and combine its reductions
+  #3775 [open] upd 2026-12-10 [Scheduler] Opt-in prefill policies for decode-heavy serving: prefill caps, duty cycle, finish/ITL-risk holds,
+  #4244 [open] upd 2026-12-09 [Kimi-K3.1] Mono K1: cached in_proj weight loads at one x slab (bf16)
+  #4351 [open] upd 2026-12-09 feat(kv-transfer): MoRIIO 支持 PP prefill 到 TP+DCP decode 的 KV/状态传输与 DSpark token 重排
+  #3495 [open] upd 2026-12-09 perf(minimax-m3): plan cached sparse prefill by prefix saturation
+  #3628 [merged 2026-12-09] upd 2026-12-09 Fuse Kimi ReplaySSM decode and verify with convolution and gate projection
+  #4289 [merged 2026-12-09] upd 2026-12-09 feat(pd): a P/D producer keeps deferred output, also with recurrent state
+  #3203 [open] upd 2026-12-08 fix(pd): a P/D producer reports its first token from the forward that samples it
+  #2980 [merged 2026-12-08] upd 2026-12-08 feat(k3-mono): read FP8 dense projections in place
+  #4272 [merged 2026-12-07] upd 2026-12-07 [k3-455-dev] Kimi-K3 c192 1P1D: RadixArk draft, D partial mono, P prefill token graphs, recipe defaults (66.77
+  #4243 [merged 2026-12-07] upd 2026-12-07 [MiniMax-M3.1] Draft window state: landing with the send process, and rebuild the ring past the last Store ima
+  #3903 [merged 2026-12-05] upd 2026-12-05 [MiniMax-M3.1] DSpark draft window kept as per-request state
+  #3512 [merged 2026-12-05] upd 2026-12-05 feat(moe): TP MegaMoE under --moe-backend mega, with SP-prefill MegaMoE
+  #2616 [merged 2026-12-04] upd 2026-12-04 fix(moe): keep the shared expert unfused on MegaMoE's MoRI dispatch
+=== ROCm/ATOM | deferred all-reduce | rem=ETag,
+9
+total 51
+  #2274 [open] upd 2026-12-11 [atom-rl] Enable Rollout Router Replay (R3)
+  #4430 [open] upd 2026-12-11 [Feature] DWDP: Distributed Weight Data Parallelism for MoE prefill
+  #3980 [merged 2026-12-11] upd 2026-12-11 [AtomRL] Add score centering for vLLM rollout, plus Megatron trainer memory fixes
+  #3721 [merged 2026-12-03] upd 2026-12-11 [MiniMax-M3.1] DSpark draft: sharded greedy Markov block, one atomic-max launch per position
+  #4354 [merged 2026-12-11] upd 2026-12-11 perf(runner): skip the TP id broadcast on all-greedy steps
+  #4080 [open] upd 2026-12-11 [feat] recapture: drain, record the CUDA graphs again in place, all-engines vote; a failed capture degrades to
+  #4000 [merged 2026-12-10] upd 2026-12-10 [feat] dp_sync: a utility command that runs the model's collectives runs in the same busy-loop round on every 
+  #4125 [open] upd 2026-12-10 [Model] Add multi-family DFlash2 speculative decoding
+  #3881 [merged 2026-12-10] upd 2026-12-10 Budget and retain eager mixed caches before graph capture
+  #3775 [open] upd 2026-12-10 [Scheduler] Opt-in prefill policies for decode-heavy serving: prefill caps, duty cycle, finish/ITL-risk holds,
+  #4296 [merged 2026-12-10] upd 2026-12-10 [MiniMax-M3] TP MegaMoE: pick the decode-size chain by row count only (DSpark taps, last layer)
+  #3883 [merged 2026-12-07] upd 2026-12-07 feat(eplb): swap placement policy that stops when no swap gains
+  #3512 [merged 2026-12-05] upd 2026-12-05 feat(moe): TP MegaMoE under --moe-backend mega, with SP-prefill MegaMoE
+  #3723 [merged 2026-12-04] upd 2026-12-04 [MiniMax-M3.1] DSpark: block metadata and embedding in one kernel each; Gemma RMSNorm writes the MXFP8 input; 
+  #2904 [merged 2026-12-03] upd 2026-12-03 feat(minimax-m3): record prefill as token graphs
+  #4041 [merged 2026-12-03] upd 2026-12-03 [atomrl] Add Lumen DeepSpeed support
+  #2988 [open] upd 2026-12-02 perf(minimax-m3): reduce split-K QKV and gate/up partials in their consumers
+  #4064 [merged 2026-12-02] upd 2026-12-02 perf(pd): fence a Mooncake decode's write requests with a stream event, not a device synchronize
+  #3787 [closed] upd 2026-12-02 [MiniMax-M3] Decode MoE through aiter's mega_moe_tp decode ops (ATOM_M3_DECODE_MOE, opt-in)
+  #3640 [open] upd 2026-12-01 perf(minimax-m3): overlap independent shared and routed MoE
+  #3706 [open] upd 2026-12-01 perf(minimax-m3): MoE glue into the decode all-reduce: routed chain first, tail in the AR
+  #3933 [merged 2026-11-27] upd 2026-11-27 MiniMax-M3.1 gfx1250 C4 decode (11-27): AQ, MoE front + tail, DMF, host trims, streamed LM head; kernels in mo
+  #3935 [open] upd 2026-11-27 [MiniMax-M3.1] gfx1250 C4 decode launches under mono/gfx1250 (tracking draft)
+  #3353 [merged 2026-11-27] upd 2026-11-27 [DP] ATOM_DP_LM_HEAD_MODE=argmax: exchange the DP-sharded LM head's greedy ids, not logits
+  #3777 [merged 2026-11-27] upd 2026-11-27 perf(dp): let DP ranks idle while their only work is blocked (on by default on P/D prefill)
+  #2942 [merged 2026-11-26] upd 2026-11-26 feat(kimi-k3): record prefill as token graphs
+  #2037 [merged 2026-11-25] upd 2026-11-25 feat(v4): mixed prefill/decode batching with DSpark
+  #2298 [closed] upd 2026-11-25 [Lumen-RL] Receive trained weights over RCCL, transactionally
+  #3703 [closed] upd 2026-11-24 perf(engine): sleep briefly on idle busy-loop passes so the output thread runs
+  #2112 [open] upd 2026-11-20 Adding support to define profiler window 
+=== ROCm/aiter | allreduce attnres | rem=ETag,
+8
+total 1
+  #7157 [open] upd 2026-12-11 [FlyDSL] Fuse the TP all-reduce with the Kimi-K3 AttnRes read (decode and prefill)
+=== ROCm/aiter | attn_res | rem=ETag,
+9
+total 11
+  #7157 [open] upd 2026-12-11 [FlyDSL] Fuse the TP all-reduce with the Kimi-K3 AttnRes read (decode and prefill)
+  #9245 [open] upd 2026-12-10 [Triton/Gluon] Improve model benchmarking tool coverage
+  #7789 [open] upd 2026-12-09 [Triton/Gluon] [CI] attn_res_gate: gfx1250 Gluon TDM and architecture dispatch
+  #8863 [open] upd 2026-12-07 [Triton/Gluon] [GFX12] Add a gfx1250 Gluon AttnRes path
+  #4610 [open] upd 2026-12-03 [FlyDSL] Add Kimi K3 Attention Residual kernel
+  #8887 [open] upd 2026-11-29 [Triton/Gluon] attn_res benchmark: separate timing and reporting improvements
+  #8795 [merged 2026-11-27] upd 2026-11-27 bench: improve attn-res metrics and restore millisecond timing flags
+  #6017 [merged 2026-10-14] upd 2026-10-15 [Triton/Gluon] tune prefill num_warps on gfx950 (sequence layout, gate prefill path)
+  #5590 [merged 2026-09-17] upd 2026-09-17 [Triton/Gluon] Take the autotuning search out of the unit tests
+  #5414 [merged 2026-09-12] upd 2026-09-12 [Triton/Gluon] One shared helper for opt-in @triton.autotune config lists
+  #4572 [merged 2026-08-12] upd 2026-08-12 [triton] add attn_res kernel for K3
+=== ROCm/aiter | mqa_logits fp4 | rem=ETag,
+7
+total 11
+  #7129 [open] upd 2026-12-11 [CK] [MoE] Run FP8 MoE on any multiple-of-8 intermediate size, without padding HBM
+  #8177 [merged 2026-12-11] upd 2026-12-11 [FlyDSL] pa_mqa_logits_fp4_rowgroup: accept physical page strides
+  #5996 [open] upd 2026-12-10 [FlyDSL] FlyDSL QSA indexer scorer + sparse GQA
+  #9415 [closed] upd 2026-12-08 [OPUS] [FlyDSL] [gfx950] mqa_logits_mxfp4: FlyDSL path on the MFMA-permuted KV plane (DSV4.1 indexer)
+  #9104 [merged 2026-12-04] upd 2026-12-04 [FlyDSL] [Perf] Compute relu as maximum in the FP4 MQA row-group logits kernel (Hyperloom)
+  #6631 [closed] upd 2026-11-08 Draft 1016
+  #6715 [closed] upd 2026-10-27 Vernier Micro-benchmark improvements
+  #5966 [closed] upd 2026-10-12 [Triton/Gluon] [HIP] [CK] Add dsv41 MoE config file
+  #6145 [merged 2026-10-06] upd 2026-10-06 [HIP] [FlyDSL] feat(flydsl): row-group FP4 paged MQA logits for 8- and 64-row pages
+  #5761 [merged 2026-09-29] upd 2026-09-29 [HIP] [OPUS] [JIT] Unify gfx950+gfx1250 MXFP4 MQA-logits
+  #4882 [closed] upd 2026-09-21 [Triton/Gluon] [QSA] Add paged sparse attention kernels
+=== ROCm/aiter | sparse mla | rem=ETag,
+7
+total 493
+  #7129 [open] upd 2026-12-11 [CK] [MoE] Run FP8 MoE on any multiple-of-8 intermediate size, without padding HBM
+  #7681 [open] upd 2026-12-11 [Triton/Gluon] mla_sparse_prefill: triton backend on gfx950, the default at H=32 without a sink
+  #9133 [open] upd 2026-12-11 [ASM] [HIP] MHA v4: BSHD causal and block-causal for hd256 MXFP4/6/8 on gfx950
+  #9445 [open] upd 2026-12-11 [Config] Tune Qwen3.5 & Qwen3.8 BF16 and FP8 PTPC GEMMs on MI308X
+  #9603 [open] upd 2026-12-11 [ASM] gfx942 MHA v4 dense: faster BF16, BF16/FP8, FP8 and INT8/FP8 objects
+  #7680 [open] upd 2026-12-11 [Triton/Gluon] pa_prefill_sparse: single-pass gluon kernel for gfx950 at H=32 and 64
+  #9609 [open] upd 2026-12-11 [Triton/Gluon] [Draft] Improve model benchmarking tool coverage - part 2
+  #9257 [open] upd 2026-12-11 [Triton/Gluon] Sparse mla dsv4 prefill
+  #9488 [open] upd 2026-12-11 [HIP] MLA metadata v1.2 XCD planner: cap the plan at whole work waves
+  #9115 [open] upd 2026-12-11 [HIP] [JIT] Update default gfx950 H64/H32 wide-cache decode and add optional H64 work plans
+  #9557 [open] upd 2026-12-11 [ASM] feat(mla): publish the fused DeepSeek V4.1 prefill API
+  #9574 [open] upd 2026-12-11 [ASM] gfx942 sparse FMHA v4: keep the mask-index LUT load inside its row
+  #9601 [open] upd 2026-12-11 [ASM] Add gfx950 sparse MLA splitkv ping-pong
+  #8301 [open] upd 2026-12-11 [CK] [CI] [Tune] Split the FMoE tuner into aiter.tuning.moe
+  #7753 [open] upd 2026-12-11 [CK] [CI] [Bugfix] perftest: time candidates on cold inputs regardless of num_iters and input size
+  #8729 [open] upd 2026-12-11 [Config] [Perf] Consolidate Kimi K3 TP1 GEMM tuning on gfx1250
+  #9576 [open] upd 2026-12-11 [MoE tuner] Replay captured routes and validate E2E winners against serving dispatch
+  #7473 [open] upd 2026-12-11 [Build] [MHA] Stop flash_attn_varlen_func from dropping sequences with seqlen_q <= min_seqlen_q
+  #8906 [open] upd 2026-12-11 [FlyDSL] [gfx1250] FP8 prefill FMHA: carry_state, persistent split-KV, inner-loop issue cuts
+  #8570 [open] upd 2026-12-11 [Triton/Gluon] [FlyDSL] Add gfx942 QSA indexer with full and prepared APIs
+  #9560 [open] upd 2026-12-11 [Triton/Gluon] fix(attention): scale sparse decode scores after FP32 accumulation
+  #9507 [open] upd 2026-12-11 [HIP] mega_mhc gfx950: remove token-count cliffs at T=513, 1025 and past 2048
+  #9433 [open] upd 2026-12-11 Fix padded queries and output contracts in gfx1250 FP8 split-KV attention
+  #9550 [open] upd 2026-12-11 [FlyDSL] [Kernel] [MLA] Sparse MLA prefill on the fp8_ds_mla cache for gfx942 and gfx950
+  #9356 [open] upd 2026-12-11 [CK] [FlyDSL] gfx950: tuned CK GEMM and MoE rows move to FlyDSL where it is not slower; faster FlyDSL GEMM ker
+  #8220 [open] upd 2026-12-11 [Triton/Gluon] sparse_mla_fwd: 64-head fp8 decode kernels for GLM-5.2 EP8 on gfx950
+  #5868 [open] upd 2026-12-10 [Triton/Gluon] unified_attention 2D: optional block skipping (BLASST)
+  #8417 [merged 2026-12-10] upd 2026-12-10 [Triton/Gluon] [CI] FA dao_ai: fix varlen dropout without attn probs, allocate forward outputs once
+  #6237 [open] upd 2026-12-10 [CK] Catch MoE accuracy failures that CI currently logs and passes: per-file strict checkAllclose and per-row 
+  #8037 [open] upd 2026-12-10 [FlyDSL] Add finite_only and compact modes to one-workgroup decode top-k
+=== ROCm/aiter | kda verify | rem=ETag,
+9
+total 142
+  #6912 [open] upd 2026-12-11 [Triton/Gluon] [Bugfix] KDA: keep empty sequences in the chunk numbering
+  #8218 [open] upd 2026-12-11 [Triton/Gluon] Add fused MLA qkv_a projection + q/kv RMSNorm for FP8 block-scaled weights (gfx950)
+  #9375 [open] upd 2026-12-11 [Triton/Gluon] KDA: serve a paged state_cache and out off FlashKDA too
+  #7753 [open] upd 2026-12-11 [CK] [CI] [Bugfix] perftest: time candidates on cold inputs regardless of num_iters and input size
+  #7612 [open] upd 2026-12-11 [Bugfix] MHA varlen forward: keep zero token strides away from the ASM kernels
+  #8763 [open] upd 2026-12-11 [CI] Kimi-K3.1: MoE prefill tuned-row tier per shape, row-strided MXFP4 quant input, gfx950 tuning rows
+  #7497 [open] upd 2026-12-11 [FlyDSL] [CI] [MoE] Intra-node EP dispatch/combine without the mori runtime: HIP IPC symmetric buffers, token-
+  #8726 [open] upd 2026-12-11 [FlyDSL] [MI350X] causal conv1d backward support for Kimi-K3
+  #8739 [open] upd 2026-12-11 [FlyDSL] [gfx950] Kimi-K3 KDA layer backward ops
+  #8744 [open] upd 2026-12-11 [FlyDSL] [gfx950] KDA chunk forward for Kimi-K3
+  #8740 [open] upd 2026-12-11 [FlyDSL] [gfx950] Kimi-K3 KDA chunk backward (96 heads)
+  #8741 [open] upd 2026-12-11 [FlyDSL] [gfx950] Kimi-K3 KDA gated RMSNorm backward
+  #8858 [open] upd 2026-12-11 [Triton/Gluon] gfx1250 KDA decode updates
+  #9048 [open] upd 2026-12-11 [Triton/Gluon] MoE: Gluon kernels for 1- and 2-token DeepSeek-V4-Pro a8w4 MXFP4 fused_moe (gfx950)
+  #9245 [open] upd 2026-12-10 [Triton/Gluon] Improve model benchmarking tool coverage
+  #9556 [merged 2026-12-10] upd 2026-12-10 [k3-455-dev] Kimi-K3 gfx1250 decode: MLA q5 planner + reduce, FP8 / BF16 rows, TDM HGEMM tail stores, KDA veri
+  #9177 [merged 2026-12-09] upd 2026-12-09 [Config] Kimi-K3 gfx950 TP1 (DP-attention decode) a8w8_bpreshuffle and BF16 GEMM rows
+  #9486 [open] upd 2026-12-09 [Triton/Gluon] [Bugfix] Pack strided GDN/KDA l2norm inputs and widen row offsets to int64
+  #7762 [open] upd 2026-12-09 [Kimi-K3] Tune a8w8 bpreshuffle 6144x7168 prefill buckets on gfx950
+  #7360 [open] upd 2026-12-08 [Triton/Gluon] [Perf] [KDA] Optimize the gfx950 FlashKDA prefill for GLM-5.3-Flash
+  #4577 [open] upd 2026-12-08 [FlyDSL] [Feature] Add the Kimi-K3 KDA per-channel decay gate to GDR decode
+  #9371 [open] upd 2026-12-08 [Triton/Gluon] MXFP8 convert: Transformer Engine scale mode and fused output options
+  #6506 [closed] upd 2026-12-08 [FlyDSL] Extend fused KDA decode to GLM-5.3 on gfx950
+  #8447 [open] upd 2026-12-08 [Triton/Gluon] [Perf] Do not specialize the MHA forward on batch size
+  #8681 [open] upd 2026-12-07 [Triton/Gluon] fused_indexed_gated_residual: reject overlapping output rows
+  #9373 [open] upd 2026-12-07 [FlyDSL] gemm_a16w16: opt-in K tails on the gfx950 full-tile kernel
+  #8761 [open] upd 2026-12-07 [FlyDSL] gemm_a16w16 gfx950 HTI: fix the unsplit C-store race between wave rows
+  #8561 [open] upd 2026-12-07 [Config] [Perf] Tune Kimi K3 TP1 f_b E8M0 GEMM on gfx1250
+  #9214 [open] upd 2026-12-07 [Triton/Gluon] [Perf] Fuse grouped RMSNorm and the attention output gate
+  #8770 [open] upd 2026-12-06 [Triton/Gluon] [Feature] [Perf] unified_attention: support speculative tree verify using per-request qq_bias
+=== ROCm/aiter | topk decode split | rem=ETag,
+6
+total 430
+  #7129 [open] upd 2026-12-11 [CK] [MoE] Run FP8 MoE on any multiple-of-8 intermediate size, without padding HBM
+  #9619 [open] upd 2026-12-11 [FlyDSL] [Fix] gfx1250 NVFP4 index kernels: ROCDL attributes in the FlyDSL 0.5.5 spelling
+  #7681 [open] upd 2026-12-11 [Triton/Gluon] mla_sparse_prefill: triton backend on gfx950, the default at H=32 without a sink
+  #9047 [open] upd 2026-12-11 [FlyDSL] Add FP8 shared experts to gfx1250 MegaMoE
+  #9609 [open] upd 2026-12-11 [Triton/Gluon] [Draft] Improve model benchmarking tool coverage - part 2
+  #9211 [open] upd 2026-12-11 [Triton/Gluon] [Config] Muse Spark Open gfx950 tuned rows: EP prefill FMoE, per-token FP8 GEMM bucket, draft F
+  #8104 [open] upd 2026-12-11 [Config] [MoE] [gfx950] MiMo-V2.6-Pro MXFP4: FlyDSL fused-MoE rows for the EP8 shard
+  #9488 [open] upd 2026-12-11 [HIP] MLA metadata v1.2 XCD planner: cap the plan at whole work waves
+  #7941 [open] upd 2026-12-11 [ASM] [gfx950] Add single-launch fused TP MXFP4/MXFP8 MoE + device-SDMA op
+  #9115 [open] upd 2026-12-11 [HIP] [JIT] Update default gfx950 H64/H32 wide-cache decode and add optional H64 work plans
+  #8340 [merged 2026-12-11] upd 2026-12-11 [Config] [MoE] Retune Beam FP8 fused-MoE decode buckets for EP8 on gfx950
+  #9339 [open] upd 2026-12-11 [FlyDSL] [CI] [Perf] gfx1250 grouped MoE with FP8 activations and MXFP8 weights (a8w8)
+  #8301 [open] upd 2026-12-11 [CK] [CI] [Tune] Split the FMoE tuner into aiter.tuning.moe
+  #6612 [open] upd 2026-12-11 [Config] [Qwen3.5][Tuning] Add TP8 (inter_dim=128) fused-MoE tuned configs for gfx950
+  #9500 [open] upd 2026-12-11 [FlyDSL] MoE stage 2: optional sorted-order A rows (a_sorted_tokens)
+  #8792 [open] upd 2026-12-11 [FlyDSL] [gfx942] Fused GDN decode and MTP verify with an fp32 SSM state
+  #8608 [open] upd 2026-12-11 [FlyDSL] Add a W4A16 MoE for gfx115x (RDNA3.5)
+  #7345 [open] upd 2026-12-11 [FlyDSL] perf(mega_moe): gfx1250 decode megakernel - dispatch, GEMM1, GEMM2 and combine in one launch
+  #8673 [open] upd 2026-12-11 [FlyDSL] [Feature] [Perf] Fused MoE routing (sqrt-softplus top-k + sort + MXFP8 quant) for DeepSeek-V4.1-Flash
+  #9594 [open] upd 2026-12-11 [FlyDSL] [MoE] Gate-only ReLU² experts (a16w4, a8w4) with unweighted per-route stage 2
+  #8627 [open] upd 2026-12-11 [Triton/Gluon] bench_unified_attention: -max_sk for a CUDA-graph max_seqlen_k bound
+  #9586 [open] upd 2026-12-11 perf(moe): use the shifted E384 top-six router on MI308X
+  #8570 [open] upd 2026-12-11 [Triton/Gluon] [FlyDSL] Add gfx942 QSA indexer with full and prepared APIs
+  #9383 [open] upd 2026-12-11 perf(moe): skip gfx942 block-scale stage-1 split-K above one padded token
+  #9440 [open] upd 2026-12-11 [FlyDSL] [Perf] Pull AR + Gemma RMSNorm: MXFP8 output in the preshuffled GEMM operand layout
+  #8763 [open] upd 2026-12-11 [CI] Kimi-K3.1: MoE prefill tuned-row tier per shape, row-strided MXFP4 quant input, gfx950 tuning rows
+  #9433 [open] upd 2026-12-11 Fix padded queries and output contracts in gfx1250 FP8 split-KV attention
+  #7497 [open] upd 2026-12-11 [FlyDSL] [CI] [MoE] Intra-node EP dispatch/combine without the mori runtime: HIP IPC symmetric buffers, token-
+  #8535 [closed] upd 2026-12-11 [Config] [Perf] Add DeepSeek-V4.1-Flash EP2/EP4 fused-MoE rows for gfx950
+  #9460 [open] upd 2026-12-11 [FlyDSL] [Perf] Adaptive decode Top-K without a stated bound

@@ -1,0 +1,101 @@
+steps 20
+  18.321 ms/step  n/step    92  latent_tail_h3584_n896_fused_mpg1_rb1_g4_n2_slots.kd
+  13.466 ms/step  n/step   176  allreduce_attnres_rmsnorm_h7168_ranks8_prefix_norm.kd
+  11.673 ms/step  n/step    92  moe_experts_a4w4_situv2_h3584_i384_top16_bm16_kw4_pf3_tn256.kd
+   9.399 ms/step  n/step    97  hgemm_bf16_t32x64x64x6_ks1_w1x4x1_gm0_bias0_lnt_pft_0.kd
+   1.656 ms/step  n/step    24  dcp8_topk_gather_merge_top2048.kd
+   1.500 ms/step  n/step    69  hgemm_bf16_t64x128x128x3_kst4_w2x2x1_gm0_bias0_lnt_pft_0.kd
+   1.460 ms/step  n/step   117  hgemm_bf16_t64x64x64x6_kst4_w4x2x1_gm0_bias0_lnt_pft_0.kd
+   1.401 ms/step  n/step    93  triton_poi_fused__to_copy_mul_sigmoid_slice_tanh_0.kd
+   1.346 ms/step  n/step    92  router_fused_e896_h7168_mt4_ks8_w4n1_aux_row.kd
+   1.276 ms/step  n/step    92  bf16_latent_down_mxfp4_quant_k7168_n3584_mt4_ks4_row_xcd.kd
+   1.109 ms/step  n/step   117  _gemm_a16_w16_kernel_BLOCK_SIZE_M_64_BLOCK_SIZE_N_32_BLOCK_SIZE_K_256_GROUP_SIZE_M_4_NUM_KSPLIT_1_SPLITK_BLOCK
+   0.673 ms/step  n/step    24  aiter::allgather_lastdim<float, 8>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, float*, int, int, int
+   0.626 ms/step  n/step    69  kda_verify_rmsnorm_h12_d128_t5_nw16.kd
+   0.624 ms/step  n/step    24  radix_topk_one_block_decode_mixed_k2048_b1024_w64_v1_s0.kd
+   0.566 ms/step  n/step    24  dcp8_lse_combine_vup_mla_h12_kv512_m4_e_gate.kd
+   0.543 ms/step  n/step    24  sparse_mla_fp8ds_mh_gfx950_h96_g2_w2_l1_flydsl_qfp8_kv576_fp8pv.kd
+   0.395 ms/step  n/step    24  pa_mqa_logits_fp4_rowgroup_kernel_0.kd
+   0.361 ms/step  n/step    69  _causal_conv1d_update_kernel.kd
+   0.348 ms/step  n/step    69  _kda_fb_gemm_kernel.kd
+   0.341 ms/step  n/step    24  hgemm_bf16_t64x64x64x5_kst4_w4x2x1_gm0_bias0_lnt_pft_0.kd
+   0.324 ms/step  n/step     3  _commit_kda_state_kernel.kd
+   0.324 ms/step  n/step    48  wvSplitKrc_<__hip_bfloat16, 64, 16, 4, 8, 1, 64, 4, 1, 1>(int, int, int, int, int, int, __hip_bfloat16 const*,
+   0.167 ms/step  n/step    24  Cijk_Ailk_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT64x32x64_MI16x16x1_SN_LDSB0_AFC0_AG1_AGGSUA0_AGNTAB0_AFEM1_AFEM
+   0.156 ms/step  n/step    24  triton_poi_fused__to_copy_clamp_mul_reciprocal_view_0.kd
+   0.141 ms/step  n/step    24  hgemm_bf16_t16x32x128x5_ks1_w1x1x2_gm0_bias0_lnt_pft_0.kd
+   0.135 ms/step  n/step    10  _ZN5aiter30allreduce_fusion_kernel_2stageIDF16bDF16bLi8ELb0EEEvPNS_8RankDataENS_11RankSignalsEPNS_6SignalEiPT_
+   0.135 ms/step  n/step    24  _quantize_query_weights.kd
+   0.133 ms/step  n/step    24  at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::direct_cop
+   0.129 ms/step  n/step    24  _norm_quantize_key.kd
+   0.126 ms/step  n/step    24  vllm::concat_and_cache_mla_kernel<__hip_bfloat16, unsigned char, (vllm::Fp8KVCacheDataType)1, true>(__hip_bflo
+   0.117 ms/step  n/step     1  markov_gumbel_chain_v163840_r512_mt1_k4.kd
+   0.115 ms/step  n/step     8  allreduce_attnres_rmsnorm_h7168_ranks8_norm.kd
+   0.110 ms/step  n/step     2  all_to_all_bf16_n20480_ranks8_push_all.kd
+   0.104 ms/step  n/step    26  kernel.kd
+   0.076 ms/step  n/step    19  __amd_rocclr_copyBuffer.kd
+   0.075 ms/step  n/step     5  bf16_mlp_gemm_k7168_n3584_mt3_g4_sk4_d4_w1x4_m2.kd
+   0.065 ms/step  n/step     6  _ZN5aiter32lamportAllReduceTwoShotWaveSplitIDF16bLi8EEEvPKT_PS1_NS_12LamportPeersEPjii.kd
+   0.049 ms/step  n/step     1  bf16_gemm_n20480_k7168_band_tm64_bk128_gather.kd
+   0.047 ms/step  n/step     1  bf16_gemm_n20480_k7168_band_tm48_bk128_gather.kd
+   0.047 ms/step  n/step     5  swa_gqa_qg6_nt2_tpc8_w2048_bf16.kd
+   0.046 ms/step  n/step     5  bf16_mlp_gemm_k1792_n7168_mt3_g2_sk1_d4_w1x2_m1.kd
+   0.038 ms/step  n/step     3  _compact_conv_state_kernel.kd
+   0.038 ms/step  n/step     5  hgemm_bf16_t64x32x64x8_kst4_w2x2x1_gm0_bias0_lnt_pft_0.kd
+   0.031 ms/step  n/step     1  bf16_reduce_gather_norm_n896_ranks8_sk16.kd
+   0.030 ms/step  n/step     1  hgemm_bf16_t64x96x128x4_kst4_w2x2x1_gm0_bias0_lnt_pft_0.kd
+   0.025 ms/step  n/step     5  at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul
+   0.024 ms/step  n/step     5  _swa_gqa_combine.kd
+   0.023 ms/step  n/step     5  _pack_tiles_kernel.kd
+   0.023 ms/step  n/step     5  norm_rope_insert_d64_rot64_q12_kv2_l1_p1280_bf16_f32rope.kd
+   0.022 ms/step  n/step     8  at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<int>, std::array<char*, 3ul> >(int, a
+   0.019 ms/step  n/step     1  bf16_linear_n896_k35840_mt5_g4_sk16_d4_w1x2.kd
+   0.017 ms/step  n/step     1  _resample_kernel.kd
+   0.016 ms/step  n/step     1  Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT16x32x1024_MI16x16x1_SN_LDSB1_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_AF
+   0.015 ms/step  n/step     3  _prepare_commit_plan_kernel.kd
+   0.014 ms/step  n/step     3  _postprocess_recoverssm_align_kernel.kd
+   0.014 ms/step  n/step     1  allreduce_attnres_rmsnorm_h7168_ranks8_prefix.kd
+   0.014 ms/step  n/step     1  _compute_local_logits_stats_kernel.kd
+   0.013 ms/step  n/step     2  all_to_all_bf16_n20480_ranks8_wait.kd
+   0.013 ms/step  n/step     2  vocab_gather_h7168_ranks8_i32_t128.kd
+   0.012 ms/step  n/step     2  _attn_res_regtile_kernel.kd
+   0.011 ms/step  n/step     4  at::native::unrolled_elementwise_kernel<at::native::CUDAFunctor_add<int>, std::array<char*, 3ul>, 4, TrivialOf
+   0.011 ms/step  n/step     1  postprocess_mamba_fused_kernel.kd
+   0.011 ms/step  n/step     1  precopy_mamba_align_fused_kernel.kd
+   0.010 ms/step  n/step     2  _ZN5aiter24add_rmsnorm_quant_kernelIDF16bDF16bLi256ELi32ELb0ELb0ELb1ELi1ELb0EEEvPT0_PT_PfS4_S4_S4_dbiiiiiiibb.
+   0.010 ms/step  n/step     2  at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::direct_copy_kerne
+   0.009 ms/step  n/step     1  _rejection_kernel.kd
+   0.009 ms/step  n/step     2  at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, long, long, bool) [clone 
+   0.009 ms/step  n/step     3  _stage_spec_decode_metadata_kernel.kd
+   0.008 ms/step  n/step     2  at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<int>, std::array<char*, 2ul> >(
+   0.008 ms/step  n/step     3  at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<int, int, int, at::native::binary_inter
+   0.008 ms/step  n/step     2  _dcp_local_seq_lens_kernel.kd
+   0.007 ms/step  n/step     1  _prepare_dflash_inputs_kernel.kd
+   0.007 ms/step  n/step     2  at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFuncto
+   0.006 ms/step  n/step     2  at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<int, int, int, at::native::binary_inter
+   0.006 ms/step  n/step     1  _post_update_kernel.kd
+   0.006 ms/step  n/step     1  _compute_slot_mappings_kernel.kd
+   0.005 ms/step  n/step     1  _gather_block_tables_kernel.kd
+   0.005 ms/step  n/step     1  bf16_pack_rows_k35840.kd
+   0.005 ms/step  n/step     1  _scatter_num_accepted_kernel.kd
+   0.005 ms/step  n/step     1  _combine_sampled_and_draft_tokens_kernel.kd
+   0.005 ms/step  n/step     1  at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native::index_kernel_impl<at::na
+   0.005 ms/step  n/step     1  _gather_draft_sampled_kernel.kd
+   0.005 ms/step  n/step     1  at::native::vectorized_elementwise_kernel<16, at::native::FillFunctor<bool>, std::array<char*, 1ul> >(int, at:
+   0.005 ms/step  n/step     1  _insert_resampled_kernel.kd
+   0.005 ms/step  n/step     1  norm_rope_insert_d64_rot64_q0_kv2_l5_p1280_bf16.kd
+   0.005 ms/step  n/step     1  at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native::index_put_kernel_impl<at
+   0.004 ms/step  n/step     1  preprocess_mamba_align_fused_kernel.kd
+   0.004 ms/step  n/step     1  _prepare_pos_seq_lens_kernel.kd
+   0.004 ms/step  n/step     1  rocprim::ROCPRIM_400600_NS::detail::trampoline_kernel<rocprim::ROCPRIM_400600_NS::default_config, rocprim::ROC
+   0.004 ms/step  n/step     1  get_aligned_state_indices_multi_group_kernel.kd
+   0.004 ms/step  n/step     1  _get_num_sampled_and_rejected_kernel.kd
+   0.004 ms/step  n/step     1  at::native::_scatter_gather_elementwise_kernel<256, 4, at::native::_cuda_scatter_gather_internal_kernel<false,
+   0.004 ms/step  n/step     1  _gather_num_accepted_kernel.kd
+   0.004 ms/step  n/step     1  _token_request_mapping_kernel.kd
+   0.004 ms/step  n/step     1  at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<long>, std::array<char*, 1ul> >(int, at::
+   0.003 ms/step  n/step     1  compute_cuda_kernel<int>(int const*, long const*, int*, long, long) [clone .kd]
+   0.003 ms/step  n/step     1  at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at::Tensor
+   0.003 ms/step  n/step     1  _expand_idx_mapping_kernel.kd
+   0.003 ms/step  n/step     2  at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::n
+sum 70.34

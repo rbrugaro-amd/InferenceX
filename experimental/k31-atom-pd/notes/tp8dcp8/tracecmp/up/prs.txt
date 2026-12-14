@@ -1,0 +1,172 @@
+=== ROCm/ATOM#None None  None base None | None
+
+=== ROCm/aiter#7157 open  None base main | [FlyDSL] Fuse the TP all-reduce with the Kimi-K3 AttnRes read (decode and prefill)
+## Summary
+
+Fuse the TP all-reduce with the Kimi-K3 attention-residual (AttnRes) read in FlyDSL, for decode and prefill. SILOTIGER-1277 (decode) / SILOTIGER-1278 (prefill).
+
+The AttnRes read is inspired by Kevin Mi's AttnRes kernels in [sgl-project/sglang#44988](https://github.com/sgl-project/sglang/pull/44988).
+
+## Changes
+
+- **Decode:** `aiter/ops/flydsl/fused_ar_attn_res.py`, `AllReduceAttnRes`. One kernel does all-reduce + residual add + AttnRes read for up to 8 tokens on gfx950 (where it beats the production path). Above that, or on another arch, it calls `all_reduce` + `attn_res_gate`.
+- **Prefill, exact (bf16 on the wire):** `aiter/ops/flydsl/fused_ar_attn_res_prefill.py` (`FusedARAttnRes`, built on `ar_2stage.py`).
+- **Prefill, INT4:** AttnRes in the epilogue of the FlyDSL INT4 mesh all-reduce (`kernels/comm/quick_allreduce_attn_res.py`, facade `attn_res_mesh.py`).
+
+## Performance
+
+End to end, Kimi-K3 TP8 on 8x MI355X, SGLang image v1.0.0-rocm720-mi35x-20261201, fusion on vs off:
+
+| case | off | on | change |
+|---|---|---|---|
+| decode M=4 | 13515 us | 13157 us | -2.6 % |
+| decode M=8 | 15561 us | 15206 us | -2.3 % |
+| prefill 4000 tokens, exact | 268.5 ms | 260.6 ms | -2.9 % |
+| prefill 4000 tokens, INT4 | 267.9 ms | 254.8 ms | -4.9 % |
+| prefill 8000 tokens, INT4 | 452.6 ms | 436.6 ms | -3.5 % |
+| prefill 4096 / 16000 tokens, exact | | | parity |
+
+Not measured end to end: decode above M=8.
+
+## Testing
+
+- `op_tests/multigpu_tests/test_fused_ar_attn_res.py --tp 8`: 60/60 (decode, includes CUDA-graph replay, bit-exact).
+- Prefill TP8 correctness and A/B: `op_tests/tune_exact_attn_res/tune_exact_attn_res.py --world 8 --mode ab` and `op_tests/tune_mesh_attn_res/tune_mesh_attn_res.py --mode ab`.
+- MI355X / gfx950 only; MI300X not run.
+
+## Breaking changes
+
+None: new
+=== ROCm/ATOM#4365 open  None base main | [Kimi-K3.1] Fused KDA decode: two waves, launched lean past the first
+Kimi-K3.1's fused KDA decode/verify kernel now also serves a second wave of programs, launched lean (two programs a CU), from 1.65 programs a CU up to two waves: 36-42 padded requests at TP8 (was up to 21). 22-35 keep `main`'s split path. Under CUDA graphs the padded bucket decides, and ATOM's default capture sizes at TP8 put no bucket in 36-42. So only launches with a BF16 `f_b_proj` and capture sizes in 36-42 (every-integer, as in the sweep), eager steps, or decode TBO micro-batches of 36-42 (`--enable-tbo all`, off by default) change path; no recipe in the repo does (the agentic Kimi recipes quantize `f_b_proj` to FP8, which never takes the fused kernel).
+
+Batch sweep, decode step PR vs `main` (8x MI355X, TP8, 3 paired rounds): 40 requests −1.12% (3/3 rounds), 36 −0.78% (2/3; GPU kernel time −0.88%, 3/3), 32 −0.58% (2/3, kernel time equal), 28 +0.63% and 24 +0.80% (3/3). So the second wave starts at 36 (1.65 programs a CU); 24-32 keep `main`'s path. Table: issuecomment-7568188933.
+
+- **Two waves** (`KimiKDAAttention.fused_kda_waves = 2`): past one wave `main` runs the split path (f_a copy, f_b_proj GEMM, conv update, recurrence). A third wave (43 requests at TP8) is not admitted: on the K3.1 perf branch it lost to the split path.
+- **Floor** (`fused_kda_lean_from = 1.65` programs a CU): a step past one wave and below the floor keeps the split path, from the sweep above.
+- **Lean launch past one wave** (`LEAN`, `waves_per_eu=2`): the default launch takes 301 VGPRs (+45 AGPRs), one program a CU, so a second wave ran in two rounds. Lean keeps the arithmetic in at most 256 VGPRs at the default record cache (234, no spill; a 64-record cache spills): the checkpoint load and replay GEMM move after phase 3's stores, and each token's output and u record are stored as the loop
+=== ROCm/aiter#8177 closed merged 2026-12-11T16:49:00Z base main | [FlyDSL] pa_mqa_logits_fp4_rowgroup: accept physical page strides
+## Motivation
+
+vLLM's Kimi-K3.1 keeps each DSA layer's MXFP4 index keys inside a larger merged KV cache page, so the index cache's pages sit further apart than one page's size (`kv_cache.stride(0) > page bytes`). Its MXFP4 indexer scores that cache with the row-group FP4 MQA logits kernel (`pa_mqa_logits_fp4_rowgroup`, 64-row pages), which shares each key load across a request's speculative-decode rows. The kernel addresses page `i` at `i * page bytes` and its wrapper asserts dense pages, so it cannot read Kimi-K3.1's cache.
+
+Because of this, upstream vLLM refuses `indexer_kv_dtype='mxfp4'` for Kimi-K3.1 on ROCm, and Kimi-K3.1 falls back to the FP8 index cache. The fused Kimi-K3.1 DSA decode paths are built on the MXFP4 cache: vllm-project/vllm#68141 (which enables mxfp4 for Kimi-K3.1 and depends on this change) and vllm-project/vllm#67847.
+
+```
+  # Only DeepSeek-V4 and V4.1 are wired to the ROCm MXFP4 cache; other
+  # DSA models would silently keep their FP8 one.
+  # TODO: allow Kimi-K3.1 once AITER's row-group FP4 MQA logits kernel
+  # accepts physical page strides; its decode scorer reads the merged
+  # index cache in place.
+```
+
+The Triton MXFP4 kernel already takes the page stride (#5518) 
+
+## Technical Details
+
+- `build_pa_mqa_logits_fp4_rowgroup_module` / `compile_pa_mqa_logits_fp4_rowgroup`: optional `kv_page_stride` / `kvs_page_stride` (bytes between pages of the values and the scales). `None` keeps the page size, as before.
+- `flydsl_pa_mqa_logits_fp4_rowgroup` passes `kv_cache.stride(0)` / `kv_scale.stride(0)` and asserts `stride(0) >= page bytes` instead of `==`. Each page must still be contiguous.
+- Dense caches compile with the same strides as before, so their code is unchanged.
+
+## Test Plan
+
+`op_tests/test_flydsl_pa_mqa_logits_fp4
+=== ROCm/ATOM#3748 closed merged 2026-11-27T08:11:25Z base main | fix(graphs): ATOM_GRAPH_SIDE_STREAMS=0 records every CUDA graph on one stream
+Fixes jgong5/ATOM#3635 on MI355X where more than four hardware queues run. Measured on 8 MI355X at the DPA8 prefill recipe: with `ATOM_GRAPH_SIDE_STREAMS=0` a decode step takes 14.2 ms at bs=1 and 16.0 ms at bs=2, against 25.3 and 35.1 ms on main.
+
+## Why
+Under the DPA8 prefill recipe on main, launching a decode graph that carries side-stream branches holds the host for about 12 ms. The step waits on it: 25 ms at bs=1, 35 ms at bs=2, for 15 to 17 ms of device work.
+
+## What changed
+`ATOM_GRAPH_SIDE_STREAMS=0` records every CUDA graph on one stream, so the graph has no branch for HIP to launch or bind. Eager forwards, TBO prefill among them, keep their side streams.
+- Unset, it is 0 on gfx950 where `GPU_MAX_HW_QUEUES` > 4, else 1.
+- `graph_records_single_stream` (`forward_context`) decides every fork over the whole graph window.
+
+## Review focus
+- The issue's symptom, side-stream kernels ten times slower at bs=1, did not reproduce on main at DP8. What the switch removed there is host launch time.
+- The bs=1/2 runs had a host at load about 220. On a quieter one, at DPA + TBO serving, off costs 1.6-3.2% a step at c64-c1024 and saves 35% at c128, 17% at c2048 (round-2 comment).
+
+## Testing
+The switch makes bs=1 and bs=2 decode device-bound at DP8, 11 to 19 ms a step faster.
+- branch @ `810f84080` (main `be321a375` merged), 8 MI355X: the step times above.
+- branch @ `f08fea1fa`: model_ops, TBO, env, region-graph and V4.1 suites fail as `a9f216daa` does, 24 more passed. ruff, black clean.
+
+## Follow-ups
+- ROCm/ATOM#1952 drops DeepSeek-V4's side streams in eager forwards too. ROCm/ATOM#2604 moves the launch stream to High priority; see the Dev record.
+
+## V4.1-Flash TP4 check (11-26, @yhl-amd)
+Run at `eb3c1539e` against main `75b302f9c`. `62f5bfb54` after it only changes the u
+None None API rate limit exceeded for 160.211.36.26. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)
+
+=== ROCm/ATOM#3638 open None 2026-11-26T10:44:48Z | Port Kimi column-tail and auxiliary dataflow to main
+Closes https://github.com/wuhuikx/LLM-Booster/issues/698. Ready for human review. All peer/GPU/model/fullgraph/timing, Category A and final-integration holds remain.
+
+Category B carries rank-local columns into the next attention-residual kernel, overlaps bank-only mixing with the exchange, and captures standard DSpark taps from the complete, unnormalized sum. Ordinary readers materialize columns explicitly; unsupported paths retain immediate results.
+
+Depends on [Category A, #3637](https://github.com/ROCm/ATOM/pull/3637), inherited at cb6f1af7fc7e3c9f8722750419c09c9b6b966790. The B-only range ends at ff9e8922fd3188892d7a8347a4e6805db08b07df. After A lands, main will be append-merged so the final diff contains B only.
+
+## Dev record
+
+- Found: peer setup could run before the producer decision was settled.
+- Decided: bind after weight/layout/front hooks through the same step-independent predicate used at runtime. First-step tokens and prefill status do not control allocation.
+- Surprised: none.
+- Left undone: GPU qualification, complete-operation timing, model accuracy, human review and final landing-tree checks.
+
+## Named result
+
+- [697](https://github.com/wuhuikx/LLM-Booster/issues/697): public AITER API reuse and exhaustive token/rank test coverage implemented.
+- [698](https://github.com/wuhuikx/LLM-Booster/issues/698): native column dispatch and rank views implemented.
+- [699](https://github.com/wuhuikx/LLM-Booster/issues/699): typed exchange and explicit lifecycle implemented.
+- [700](https://github.com/wuhuikx/LLM-Booster/issues/700): bank-aware polling implemented, including two/three-bank-row placement.
+- [701](https://github.com/wuhuikx/LLM-Booster/issues/701): standard taps moved; custom/GQA, input, PP and last-local paths preserved.
+
+## Gates
+
+Current ff9 [allocation review](https://github.com/ROCm/ATOM/pull/3638#pullrequestreview-5994214812) is source/CPU clear, complementing the prior five-section B review. [Linux CI 44745088544](https://github.com/ROCm/ATOM/actions/runs/44745088544) passes 15,263 tests, with 1,727 skipped and 3 xfailed; all five new controls ran. CI tested the ff9+main merge tree, detailed below. GPU/model/fullgraph/replay, peer lifetime, timing, parent and final-tree gates remain open.
+
+<details><summary>Evidence, review sections and scope</summary>
+
+Current CI provenance: non-GPU unit job 136318219570 tested merge 45a0d54959d8d0c7000ad9e560aba6eb8397bdd7, combining ff9e8922fd3188892d7a8347a4e6805db08b07df with main cbf1617468110a81e720a00021c5d3c5e14ce232. It reports **15,263 passed, 1,727 skipped, 3 xfailed**, 9 warnings in 630.65 seconds; Black/Ruff/catalog passed. This is merge-tree CI, not an isolated ff9 full-suite run. JUnit confirms all five allocation controls executed. Native Accuracy 136318415116 skipped.
+
+The independent allocation review completed all seven gates and a non-author pass. It verified five repaired controls and four failures with the original e83 method restored. 
+
+=== ROCm/ATOM#2604 open None 2026-12-02T05:30:18Z | fix(cudagraph): run the model runner on a High-priority stream so graph side streams never share its queue
+## Motivation
+
+On the ROCm 7.2.4 nightly (`rocm/atom-dev:nightly_202610051453`), the dual-stream shared-expert overlap is lost in some captured decode graphs. On Kimi-K3 C32 with `GPU_MAX_HW_QUEUES=2`, odd batch sizes overlap, but even ones, including bs32, run the shared expert after the routed MoE. With the new flag on, the overlap is back in every captured decode graph: +2.4% TPS end to end in that configuration, with accuracy unchanged.
+
+HIP gives each instantiated graph its own parallel stream and binds it to the least-used of `GPU_MAX_HW_QUEUES` hardware queues, so the binding rotates from graph to graph. When it lands on the launch stream's queue, the side branch runs behind the main branch: one graph in two at 2 queues, one in four at the default of 4.
+
+## Technical Details
+
+New opt-in variable `ATOM_HIGH_PRIORITY_COMPUTE_STREAM`, off by default (approach suggested by @valarLip). When set to `1`, it makes a High-priority stream the runner thread's current stream. `queuePool_` is keyed by priority and `GraphExec::CreateStreams` always builds Normal streams, so a graph's parallel stream can never share the launch queue. That holds by construction, not by tie-break. Only the stream a graph is **replayed** from matters, not the one it was captured on, so this covers FULL, PIECEWISE and draft graphs.
+
+The flag decision and the stream builders live in `atom/model_engine/compute_stream.py`; `ModelRunner.__init__` calls `compute_stream.enter_compute_stream`:
+
+```python
+_, high = torch.cuda.Stream.priority_range()
+stream = torch.cuda.Stream(device, priority=high)
+torch.cuda.synchronize(device)  # torch streams don't sync with the default stream
+torch.cuda.set_stream(stream)
+```
+
+The switch runs **after every weight is loaded**, not at the top of `__init__`. The loader hands each `weight_loader` to a thread pool whose threads launch on the default stream, and a non-blocking stream is not ordered against it, so an earlier switch would let the init `zero_`s and `process_weights_after_loading` race the still-in-flight copies. Graph capture and the first forward are both still below the switch. A test asserts this ordering against the AST of `__init__` so a future reshuffle of the load calls cannot silently move it back.
+
+The RapidServe prefill and decode pools build their full-CU fallback stream through `_new_pool_fallback_stream`, at the same priority when the flag is on, so neither side of a disaggregated rank outranks the other. The CU-masked streams stay Normal: HIP pools masked queues separately, so they cannot share a queue with a graph's parallel streams either.
+
+**Ignored when TBO is enabled** (`enable_tbo` or `enable_tbo_decode`), with a warning. `UBatchWrapper` computes on the runner's current stream, and V4 and V4.1 both put their TBO comm stream at `tbo_comm_stream_priority = -1` so communication runs ahead of the other microbatch's compute. On ROCm, `torch.cuda.Stream.priority_range()` is `(0, -1)`, so there is only
+
+=== ROCm/ATOM#4080 open None 2026-12-11T01:39:59Z | [feat] recapture: drain, record the CUDA graphs again in place, all-engines vote; a failed capture degrades to eager and is recoverable
+## Motivation
+
+A captured CUDA graph replays the addresses and kernels it recorded. When what a graph reads or calls has to change with nothing else moving (the runner changed what its forward calls, weights were rewritten in place, an operator wants the graphs refreshed, or a capture failed), the only ways today are a restart or a sleep / wake cycle that frees and re-allocates the whole KV pool. This adds one engine-owned operation that does the steps itself: **drain, record the graphs again in place over the KV pool the engines hold, lift the hold.**
+
+It also gives a failed capture a state of its own: the runner serves eagerly, `enforce_eager` is not written, and the next call records the graphs again.
+
+## Technical Details
+
+- **`LLMEngine.recapture(timeout, capture_timeout) -> report`** and **`POST /recapture`** `{"timeout": s, "capture_timeout": s}` (an `_engine_route`, a pydantic body). It runs inside `with core_mgr.drained(timeout):` (#3961): the running requests finish and new ones are held until the scope ends; P/D and PP are refused by the drain, and so is a second call while one runs (one drain at a time). Nothing under `atom/rollout/` differs from main; the graphs are dropped with its existing `release_cudagraphs`.
+- **The `recapture` utility command** (`EngineUtilityHandler._handle_recapture`), sent with `dp_sync=True` (#4000) so that under DP every engine runs it in the same round: the capture runs the model's collectives. The handler first calls `Scheduler.release_held_kv()`: a waiting request the drain holds that already owns KV blocks gives them back through the existing `preempt()` and recomputes, because the capture may rewrite the pool. Whatever keeps the engine from capturing (a block still in use, a restart already required) is passed to its ranks, which refuse in their first vote; the engine does not answer on its own, or the ranks of the other engines would wait for it there. It then runs `ModelRunner.recapture_graphs` on its ranks under one watchdog, what is left of the command's own timeout (`_remaining_timeout`, as for every other command: `capture_timeout` is that timeout, and the engines answer a little before it is over, `engine_budget`), and drops the prefix index (`_forget_cached_prefixes`) unless the ranks refused.
+- **One agreement mechanism, the existing `group_agree`** on the world's CPU group (all ranks of all engines), and only a recapture votes: `ModelRunner.capture_group` is None for the capture at start-up, which runs no collective more than on main and raises what it raised.
+  - The votes (`ModelRunner.capture_vote`): the preflight ("can every rank capture?", `_check_can_recapture`; a rank that cannot refuses before anything is dropped, and ranks that disagree on having graphs refuse together), after the drop, before `graph_capture()` is entered, before every step that runs collectives (each decode bucket's warmup, each draft pass, each pass of a prefill token / request graph, leaving the `graph_capture()`
+

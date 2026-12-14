@@ -1,0 +1,216 @@
+2026-12-10T10:11:07Z base: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1011Z_k31-pdfinish-base-1h (92afdf8d1 fix(engine): stamp a write request's arrival only )
+2026-12-10T10:55:07Z base: 10:36:03 arm: gsm8k: gsm8k 5-shot greedy: 0.9950 on 400 (0 request errors) in 27s 10:36:08 bench: phase warm start 10:36:08 bench: phase warm: {"phase": "warm", "start": 1796898968.3014705, "max_tokens": 8, "end": 1796898968.449987, "n_ok": 0, "n_err": 6} 10:36:08 bench: phase short start 10:41:20 bench: phase warm start 10:41:23 bench: phase warm: {"phase": "warm", "start": 1796899280.258114, "max_tokens": 8, "end": 1796899283.7260494, "n_ok": 6, "n_err": 0, "lat_p50": 1.22, "lat_mean": 1.126, "computed_tok_s": 7552.0} 10:41:23 bench: phase short start 10:45:24 bench: phase short: {"phase": "
+2026-12-10T10:55:22Z base: stopped
+== 20261210T1011Z_k31-pdfinish-base-1h
+  short: steps=548 tok/s=21318.0 gpu_idle=4.7s client={'n_ok': 2497, 'n_err': 0, 'lat_p50': 0.763, 'lat_mean': 0.77, 'computed_tok_s': 21260.6}
+    step final {'n': 548, 'toks': 8192.0, 'wall_ms': 384.3, 'sched_ms': 3.3, 'meta_ms': 0.1, 'fwd_ms': 378.1, 'poll_ms': 0.7, 'post_ms': 1.1, 'gap_ms': 0.8}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 548, 'toks': 8192.0, 'gpu_ms': 375.7, 'idle_before_ms': 8.6, 'host_ms': 375.7, 'gate_ms': 0.3, 'prep_ms': 12.9, 'run_ms': 257.9, 'draft_ms': 1.8, 'post_ms': 102.8}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 547, 'toks': 8192.0, 'gpu_ms': 375.7, 'idle_before_ms': 8.6, 'host_ms': 375.8, 'gate_ms': 0.3, 'prep_ms': 12.9, 'run_ms': 257.8, 'draft_ms': 1.8, 'post_ms': 102.9}
+    fwd_after_mid   {'n': 1, 'toks': 8192.0, 'gpu_ms': 368.7, 'idle_before_ms': 10.2, 'host_ms': 368.7, 'gate_ms': 0.3, 'prep_ms': 13.2, 'run_ms': 288.1, 'draft_ms': 2.3, 'post_ms': 64.7}
+    send {'n': 2192, 'total_ms': 6.7, 'rdma_ms': 5.8, 'queued_ms': 1.0}
+  mid: steps=508 tok/s=19735.0 gpu_idle=3.5s client={'n_ok': 773, 'n_err': 0, 'lat_p50': 1.239, 'lat_mean': 1.245, 'computed_tok_s': 19708.8}
+    step final {'n': 508, 'toks': 8190.7, 'wall_ms': 415.0, 'sched_ms': 2.4, 'meta_ms': 0.1, 'fwd_ms': 410.7, 'poll_ms': 0.5, 'post_ms': 0.7, 'gap_ms': 0.7}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 508, 'toks': 8190.7, 'gpu_ms': 408.2, 'idle_before_ms': 6.8, 'host_ms': 408.2, 'gate_ms': 0.3, 'prep_ms': 11.8, 'run_ms': 261.0, 'draft_ms': 1.7, 'post_ms': 133.2}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 507, 'toks': 8190.7, 'gpu_ms': 408.2, 'idle_before_ms': 6.8, 'host_ms': 408.2, 'gate_ms': 0.3, 'prep_ms': 11.8, 'run_ms': 260.9, 'draft_ms': 1.7, 'post_ms': 133.3}
+    fwd_after_mid   {'n': 1, 'toks': 8190.0, 'gpu_ms': 406.0, 'idle_before_ms': 6.7, 'host_ms': 406.1, 'gate_ms': 0.2, 'prep_ms': 10.6, 'run_ms': 303.0, 'draft_ms': 2.0, 'post_ms': 90.2}
+    send {'n': 678, 'total_ms': 5.8, 'rdma_ms': 5.3, 'queued_ms': 0.5}
+  long: steps=462 tok/s=13795.0 gpu_idle=10.2s client={'n_ok': 340, 'n_err': 0, 'lat_p50': 3.057, 'lat_mean': 3.542, 'computed_tok_s': 350501.1}
+    step final {'n': 294, 'toks': 8095.6, 'wall_ms': 726.7, 'sched_ms': 14.3, 'meta_ms': 3.8, 'fwd_ms': 704.6, 'poll_ms': 0.6, 'post_ms': 0.5, 'gap_ms': 2.9}
+    step mid   {'n': 168, 'toks': 8192.0, 'wall_ms': 349.0, 'sched_ms': 4.4, 'meta_ms': 2.9, 'fwd_ms': 338.4, 'poll_ms': 0.6, 'post_ms': 0.1, 'gap_ms': 2.6}
+    fwd_final       {'n': 294, 'toks': 8095.6, 'gpu_ms': 623.6, 'idle_before_ms': 22.2, 'host_ms': 687.6, 'gate_ms': 0.4, 'prep_ms': 96.7, 'run_ms': 310.8, 'draft_ms': 1.8, 'post_ms': 277.7}
+    fwd_mid         {'n': 168, 'toks': 8192.0, 'gpu_ms': 468.8, 'idle_before_ms': 21.8, 'host_ms': 327.1, 'gate_ms': 0.5, 'prep_ms': 60.2, 'run_ms': 264.7, 'draft_ms': 1.7, 'post_ms': None}
+    fwd_after_final {'n': 293, 'toks': 8142.3, 'gpu_ms': 577.6, 'idle_before_ms': 34.8, 'host_ms': 497.6, 'gate_ms': 0.5, 'prep_ms': 43.5, 'run_ms': 292.3, 'draft_ms': 1.7, 'post_ms': 279.7}
+    fwd_after_mid   {'n': 169, 'toks': 8110.5, 'gpu_ms': 549.3, 'idle_before_ms': 0.1, 'host_ms': 658.7, 'gate_ms': 0.2, 'prep_ms': 152.7, 'run_ms': 297.1, 'draft_ms': 1.8, 'post_ms': 275.1}
+    send {'n': 315, 'total_ms': 7.9, 'rdma_ms': 7.0, 'queued_ms': 0.5}
+2026-12-10T10:55:25Z defer: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1055Z_k31-pdfinish-defer-1h (5cc26173a fix(engine): stamp a write request's arrival only )
+2026-12-10T11:04:10Z run_ab stopped after the defer prefill prep refusal (GPU memory not yet released after stop); defer prefill serve re-queued by hand
+2026-12-10T11:05:00Z defer: resuming /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1055Z_k31-pdfinish-defer-1h
+2026-12-10T11:28:00Z defer: 11:14:26 arm: gsm8k: gsm8k 5-shot greedy: 0.9925 on 400 (0 request errors) in 28s 11:14:26 bench: phase warm start 11:14:30 bench: phase warm: {"phase": "warm", "start": 1796901266.795305, "max_tokens": 8, "end": 1796901270.083645, "n_ok": 6, "n_err": 0, "lat_p50": 1.216, "lat_mean": 1.145, "computed_tok_s": 7964.5} 11:14:30 bench: phase short start 11:18:30 bench: phase short: {"phase": "short", "start": 1796901270.148117, "max_tokens": 8, "end": 1796901510.5292268, "n_ok": 2065, "n_err": 0, "lat_p50": 0.928, "lat_mean": 0.93, "computed_tok_s": 17593.4} 11:18:30 bench: phase mid start 11:22:3
+2026-12-10T11:30:15Z defer: stopped
+== 20261210T1055Z_k31-pdfinish-defer-1h
+  short: steps=679 tok/s=17609.0 gpu_idle=0.5s client={'n_ok': 2065, 'n_err': 0, 'lat_p50': 0.928, 'lat_mean': 0.93, 'computed_tok_s': 17593.4}
+    step final {'n': 679, 'toks': 5456.3, 'wall_ms': 309.9, 'sched_ms': 2.6, 'meta_ms': 0.1, 'fwd_ms': 305.3, 'poll_ms': 0.5, 'post_ms': 0.8, 'gap_ms': 0.5}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 679, 'toks': 5456.3, 'gpu_ms': 309.0, 'idle_before_ms': 0.8, 'host_ms': 303.5, 'gate_ms': 0.2, 'prep_ms': 59.7, 'run_ms': 240.8, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 678, 'toks': 5461.3, 'gpu_ms': 309.1, 'idle_before_ms': 0.8, 'host_ms': 303.5, 'gate_ms': 0.2, 'prep_ms': 59.7, 'run_ms': 240.8, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_after_mid   {'n': 1, 'toks': 2048.0, 'gpu_ms': 265.0, 'idle_before_ms': 0.0, 'host_ms': 264.1, 'gate_ms': 0.1, 'prep_ms': 49.6, 'run_ms': 211.7, 'draft_ms': 1.7, 'post_ms': 0.9}
+    send {'n': 1812, 'total_ms': 4.9, 'rdma_ms': 4.6, 'queued_ms': 0.5}
+  mid: steps=569 tok/s=19919.0 gpu_idle=0.0s client={'n_ok': 779, 'n_err': 0, 'lat_p50': 1.176, 'lat_mean': 1.235, 'computed_tok_s': 19872.5}
+    step final {'n': 569, 'toks': 7373.8, 'wall_ms': 370.2, 'sched_ms': 2.0, 'meta_ms': 0.1, 'fwd_ms': 366.3, 'poll_ms': 0.5, 'post_ms': 0.7, 'gap_ms': 0.6}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 569, 'toks': 7373.8, 'gpu_ms': 370.3, 'idle_before_ms': 0.0, 'host_ms': 364.5, 'gate_ms': 0.1, 'prep_ms': 101.3, 'run_ms': 260.5, 'draft_ms': 1.7, 'post_ms': 0.8}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 568, 'toks': 7375.9, 'gpu_ms': 370.3, 'idle_before_ms': 0.0, 'host_ms': 364.6, 'gate_ms': 0.1, 'prep_ms': 101.3, 'run_ms': 260.5, 'draft_ms': 1.7, 'post_ms': 0.8}
+    fwd_after_mid   {'n': 1, 'toks': 6143.0, 'gpu_ms': 332.1, 'idle_before_ms': 0.0, 'host_ms': 331.8, 'gate_ms': 0.1, 'prep_ms': 68.7, 'run_ms': 260.4, 'draft_ms': 1.8, 'post_ms': 0.9}
+    send {'n': 684, 'total_ms': 4.1, 'rdma_ms': 4.0, 'queued_ms': 0.2}
+  long: steps=496 tok/s=14606.0 gpu_idle=0.0s client={'n_ok': 363, 'n_err': 0, 'lat_p50': 2.958, 'lat_mean': 3.325, 'computed_tok_s': 386375.6}
+    step final {'n': 323, 'toks': 7950.6, 'wall_ms': 570.8, 'sched_ms': 13.1, 'meta_ms': 3.1, 'fwd_ms': 550.6, 'poll_ms': 0.5, 'post_ms': 0.7, 'gap_ms': 2.8}
+    step mid   {'n': 173, 'toks': 8177.9, 'wall_ms': 510.5, 'sched_ms': 4.4, 'meta_ms': 2.9, 'fwd_ms': 500.1, 'poll_ms': 0.5, 'post_ms': 0.3, 'gap_ms': 2.2}
+    fwd_final       {'n': 322, 'toks': 7953.1, 'gpu_ms': 591.6, 'idle_before_ms': 0.0, 'host_ms': 537.2, 'gate_ms': 0.2, 'prep_ms': 232.7, 'run_ms': 299.9, 'draft_ms': 1.8, 'post_ms': 2.5}
+    fwd_mid         {'n': 173, 'toks': 8177.9, 'gpu_ms': 472.0, 'idle_before_ms': 0.0, 'host_ms': 489.0, 'gate_ms': 0.3, 'prep_ms': 227.3, 'run_ms': 259.7, 'draft_ms': 1.7, 'post_ms': None}
+    fwd_after_final {'n': 321, 'toks': 7982.1, 'gpu_ms': 538.8, 'idle_before_ms': 0.0, 'host_ms': 539.1, 'gate_ms': 0.3, 'prep_ms': 255.6, 'run_ms': 280.0, 'draft_ms': 1.7, 'post_ms': 2.5}
+    fwd_after_mid   {'n': 174, 'toks': 8123.1, 'gpu_ms': 570.1, 'idle_before_ms': 0.0, 'host_ms': 485.7, 'gate_ms': 0.2, 'prep_ms': 185.1, 'run_ms': 296.7, 'draft_ms': 1.8, 'post_ms': 2.5}
+    send {'n': 337, 'total_ms': 5.1, 'rdma_ms': 4.6, 'queued_ms': 0.2}
+2026-12-10T11:30:18Z defer-sync: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1130Z_k31-pdfinish-defer-sync-1h (5cc26173a fix(engine): stamp a write request's arrival only )
+2026-12-10T11:58:18Z defer-sync: 11:44:20 arm: gsm8k: gsm8k 5-shot greedy: 0.9875 on 400 (0 request errors) in 29s 11:44:39 bench: phase warm start 11:44:42 bench: phase warm: {"phase": "warm", "start": 1796903079.3237305, "max_tokens": 8, "end": 1796903082.516069, "n_ok": 6, "n_err": 0, "lat_p50": 1.244, "lat_mean": 1.142, "computed_tok_s": 8204.0} 11:44:42 bench: phase short start 11:48:43 bench: phase short: {"phase": "short", "start": 1796903082.587088, "max_tokens": 8, "end": 1796903323.1165595, "n_ok": 2032, "n_err": 0, "lat_p50": 0.945, "lat_mean": 0.946, "computed_tok_s": 17301.6} 11:48:43 bench: phase mid start 11:52
+2026-12-10T12:00:33Z defer-sync: stopped
+== 20261210T1130Z_k31-pdfinish-defer-sync-1h
+  short: steps=667 tok/s=17302.0 gpu_idle=3.6s client={'n_ok': 2032, 'n_err': 0, 'lat_p50': 0.945, 'lat_mean': 0.946, 'computed_tok_s': 17301.6}
+    step final {'n': 667, 'toks': 5462.4, 'wall_ms': 315.7, 'sched_ms': 61.4, 'meta_ms': 0.1, 'fwd_ms': 252.3, 'poll_ms': 0.6, 'post_ms': 0.8, 'gap_ms': 0.6}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 667, 'toks': 5462.4, 'gpu_ms': 310.2, 'idle_before_ms': 5.4, 'host_ms': 249.2, 'gate_ms': 0.5, 'prep_ms': 8.9, 'run_ms': 236.9, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 666, 'toks': 5461.3, 'gpu_ms': 310.3, 'idle_before_ms': 5.4, 'host_ms': 249.1, 'gate_ms': 0.5, 'prep_ms': 8.9, 'run_ms': 236.9, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_after_mid   {'n': 1, 'toks': 6144.0, 'gpu_ms': 292.6, 'idle_before_ms': 4.8, 'host_ms': 289.7, 'gate_ms': 0.1, 'prep_ms': 8.2, 'run_ms': 278.4, 'draft_ms': 2.0, 'post_ms': 1.0}
+    send {'n': 1783, 'total_ms': 49.2, 'rdma_ms': 5.7, 'queued_ms': 0.3}
+  mid: steps=556 tok/s=19457.0 gpu_idle=2.6s client={'n_ok': 761, 'n_err': 0, 'lat_p50': 1.15, 'lat_mean': 1.264, 'computed_tok_s': 19428.8}
+    step final {'n': 556, 'toks': 7373.1, 'wall_ms': 378.9, 'sched_ms': 105.6, 'meta_ms': 0.1, 'fwd_ms': 271.5, 'poll_ms': 0.5, 'post_ms': 0.6, 'gap_ms': 0.6}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 556, 'toks': 7373.1, 'gpu_ms': 374.2, 'idle_before_ms': 4.7, 'host_ms': 268.4, 'gate_ms': 0.4, 'prep_ms': 10.1, 'run_ms': 255.3, 'draft_ms': 1.7, 'post_ms': 0.8}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 555, 'toks': 7371.6, 'gpu_ms': 374.2, 'idle_before_ms': 4.7, 'host_ms': 268.4, 'gate_ms': 0.4, 'prep_ms': 10.1, 'run_ms': 255.3, 'draft_ms': 1.7, 'post_ms': 0.8}
+    fwd_after_mid   {'n': 1, 'toks': 8190.0, 'gpu_ms': 401.2, 'idle_before_ms': 4.1, 'host_ms': 249.3, 'gate_ms': 0.1, 'prep_ms': 7.8, 'run_ms': 238.8, 'draft_ms': 1.6, 'post_ms': 0.8}
+    send {'n': 669, 'total_ms': 99.1, 'rdma_ms': 5.3, 'queued_ms': 0.1}
+  long: steps=474 tok/s=13987.0 gpu_idle=8.0s client={'n_ok': 347, 'n_err': 0, 'lat_p50': 3.167, 'lat_mean': 3.47, 'computed_tok_s': 361741.6}
+    step final {'n': 304, 'toks': 7932.3, 'wall_ms': 596.1, 'sched_ms': 170.7, 'meta_ms': 3.1, 'fwd_ms': 418.5, 'poll_ms': 0.5, 'post_ms': 0.7, 'gap_ms': 2.6}
+    step mid   {'n': 170, 'toks': 8186.7, 'wall_ms': 533.5, 'sched_ms': 198.8, 'meta_ms': 2.7, 'fwd_ms': 329.1, 'poll_ms': 0.5, 'post_ms': 0.3, 'gap_ms': 2.1}
+    fwd_final       {'n': 303, 'toks': 7935.7, 'gpu_ms': 599.2, 'idle_before_ms': 17.1, 'host_ms': 404.6, 'gate_ms': 0.4, 'prep_ms': 103.8, 'run_ms': 296.0, 'draft_ms': 1.8, 'post_ms': 2.5}
+    fwd_mid         {'n': 170, 'toks': 8186.7, 'gpu_ms': 481.4, 'idle_before_ms': 16.7, 'host_ms': 318.1, 'gate_ms': 0.4, 'prep_ms': 61.9, 'run_ms': 254.0, 'draft_ms': 1.7, 'post_ms': None}
+    fwd_after_final {'n': 303, 'toks': 7982.0, 'gpu_ms': 557.3, 'idle_before_ms': 26.4, 'host_ms': 315.5, 'gate_ms': 0.5, 'prep_ms': 36.4, 'run_ms': 275.4, 'draft_ms': 1.7, 'post_ms': 2.4}
+    fwd_after_mid   {'n': 170, 'toks': 8104.3, 'gpu_ms': 556.2, 'idle_before_ms': 0.1, 'host_ms': 476.8, 'gate_ms': 0.2, 'prep_ms': 182.1, 'run_ms': 290.7, 'draft_ms': 1.8, 'post_ms': 2.5}
+    send {'n': 322, 'total_ms': 132.1, 'rdma_ms': 11.9, 'queued_ms': 0.1}
+2026-12-10T12:00:34Z A/B done
+2026-12-10T12:01:55Z prof: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1201Z_k31-pdfinish-prof-1h (92afdf8d1 fix(engine): stamp a write request's arrival only )
+2026-12-10T12:12:54Z prof prefill serve re-queued by hand (prep refused: router-local r3-unit container slipped in between arms); keep_lock.sh now holds the lock
+2026-12-10T12:34:55Z prof: 12:25:27 arm: gsm8k: gsm8k 5-shot greedy: 0.9900 on 400 (0 request errors) in 28s 12:25:36 bench: phase warm start 12:25:39 bench: phase warm: {"phase": "warm", "start": 1796905536.3095284, "max_tokens": 8, "end": 1796905539.6756938, "n_ok": 6, "n_err": 0, "lat_p50": 1.34, "lat_mean": 1.182, "computed_tok_s": 7780.4} 12:25:39 bench: phase probe start 12:26:24 bench: phase probe: {"phase": "probe", "start": 1796905539.7479236, "max_tokens": 8, "cases": {"one_final": {"start_profile": "{\"status\":\"success\",\"message\":\"Profiling started\"}", "t0": 1796905568.780781, "r": [{"n": 60833, "promp
+2026-12-10T12:37:10Z prof: stopped
+== 20261210T1201Z_k31-pdfinish-prof-1h
+  short: steps=398 tok/s=21340.0 gpu_idle=3.3s client={'n_ok': 1889, 'n_err': 0, 'lat_p50': 3.067, 'lat_mean': 3.074, 'computed_tok_s': 21158.0}
+    step final {'n': 398, 'toks': 8192.0, 'wall_ms': 383.9, 'sched_ms': 3.4, 'meta_ms': 0.1, 'fwd_ms': 377.7, 'poll_ms': 0.7, 'post_ms': 1.1, 'gap_ms': 0.8}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 398, 'toks': 8192.0, 'gpu_ms': 375.5, 'idle_before_ms': 8.4, 'host_ms': 375.6, 'gate_ms': 0.3, 'prep_ms': 12.3, 'run_ms': 241.4, 'draft_ms': 1.8, 'post_ms': 119.6}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 397, 'toks': 8192.0, 'gpu_ms': 375.6, 'idle_before_ms': 8.4, 'host_ms': 375.6, 'gate_ms': 0.3, 'prep_ms': 12.3, 'run_ms': 241.4, 'draft_ms': 1.8, 'post_ms': 119.6}
+    fwd_after_mid   {'n': 1, 'toks': 8192.0, 'gpu_ms': 365.8, 'idle_before_ms': 9.0, 'host_ms': 365.9, 'gate_ms': 0.3, 'prep_ms': 10.2, 'run_ms': 232.9, 'draft_ms': 1.7, 'post_ms': 120.8}
+    send {'n': 1592, 'total_ms': 6.2, 'rdma_ms': 5.4, 'queued_ms': 0.8}
+  long: steps=525 tok/s=14714.0 gpu_idle=10.2s client={'n_ok': 347, 'n_err': 0, 'lat_p50': 3.27, 'lat_mean': 10.617, 'computed_tok_s': 289206.2}
+    step final {'n': 295, 'toks': 8107.2, 'wall_ms': 709.4, 'sched_ms': 12.5, 'meta_ms': 3.2, 'fwd_ms': 689.9, 'poll_ms': 0.6, 'post_ms': 0.5, 'gap_ms': 2.8}
+    step mid   {'n': 230, 'toks': 8192.0, 'wall_ms': 353.6, 'sched_ms': 3.6, 'meta_ms': 2.4, 'fwd_ms': 345.3, 'poll_ms': 0.4, 'post_ms': 0.1, 'gap_ms': 1.7}
+    fwd_final       {'n': 295, 'toks': 8107.2, 'gpu_ms': 605.8, 'idle_before_ms': 21.2, 'host_ms': 674.9, 'gate_ms': 0.4, 'prep_ms': 96.3, 'run_ms': 299.5, 'draft_ms': 1.9, 'post_ms': 276.7}
+    fwd_mid         {'n': 230, 'toks': 8192.0, 'gpu_ms': 441.6, 'idle_before_ms': 17.3, 'host_ms': 335.4, 'gate_ms': 0.3, 'prep_ms': 73.1, 'run_ms': 260.2, 'draft_ms': 1.7, 'post_ms': None}
+    fwd_after_final {'n': 294, 'toks': 8156.5, 'gpu_ms': 569.1, 'idle_before_ms': 34.8, 'host_ms': 488.4, 'gate_ms': 0.4, 'prep_ms': 35.5, 'run_ms': 290.3, 'draft_ms': 1.8, 'post_ms': 283.6}
+    fwd_after_mid   {'n': 231, 'toks': 8128.8, 'gpu_ms': 489.0, 'idle_before_ms': 0.0, 'host_ms': 574.2, 'gate_ms': 0.2, 'prep_ms': 150.5, 'run_ms': 272.0, 'draft_ms': 1.8, 'post_ms': 267.8}
+    send {'n': 317, 'total_ms': 9.2, 'rdma_ms': 7.7, 'queued_ms': 0.7}
+2026-12-10T12:37:10Z A/B done
+2026-12-10T12:37:12Z defer: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1237Z_k31-pdfinish-defer-1h (5cc26173a fix(engine): stamp a write request's arrival only )
+2026-12-10T13:00:13Z defer: 12:50:59 arm: gsm8k: gsm8k 5-shot greedy: 0.9875 on 400 (0 request errors) in 28s 12:51:14 bench: phase warm start 12:51:18 bench: phase warm: {"phase": "warm", "start": 1796907074.9170399, "max_tokens": 8, "end": 1796907078.323464, "n_ok": 6, "n_err": 0, "lat_p50": 1.469, "lat_mean": 1.286, "computed_tok_s": 7688.4} 12:51:18 bench: phase short start 12:54:20 bench: phase short: {"phase": "short", "start": 1796907078.3894336, "max_tokens": 8, "end": 1796907260.7491858, "n_ok": 1977, "n_err": 0, "lat_p50": 2.928, "lat_mean": 2.934, "computed_tok_s": 22202.8} 12:54:20 bench: phase long start 12:
+2026-12-10T13:02:28Z defer: stopped
+== 20261210T1237Z_k31-pdfinish-defer-1h
+  short: steps=416 tok/s=22353.0 gpu_idle=0.0s client={'n_ok': 1977, 'n_err': 0, 'lat_p50': 2.928, 'lat_mean': 2.934, 'computed_tok_s': 22202.8}
+    step final {'n': 416, 'toks': 8192.0, 'wall_ms': 366.5, 'sched_ms': 3.7, 'meta_ms': 0.1, 'fwd_ms': 360.3, 'poll_ms': 0.7, 'post_ms': 0.9, 'gap_ms': 0.7}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 416, 'toks': 8192.0, 'gpu_ms': 366.5, 'idle_before_ms': 0.0, 'host_ms': 358.5, 'gate_ms': 0.1, 'prep_ms': 103.9, 'run_ms': 251.6, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 415, 'toks': 8192.0, 'gpu_ms': 366.5, 'idle_before_ms': 0.0, 'host_ms': 358.4, 'gate_ms': 0.1, 'prep_ms': 103.9, 'run_ms': 251.5, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_after_mid   {'n': 1, 'toks': 8192.0, 'gpu_ms': 361.4, 'idle_before_ms': 0.0, 'host_ms': 393.6, 'gate_ms': 0.1, 'prep_ms': 97.8, 'run_ms': 292.4, 'draft_ms': 2.1, 'post_ms': 1.1}
+    send {'n': 1668, 'total_ms': 4.9, 'rdma_ms': 4.8, 'queued_ms': 0.6}
+  long: steps=555 tok/s=15600.0 gpu_idle=0.0s client={'n_ok': 364, 'n_err': 0, 'lat_p50': 3.503, 'lat_mean': 10.096, 'computed_tok_s': 298470.2}
+    step final {'n': 313, 'toks': 8117.5, 'wall_ms': 564.5, 'sched_ms': 12.4, 'meta_ms': 2.6, 'fwd_ms': 545.8, 'poll_ms': 0.6, 'post_ms': 0.6, 'gap_ms': 2.5}
+    step mid   {'n': 242, 'toks': 8192.0, 'wall_ms': 468.1, 'sched_ms': 3.4, 'meta_ms': 2.2, 'fwd_ms': 460.2, 'poll_ms': 0.5, 'post_ms': 0.3, 'gap_ms': 1.6}
+    fwd_final       {'n': 312, 'toks': 8126.9, 'gpu_ms': 598.7, 'idle_before_ms': 0.0, 'host_ms': 535.0, 'gate_ms': 0.2, 'prep_ms': 231.8, 'run_ms': 299.1, 'draft_ms': 1.8, 'post_ms': 2.1}
+    fwd_mid         {'n': 242, 'toks': 8192.0, 'gpu_ms': 424.5, 'idle_before_ms': 0.0, 'host_ms': 452.0, 'gate_ms': 0.2, 'prep_ms': 202.3, 'run_ms': 247.7, 'draft_ms': 1.6, 'post_ms': None}
+    fwd_after_final {'n': 312, 'toks': 8158.2, 'gpu_ms': 541.8, 'idle_before_ms': 0.0, 'host_ms': 552.8, 'gate_ms': 0.2, 'prep_ms': 266.0, 'run_ms': 283.6, 'draft_ms': 1.7, 'post_ms': 2.1}
+    fwd_after_mid   {'n': 242, 'toks': 8151.7, 'gpu_ms': 497.9, 'idle_before_ms': 0.0, 'host_ms': 429.1, 'gate_ms': 0.1, 'prep_ms': 158.2, 'run_ms': 267.8, 'draft_ms': 1.7, 'post_ms': 2.0}
+    send {'n': 337, 'total_ms': 5.0, 'rdma_ms': 4.8, 'queued_ms': 0.2}
+2026-12-10T13:02:28Z A/B done
+2026-12-10T13:05:27Z nosync: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1305Z_k31-pdfinish-nosync-1h (bf1bcad63 test(kimi-k3): the host cu_seqlens wiring tests ne)
+2026-12-10T13:33:27Z nosync: 13:19:12 arm: gsm8k: gsm8k 5-shot greedy: 0.9925 on 400 (0 request errors) in 28s 13:19:27 bench: phase warm start 13:19:30 bench: phase warm: {"phase": "warm", "start": 1796908767.673168, "max_tokens": 8, "end": 1796908770.5809486, "n_ok": 6, "n_err": 0, "lat_p50": 1.158, "lat_mean": 1.016, "computed_tok_s": 9006.9} 13:19:30 bench: phase short start 13:23:31 bench: phase short: {"phase": "short", "start": 1796908770.646621, "max_tokens": 8, "end": 1796909011.8840387, "n_ok": 2503, "n_err": 0, "lat_p50": 0.761, "lat_mean": 0.768, "computed_tok_s": 21249.4} 13:23:31 bench: phase mid start 13:27
+2026-12-10T13:35:42Z nosync: stopped
+== 20261210T1305Z_k31-pdfinish-nosync-1h
+  short: steps=550 tok/s=21304.0 gpu_idle=4.7s client={'n_ok': 2503, 'n_err': 0, 'lat_p50': 0.761, 'lat_mean': 0.768, 'computed_tok_s': 21249.4}
+    step final {'n': 550, 'toks': 8184.6, 'wall_ms': 384.2, 'sched_ms': 3.4, 'meta_ms': 0.1, 'fwd_ms': 378.0, 'poll_ms': 0.7, 'post_ms': 1.1, 'gap_ms': 0.8}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 550, 'toks': 8184.6, 'gpu_ms': 375.6, 'idle_before_ms': 8.6, 'host_ms': 375.6, 'gate_ms': 0.3, 'prep_ms': 12.7, 'run_ms': 245.0, 'draft_ms': 1.7, 'post_ms': 115.8}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 549, 'toks': 8184.5, 'gpu_ms': 375.6, 'idle_before_ms': 8.6, 'host_ms': 375.6, 'gate_ms': 0.3, 'prep_ms': 12.7, 'run_ms': 245.1, 'draft_ms': 1.7, 'post_ms': 115.8}
+    fwd_after_mid   {'n': 1, 'toks': 8192.0, 'gpu_ms': 369.1, 'idle_before_ms': 7.1, 'host_ms': 369.2, 'gate_ms': 0.2, 'prep_ms': 12.5, 'run_ms': 234.7, 'draft_ms': 1.6, 'post_ms': 120.0}
+    send {'n': 2198, 'total_ms': 6.6, 'rdma_ms': 5.7, 'queued_ms': 1.0}
+  mid: steps=510 tok/s=19775.0 gpu_idle=3.4s client={'n_ok': 775, 'n_err': 0, 'lat_p50': 1.235, 'lat_mean': 1.241, 'computed_tok_s': 19759.2}
+    step final {'n': 510, 'toks': 8182.6, 'wall_ms': 413.8, 'sched_ms': 2.2, 'meta_ms': 0.1, 'fwd_ms': 409.6, 'poll_ms': 0.5, 'post_ms': 0.6, 'gap_ms': 0.7}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 510, 'toks': 8182.6, 'gpu_ms': 407.1, 'idle_before_ms': 6.7, 'host_ms': 407.1, 'gate_ms': 0.2, 'prep_ms': 11.0, 'run_ms': 250.5, 'draft_ms': 1.7, 'post_ms': 143.5}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 509, 'toks': 8182.6, 'gpu_ms': 407.1, 'idle_before_ms': 6.7, 'host_ms': 407.1, 'gate_ms': 0.2, 'prep_ms': 11.0, 'run_ms': 250.6, 'draft_ms': 1.7, 'post_ms': 143.5}
+    fwd_after_mid   {'n': 1, 'toks': 8190.0, 'gpu_ms': 401.6, 'idle_before_ms': 6.1, 'host_ms': 401.6, 'gate_ms': 0.4, 'prep_ms': 8.0, 'run_ms': 234.4, 'draft_ms': 2.0, 'post_ms': 156.8}
+    send {'n': 680, 'total_ms': 5.5, 'rdma_ms': 4.9, 'queued_ms': 0.5}
+  long: steps=465 tok/s=13856.0 gpu_idle=10.0s client={'n_ok': 343, 'n_err': 0, 'lat_p50': 3.149, 'lat_mean': 3.514, 'computed_tok_s': 354857.2}
+    step final {'n': 287, 'toks': 8077.4, 'wall_ms': 746.1, 'sched_ms': 14.8, 'meta_ms': 4.0, 'fwd_ms': 723.0, 'poll_ms': 0.6, 'post_ms': 0.5, 'gap_ms': 3.2}
+    step mid   {'n': 178, 'toks': 8192.0, 'wall_ms': 328.2, 'sched_ms': 5.0, 'meta_ms': 3.4, 'fwd_ms': 315.9, 'poll_ms': 0.6, 'post_ms': 0.2, 'gap_ms': 3.1}
+    fwd_final       {'n': 287, 'toks': 8077.4, 'gpu_ms': 616.1, 'idle_before_ms': 20.4, 'host_ms': 707.4, 'gate_ms': 1.5, 'prep_ms': 101.6, 'run_ms': 315.8, 'draft_ms': 1.9, 'post_ms': 286.4}
+    fwd_mid         {'n': 178, 'toks': 8192.0, 'gpu_ms': 481.4, 'idle_before_ms': 23.4, 'host_ms': 304.7, 'gate_ms': 16.8, 'prep_ms': 26.4, 'run_ms': 259.7, 'draft_ms': 1.7, 'post_ms': None}
+    fwd_after_final {'n': 286, 'toks': 8116.7, 'gpu_ms': 576.6, 'idle_before_ms': 35.0, 'host_ms': 472.4, 'gate_ms': 0.5, 'prep_ms': 37.7, 'run_ms': 281.3, 'draft_ms': 1.8, 'post_ms': 288.0}
+    fwd_after_mid   {'n': 179, 'toks': 8128.5, 'gpu_ms': 545.3, 'idle_before_ms': 0.1, 'host_ms': 682.5, 'gate_ms': 18.4, 'prep_ms': 129.0, 'run_ms': 315.2, 'draft_ms': 1.9, 'post_ms': 284.8}
+    send {'n': 317, 'total_ms': 6.9, 'rdma_ms': 6.3, 'queued_ms': 0.5}
+2026-12-10T13:35:44Z nosync-defer: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1335Z_k31-pdfinish-nosync-defer-1h (bf1bcad63 test(kimi-k3): the host cu_seqlens wiring tests ne)
+2026-12-10T14:03:45Z nosync-defer: 13:49:46 arm: gsm8k: gsm8k 5-shot greedy: 0.9950 on 400 (0 request errors) in 28s 13:50:05 bench: phase warm start 13:50:08 bench: phase warm: {"phase": "warm", "start": 1796910605.9380355, "max_tokens": 8, "end": 1796910608.2666147, "n_ok": 6, "n_err": 0, "lat_p50": 0.704, "lat_mean": 0.732, "computed_tok_s": 11247.2} 13:50:08 bench: phase short start 13:54:08 bench: phase short: {"phase": "short", "start": 1796910608.3345368, "max_tokens": 8, "end": 1796910848.9316838, "n_ok": 2056, "n_err": 0, "lat_p50": 0.93, "lat_mean": 0.936, "computed_tok_s": 17501.0} 13:54:08 bench: phase mid start 13:
+2026-12-10T14:06:00Z nosync-defer: stopped
+== 20261210T1335Z_k31-pdfinish-nosync-defer-1h
+  short: steps=678 tok/s=17581.0 gpu_idle=0.3s client={'n_ok': 2056, 'n_err': 0, 'lat_p50': 0.93, 'lat_mean': 0.936, 'computed_tok_s': 17501.0}
+    step final {'n': 678, 'toks': 5461.3, 'wall_ms': 310.6, 'sched_ms': 2.8, 'meta_ms': 0.1, 'fwd_ms': 305.8, 'poll_ms': 0.6, 'post_ms': 0.8, 'gap_ms': 0.5}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 678, 'toks': 5461.3, 'gpu_ms': 310.2, 'idle_before_ms': 0.4, 'host_ms': 304.0, 'gate_ms': 0.2, 'prep_ms': 66.4, 'run_ms': 234.6, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 677, 'toks': 5466.4, 'gpu_ms': 310.3, 'idle_before_ms': 0.4, 'host_ms': 304.1, 'gate_ms': 0.2, 'prep_ms': 66.4, 'run_ms': 234.7, 'draft_ms': 1.8, 'post_ms': 1.0}
+    fwd_after_mid   {'n': 1, 'toks': 2048.0, 'gpu_ms': 268.3, 'idle_before_ms': 0.0, 'host_ms': 272.1, 'gate_ms': 0.1, 'prep_ms': 61.9, 'run_ms': 207.4, 'draft_ms': 1.7, 'post_ms': 0.9}
+    send {'n': 1811, 'total_ms': 4.8, 'rdma_ms': 4.5, 'queued_ms': 0.5}
+  mid: steps=569 tok/s=19866.0 gpu_idle=0.0s client={'n_ok': 778, 'n_err': 0, 'lat_p50': 1.178, 'lat_mean': 1.236, 'computed_tok_s': 19840.5}
+    step final {'n': 569, 'toks': 7363.0, 'wall_ms': 370.6, 'sched_ms': 1.9, 'meta_ms': 0.1, 'fwd_ms': 366.9, 'poll_ms': 0.5, 'post_ms': 0.7, 'gap_ms': 0.5}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 569, 'toks': 7363.0, 'gpu_ms': 370.6, 'idle_before_ms': 0.0, 'host_ms': 365.1, 'gate_ms': 0.1, 'prep_ms': 105.5, 'run_ms': 256.9, 'draft_ms': 1.7, 'post_ms': 0.8}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 568, 'toks': 7365.1, 'gpu_ms': 370.7, 'idle_before_ms': 0.0, 'host_ms': 365.3, 'gate_ms': 0.1, 'prep_ms': 105.6, 'run_ms': 256.9, 'draft_ms': 1.7, 'post_ms': 0.8}
+    fwd_after_mid   {'n': 1, 'toks': 6143.0, 'gpu_ms': 329.4, 'idle_before_ms': 0.0, 'host_ms': 291.3, 'gate_ms': 0.1, 'prep_ms': 43.2, 'run_ms': 245.6, 'draft_ms': 1.6, 'post_ms': 0.8}
+    send {'n': 683, 'total_ms': 4.3, 'rdma_ms': 4.1, 'queued_ms': 0.2}
+  long: steps=508 tok/s=14941.0 gpu_idle=0.0s client={'n_ok': 371, 'n_err': 0, 'lat_p50': 2.932, 'lat_mean': 3.246, 'computed_tok_s': 401564.0}
+    step final {'n': 328, 'toks': 7878.2, 'wall_ms': 615.9, 'sched_ms': 14.8, 'meta_ms': 3.4, 'fwd_ms': 593.5, 'poll_ms': 0.6, 'post_ms': 0.6, 'gap_ms': 2.9}
+    step mid   {'n': 180, 'toks': 8182.8, 'wall_ms': 386.3, 'sched_ms': 4.9, 'meta_ms': 3.3, 'fwd_ms': 374.8, 'poll_ms': 0.6, 'post_ms': 0.3, 'gap_ms': 2.4}
+    fwd_final       {'n': 327, 'toks': 7900.0, 'gpu_ms': 586.7, 'idle_before_ms': 0.0, 'host_ms': 580.6, 'gate_ms': 1.5, 'prep_ms': 282.5, 'run_ms': 292.1, 'draft_ms': 1.8, 'post_ms': 2.6}
+    fwd_mid         {'n': 180, 'toks': 8182.8, 'gpu_ms': 441.2, 'idle_before_ms': 0.0, 'host_ms': 337.3, 'gate_ms': 27.8, 'prep_ms': 40.0, 'run_ms': 267.2, 'draft_ms': 2.2, 'post_ms': None}
+    fwd_after_final {'n': 326, 'toks': 7983.4, 'gpu_ms': 523.9, 'idle_before_ms': 0.0, 'host_ms': 454.7, 'gate_ms': 0.3, 'prep_ms': 169.7, 'run_ms': 281.1, 'draft_ms': 2.0, 'post_ms': 2.5}
+    fwd_after_mid   {'n': 181, 'toks': 8031.1, 'gpu_ms': 555.1, 'idle_before_ms': 0.0, 'host_ms': 565.5, 'gate_ms': 29.9, 'prep_ms': 244.6, 'run_ms': 287.1, 'draft_ms': 1.8, 'post_ms': 2.6}
+    send {'n': 344, 'total_ms': 5.2, 'rdma_ms': 4.9, 'queued_ms': 0.3}
+2026-12-10T14:06:00Z A/B done
+2026-12-10T17:12:52Z r4: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1712Z_k31-pdfinish-r4-1h (f485b802c test(kimi-k3): the host cu_seqlens wiring tests ne)
+2026-12-10T17:40:52Z r4: 17:26:50 arm: gsm8k: gsm8k 5-shot greedy: 0.9900 on 400 (0 request errors) in 28s 17:26:53 bench: phase warm start 17:26:56 bench: phase warm: {"phase": "warm", "start": 1796923613.5812843, "max_tokens": 8, "end": 1796923616.8977685, "n_ok": 6, "n_err": 0, "lat_p50": 1.463, "lat_mean": 1.275, "computed_tok_s": 7896.9} 17:26:56 bench: phase short start 17:30:57 bench: phase short: {"phase": "short", "start": 1796923616.971797, "max_tokens": 8, "end": 1796923857.5828905, "n_ok": 2110, "n_err": 0, "lat_p50": 0.91, "lat_mean": 0.911, "computed_tok_s": 17959.6} 17:30:57 bench: phase mid start 17:34
+2026-12-10T17:43:07Z r4: stopped
+== 20261210T1712Z_k31-pdfinish-r4-1h
+  short: steps=695 tok/s=18013.0 gpu_idle=0.2s client={'n_ok': 2110, 'n_err': 0, 'lat_p50': 0.91, 'lat_mean': 0.911, 'computed_tok_s': 17959.6}
+    step final {'n': 695, 'toks': 5460.4, 'wall_ms': 303.1, 'sched_ms': 2.6, 'meta_ms': 0.1, 'fwd_ms': 298.6, 'poll_ms': 0.6, 'post_ms': 0.7, 'gap_ms': 0.5}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 695, 'toks': 5460.4, 'gpu_ms': 302.9, 'idle_before_ms': 0.2, 'host_ms': 296.8, 'gate_ms': 0.2, 'prep_ms': 53.9, 'run_ms': 240.0, 'draft_ms': 1.8, 'post_ms': 0.9}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 694, 'toks': 5456.4, 'gpu_ms': 302.8, 'idle_before_ms': 0.2, 'host_ms': 296.8, 'gate_ms': 0.2, 'prep_ms': 53.9, 'run_ms': 240.0, 'draft_ms': 1.8, 'post_ms': 0.9}
+    fwd_after_mid   {'n': 1, 'toks': 8192.0, 'gpu_ms': 317.6, 'idle_before_ms': 0.0, 'host_ms': 312.8, 'gate_ms': 0.1, 'prep_ms': 49.0, 'run_ms': 261.0, 'draft_ms': 1.7, 'post_ms': 0.9}
+    send {'n': 1854, 'total_ms': 4.7, 'rdma_ms': 4.5, 'queued_ms': 0.5}
+  mid: steps=604 tok/s=21146.0 gpu_idle=0.2s client={'n_ok': 827, 'n_err': 0, 'lat_p50': 1.073, 'lat_mean': 1.163, 'computed_tok_s': 21106.4}
+    step final {'n': 604, 'toks': 7373.6, 'wall_ms': 348.7, 'sched_ms': 1.9, 'meta_ms': 0.1, 'fwd_ms': 345.0, 'poll_ms': 0.4, 'post_ms': 0.7, 'gap_ms': 0.5}
+    step mid   {'n': 0, 'toks': None, 'wall_ms': None, 'sched_ms': None, 'meta_ms': None, 'fwd_ms': None, 'poll_ms': None, 'post_ms': None, 'gap_ms': None}
+    fwd_final       {'n': 604, 'toks': 7373.6, 'gpu_ms': 348.5, 'idle_before_ms': 0.3, 'host_ms': 343.2, 'gate_ms': 0.1, 'prep_ms': 63.3, 'run_ms': 277.1, 'draft_ms': 1.8, 'post_ms': 0.8}
+    fwd_mid         {'n': 0, 'toks': None, 'gpu_ms': None, 'idle_before_ms': None, 'host_ms': None, 'gate_ms': None, 'prep_ms': None, 'run_ms': None, 'draft_ms': None, 'post_ms': None}
+    fwd_after_final {'n': 603, 'toks': 7375.7, 'gpu_ms': 348.6, 'idle_before_ms': 0.3, 'host_ms': 343.3, 'gate_ms': 0.1, 'prep_ms': 63.4, 'run_ms': 277.1, 'draft_ms': 1.8, 'post_ms': 0.8}
+    fwd_after_mid   {'n': 1, 'toks': 6143.0, 'gpu_ms': 296.2, 'idle_before_ms': 0.0, 'host_ms': 302.6, 'gate_ms': 0.1, 'prep_ms': 28.9, 'run_ms': 271.1, 'draft_ms': 1.6, 'post_ms': 0.9}
+    send {'n': 726, 'total_ms': 4.3, 'rdma_ms': 4.2, 'queued_ms': 0.2}
+  long: steps=558 tok/s=16306.0 gpu_idle=0.2s client={'n_ok': 398, 'n_err': 0, 'lat_p50': 2.691, 'lat_mean': 3.045, 'computed_tok_s': 444304.2}
+    step final {'n': 340, 'toks': 7863.9, 'wall_ms': 560.4, 'sched_ms': 14.0, 'meta_ms': 3.2, 'fwd_ms': 538.8, 'poll_ms': 0.6, 'post_ms': 0.8, 'gap_ms': 3.0}
+    step mid   {'n': 218, 'toks': 8191.4, 'wall_ms': 380.5, 'sched_ms': 5.3, 'meta_ms': 3.3, 'fwd_ms': 367.7, 'poll_ms': 0.6, 'post_ms': 0.3, 'gap_ms': 3.3}
+    fwd_final       {'n': 339, 'toks': 7884.5, 'gpu_ms': 551.0, 'idle_before_ms': 0.2, 'host_ms': 525.3, 'gate_ms': 1.3, 'prep_ms': 184.3, 'run_ms': 335.2, 'draft_ms': 1.9, 'post_ms': 2.5}
+    fwd_mid         {'n': 218, 'toks': 8191.4, 'gpu_ms': 395.3, 'idle_before_ms': 0.5, 'host_ms': 349.8, 'gate_ms': 12.1, 'prep_ms': 44.8, 'run_ms': 291.1, 'draft_ms': 1.8, 'post_ms': None}
+    fwd_after_final {'n': 338, 'toks': 7980.1, 'gpu_ms': 494.5, 'idle_before_ms': 0.3, 'host_ms': 453.7, 'gate_ms': 0.3, 'prep_ms': 125.4, 'run_ms': 324.7, 'draft_ms': 1.8, 'post_ms': 2.5}
+    fwd_after_mid   {'n': 219, 'toks': 8042.4, 'gpu_ms': 483.4, 'idle_before_ms': 0.5, 'host_ms': 461.2, 'gate_ms': 13.6, 'prep_ms': 136.2, 'run_ms': 307.5, 'draft_ms': 1.9, 'post_ms': 2.6}
+    send {'n': 366, 'total_ms': 5.5, 'rdma_ms': 4.9, 'queued_ms': 0.2}
+2026-12-10T17:43:07Z A/B done

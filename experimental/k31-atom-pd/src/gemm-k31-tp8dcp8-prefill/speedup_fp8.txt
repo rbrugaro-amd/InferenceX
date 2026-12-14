@@ -1,0 +1,7 @@
+  4096x1536   key M=  256 geomean x1.23 min x1.16 KEEP flydsl:flydsl_bpreshuflle_16x64x256_F8_F8_B16_0x0x4x1_def  153:1.18 154:1.19 188:1.18 205:1.20 219:1.16 256:1.49
+  4096x1536   key M=  512 geomean x1.65 min x1.43 KEEP flydsl:flydsl_bpreshuflle_64x64x256_F8_F8_B16_0x0x4x1_def  332:1.74 376:1.72 423:1.68 487:1.68 507:1.65 512:1.43
+  4096x1536   key M= 1024 geomean x1.01 min x0.93 drop flydsl:flydsl_bpreshuflle_32x128x256_F8_F8_B16_0x4x4x1_de  594:1.13 690:1.15 793:0.95 906:0.97 974:0.97 1024:0.93
+  4096x1536   key M= 2048 geomean x1.04 min x0.85 drop flydsl:flydsl_bpreshuflle_112x128x256_F8_F8_B16_0x4x0x2_d  1137:1.06 1302:1.15 1505:1.10 1779:1.14 1949:1.00 2048:0.85
+  4096x1536   key M= 4096 geomean x1.24 min x0.99 KEEP flydsl:flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_1x0  2162:1.32 2422:1.27 2827:1.25 3320:1.34 3731:0.99 4096:1.30
+  4096x1536   key M= 8192 geomean x1.32 min x1.12 KEEP flydsl:flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x8  4796:1.12 5685:1.27 7352:1.44 8100:1.40 8139:1.39 8156:1.38 8192:1.26
+wrote 4 rows to /shared_nfs/rbrugaro/infx_k31_atom/src/gemm-k31-tp8dcp8-prefill/a8w8_bpreshuffle_tuned_gemm_kimik31tp8prefill.csv

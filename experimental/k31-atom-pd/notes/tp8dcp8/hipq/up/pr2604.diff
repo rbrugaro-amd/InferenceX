@@ -1,0 +1,1441 @@
+diff --git a/atom/benchmarks/results/metadata.py b/atom/benchmarks/results/metadata.py
+index 2d82aeb2494..153ef4b63a9 100644
+--- a/atom/benchmarks/results/metadata.py
++++ b/atom/benchmarks/results/metadata.py
+@@ -32,6 +32,7 @@
+     "ATOM_FORCE_ATTN_TRITON",
+     "ATOM_MOE_GU_ITLV",
+     "ATOM_NUMA_BIND",
++    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM",
+     "ATOM_DSV41_BENCHMARK_SYNTHETIC",
+     "ENABLE_TORCH_PROFILER",
+     "ENABLE_RTL_PROFILER",
+diff --git a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+index bfdc513f969..6a30086fa12 100644
+--- a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
++++ b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+@@ -1393,7 +1393,7 @@ def _init_transfer_state(self) -> None:
+         self._kv_staging: torch.Tensor | None = None
+         self._kv_staging_slots = SlotPool()
+         self._kv_source_views = {}
+-        self._send_worker_streams = threading.local()
++        self._thread_streams = threading.local()
+         self._landing: LandingReceiver | None = None
+         self._landing_credits = LandingCredits() if self.is_producer else None
+ 
+@@ -1973,7 +1973,11 @@ def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
+         """Record when this prefill batch's KV writes become visible to staging."""
+         if (
+             not self.is_producer
+-            or (self._index_staging_pool_size == 0 and self._kv_staging is None)
++            or (
++                self._index_staging_pool_size == 0
++                and self._kv_staging is None
++                and self._staging_slot_bytes == 0
++            )
+             or not req_ids
+         ):
+             return
+@@ -2498,13 +2502,18 @@ def close(self) -> None:
+     # Send worker streams
+     # -----------------------------------------------------------------
+ 
+-    def _send_worker_stream(self) -> torch.cuda.Stream:
+-        """The calling send worker's staging stream, created on first use.
++    def _thread_stream(self) -> torch.cuda.Stream:
++        """The calling thread's staging stream, created on first use.
+ 
+-        A private stream per worker lets ``synchronize`` wait for this
+-        worker's gathers and ready event only, not every other worker's.
++        A private stream per thread lets ``synchronize`` wait for that
++        thread's own copies and ready event only, not every other thread's.
++        A connector is either a producer or a consumer, so this serves a send
++        worker's gathers and the notify listener's scatter alike: neither can
++        use this thread's current stream, which is the null stream the decode
++        forward also runs on unless `ATOM_HIGH_PRIORITY_COMPUTE_STREAM` moved
++        the runner off it.
+         """
+-        streams = self._send_worker_streams
++        streams = self._thread_streams
+         stream = getattr(streams, "stream", None)
+         if stream is None:
+             stream = streams.stream = torch.cuda.Stream(device=self._cuda_device)
+@@ -2923,6 +2932,7 @@ def _execute_transfer(self, request_data: dict) -> None:
+                     dst_block_ids,
+                     prefill_data,
+                     req_id,
++                    kv_cache_ready_event,
+                     engine=engine,
+                 )
+             else:
+@@ -3178,6 +3188,7 @@ def _execute_chunked_transfer(
+                         chunk_dst_block_ids,
+                         prefill_data,
+                         req_id,
++                        event,
+                         engine=engine,
+                         blocks_only=True,
+                     )
+@@ -3203,6 +3214,9 @@ def _execute_chunked_transfer(
+                 }
+                 # Mutable recurrent/SWA state is sent exactly once, after the
+                 # final forward and sampling, including all local PP layers.
++                # Staging that state gathers it on a send-worker stream, which
++                # orders against the forward through this request's ready
++                # event; the per-chunk events above cover KV pages only.
+                 if not self._execute_block_slot_transfer(
+                     request_data,
+                     target,
+@@ -3210,6 +3224,7 @@ def _execute_chunked_transfer(
+                     [],
+                     prefill_data,
+                     req_id,
++                    self._get_kv_cache_ready_event(state.req_id),
+                     engine=engine,
+                 ):
+                     raise RuntimeError("final state RDMA write failed")
+@@ -3615,7 +3630,7 @@ def _execute_block_transfer(
+                 )
+             # Wait only for this request's prefill writes; unrelated GPU work
+             # can continue on other streams while the staging stream is blocked.
+-            stream = self._send_worker_stream()
++            stream = self._thread_stream()
+             stream.wait_event(kv_cache_ready_event)
+             for dst_start in range(
+                 0, len(dst_block_ids), self._index_staging_chunk_pages
+@@ -3734,7 +3749,7 @@ def _execute_staged_transfer(
+                 raise ValueError("KV landing wire layout mismatch")
+             slot_bytes = min(slot_bytes, int(landing["slot_bytes"]))
+         slots = plan.pack(slot_bytes)
+-        stream = self._send_worker_stream()
++        stream = self._thread_stream()
+         stream.wait_event(ready_event)
+         device = self._kv_staging.device
+         host = torch.from_numpy(plan.source_units)
+@@ -3914,7 +3929,7 @@ def _execute_staged_index_layer_chunk(
+ 
+         pool_idx = self._index_staging_slots.acquire()
+         try:
+-            stream = self._send_worker_stream()
++            stream = self._thread_stream()
+             try:
+                 with torch.cuda.stream(stream):
+                     staging_base, staged_pages = self._gather_sharded_index(
+@@ -3980,6 +3995,7 @@ def _execute_block_slot_transfer(
+         dst_block_ids: list[int],
+         prefill_data: dict,
+         req_id: str,
++        kv_cache_ready_event: torch.cuda.Event | None,
+         *,
+         engine=None,
+         blocks_only: bool = False,
+@@ -4272,44 +4288,69 @@ def _execute_block_slot_transfer(
+         producer_pool_idx = -1
+         consumer_staging_addr = request_data.get("consumer_staging_addr", 0)
+         if self._gather_slot is not None and consumer_staging_addr:
++            # Checked before acquiring: `SlotPool.acquire` has no timeout, so a
++            # slot taken and then abandoned by a raise parks every later send
++            # worker on the pool for good.
++            if kv_cache_ready_event is None:
++                raise RuntimeError(
++                    "Missing prefill KV-cache ready event for staged slot transfer"
++                )
+             producer_pool_idx = self._staging_slots.acquire()
+-            self._gather_slot(src_slot, producer_pool_idx)
+-            # Synchronize on the gather kernel before NIC starts reading the
+-            # staging buffer. Without this, the RDMA can race the still-in-flight
+-            # gather kernel on TBO prefill (page fault under high concurrency).
+-            torch.cuda.current_stream().synchronize()
+-            slot_src.append(
+-                self._staging_base_addr + producer_pool_idx * self._staging_slot_bytes
+-            )
+-            slot_dst.append(consumer_staging_addr)
+-            slot_sizes.append(self._staging_slot_bytes)
+-
+-        logger.debug(
+-            "[PRODUCER] slot RDMA: req=%s, %d entries, "
+-            "src_slot=%d → dst_slot=%d, total_bytes=%d",
+-            req_id,
+-            len(slot_src),
+-            src_slot,
+-            dst_slot,
+-            sum(slot_sizes),
+-        )
++        try:
++            if producer_pool_idx >= 0:
++                # The forward may run on a different stream than this thread's
++                # current one, so the gather waits on this request's prefill
++                # event before reading what the prefill wrote.
++                stream = self._thread_stream()
++                stream.wait_event(kv_cache_ready_event)
++                try:
++                    with torch.cuda.stream(stream):
++                        self._gather_slot(src_slot, producer_pool_idx)
++                finally:
++                    # Synchronize on the gather kernel before the NIC starts
++                    # reading the staging buffer. Without this, the RDMA can
++                    # race the still-in-flight gather kernel on TBO prefill
++                    # (page fault under high concurrency). As in
++                    # _write_staging_slot, this also covers a gather that raised
++                    # partway: it copies arena by arena, and the slot goes back
++                    # to the pool below whatever happens here.
++                    stream.synchronize()
++                slot_src.append(
++                    self._staging_base_addr
++                    + producer_pool_idx * self._staging_slot_bytes
++                )
++                slot_dst.append(consumer_staging_addr)
++                slot_sizes.append(self._staging_slot_bytes)
+ 
+-        slot_ok = self._rdma_write(
+-            target,
+-            slot_src,
+-            slot_dst,
+-            slot_sizes,
+-            req_id,
+-            "slot",
+-            engine=engine,
+-            deadline=deadline,
+-        )
+-        if not slot_ok:
+-            logger.error("[PRODUCER] slot transfer failed for req %s", req_id)
++            logger.debug(
++                "[PRODUCER] slot RDMA: req=%s, %d entries, "
++                "src_slot=%d → dst_slot=%d, total_bytes=%d",
++                req_id,
++                len(slot_src),
++                src_slot,
++                dst_slot,
++                sum(slot_sizes),
++            )
+ 
+-        if producer_pool_idx >= 0:
+-            self._staging_slots.release(producer_pool_idx)
+-        return bool(slot_ok)
++            slot_ok = self._rdma_write(
++                target,
++                slot_src,
++                slot_dst,
++                slot_sizes,
++                req_id,
++                "slot",
++                engine=engine,
++                deadline=deadline,
++            )
++            if not slot_ok:
++                logger.error("[PRODUCER] slot transfer failed for req %s", req_id)
++            return bool(slot_ok)
++        finally:
++            # The NIC reads the staging slot, so it is held until the write is
++            # done, and released however this leaves: gather failure, a raise
++            # from the RDMA path, or success.
++            if producer_pool_idx >= 0:
++                self._staging_slots.release(producer_pool_idx)
+ 
+     def _wait_for_prefill_data(self, req_id: str) -> dict | None:
+         """Wait until prefill data is available for this request.
+@@ -4814,8 +4855,31 @@ def _complete_recv(self, req_id: str, failed: bool) -> None:
+         if slot_info is not None and self._scatter_slot is not None:
+             compute_slot, pool_idx = slot_info
+             if pool_idx >= 0:
+-                self._scatter_slot(compute_slot, pool_idx)
+-                self._staging_slots.release(pool_idx)
++                # The scatter is an async copy, and waiting for it here, before
++                # the request joins `done_recving`, is what keeps decode from
++                # reading a state slot that is still being written -- and keeps
++                # the next RDMA write off a staging row the scatter is still
++                # reading. It runs on a private stream so the wait covers the
++                # copy alone: this thread's current stream is the null stream,
++                # which is also the forward's stream unless
++                # ATOM_HIGH_PRIORITY_COMPUTE_STREAM moved the runner off it, so
++                # synchronizing it would hold every notification behind the
++                # in-flight decode step.
++                stream = self._thread_stream()
++                try:
++                    try:
++                        with torch.cuda.stream(stream):
++                            self._scatter_slot(compute_slot, pool_idx)
++                    finally:
++                        # As on the gather side: the row goes back to the pool
++                        # below however this leaves, so it has to be quiet
++                        # first, and a scatter that raised partway still has
++                        # copies in flight.
++                        stream.synchronize()
++                finally:
++                    # Nested so that a `synchronize` that itself raises -- where
++                    # HIP surfaces an earlier fault -- still returns the row.
++                    self._staging_slots.release(pool_idx)
+         dst_blocks = self._pending_recv_blocks.pop(req_id, None)
+         if dst_blocks:
+             with self._fence_lock:
+diff --git a/atom/model_engine/compute_stream.py b/atom/model_engine/compute_stream.py
+new file mode 100644
+index 00000000000..20ee9ff0eb1
+--- /dev/null
++++ b/atom/model_engine/compute_stream.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Whether and how the runner thread computes on a High-priority stream.
++
++Kept out of the runner so it can be exercised on a machine with no GPU build:
++importing the runner pulls in aiter, which resolves the chip architecture
++through rocminfo at import time. `torch` imports fine without one, so the
++stream construction can live here too; keep anything heavier out.
++"""
++
++import logging
++
++import torch
++
++from atom.utils import envs
++
++logger = logging.getLogger("atom")
++
++
++def high_priority_compute_stream_enabled(config) -> bool:
++    """Whether `ATOM_HIGH_PRIORITY_COMPUTE_STREAM` applies to this config.
++
++    TBO overrides the flag. UBatchWrapper computes on the runner's stream, and
++    a builder's tbo_comm_stream_priority (High on V4 and V4.1) puts comm ahead
++    of the other ubatch's compute. ROCm has a single level above Normal, so a
++    High compute stream would erase that ordering and share comm's queue pool.
++    """
++    if not envs.ATOM_HIGH_PRIORITY_COMPUTE_STREAM:
++        return False
++    if config.enable_tbo or config.enable_tbo_decode:
++        logger.warning(
++            "ATOM_HIGH_PRIORITY_COMPUTE_STREAM is ignored with TBO enabled: "
++            "the compute stream would match the TBO comm stream's priority."
++        )
++        return False
++    return True
++
++
++def new_compute_priority_stream(device) -> torch.cuda.Stream:
++    """A new stream on `device` at the priority the runner computes on.
++
++    One builder for the full-CU streams the runner computes on, so the
++    RapidServe pools cannot drift from `enter_compute_stream` in priority or
++    device. The CU-masked streams of a constrained RapidServe rank come from
++    `_stream_with_cu_mask` instead and stay at Normal priority; HIP pools
++    masked queues separately (`queueWithCUMaskPool_`), so they already cannot
++    share a queue with a graph's parallel streams.
++    """
++    _, high = torch.cuda.Stream.priority_range()
++    return torch.cuda.Stream(device, priority=high)
++
++
++def enter_compute_stream(config, device) -> torch.cuda.Stream | None:
++    """Make a High-priority stream the calling thread's current stream.
++
++    HIP pools hardware queues per priority and a graph's parallel streams are
++    always Normal, so a Normal launch stream can share their queue and run the
++    graph's side branch (the dual-stream shared experts) behind its main branch
++    instead of beside it. Only the stream a graph is launched from matters, not
++    the one it was captured on, so making this the runner thread's current
++    stream covers FULL, PIECEWISE and draft graphs.
++
++    `torch.cuda.set_stream` binds per thread, so this moves the runner thread
++    only. Another thread that enqueues work through
++    `torch.cuda.current_stream()` still sees the default stream and no longer
++    shares one with the forward, so anything that relied on that implicit
++    ordering has to wait on an event instead -- see the KV-transfer send
++    workers, which wait on the prefill's `kv_cache_ready_event` before
++    gathering state the forward writes.
++    """
++    if not high_priority_compute_stream_enabled(config):
++        return None
++    stream = new_compute_priority_stream(device)
++    # Torch streams do not sync with the default stream; drain it first.
++    torch.cuda.synchronize(device)
++    torch.cuda.set_stream(stream)
++    return stream
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index 59c70afba98..57a495effcf 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -61,6 +61,10 @@
+ )
+ from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
++from atom.model_engine.compute_stream import (
++    enter_compute_stream,
++    new_compute_priority_stream,
++)
+ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
+ from atom.model_engine.kv_block import STATE_SLOT_CLASS
+ from atom.model_engine.kv_cache_binding import kv_cache_bindings
+@@ -1051,6 +1055,14 @@ def __init__(self, rank: int, config: Config):
+             # forward returns the final (concatenated) output. See arm_aux_capture.
+ 
+         torch.set_default_device(self.device)
++        # Only now that every weight is loaded: the loader hands each
++        # `weight_loader` to a thread pool whose threads launch on the default
++        # stream, and a non-blocking stream is not ordered against it, so the
++        # init `zero_`s and `process_weights_after_loading` could race the
++        # copies. Draining is what `enter_compute_stream` does before it
++        # switches. Graph capture and the first forward are still below, and
++        # only the stream a graph is launched from matters.
++        self.compute_stream = enter_compute_stream(self.config, self.device)
+         self.async_execute_stream = torch.cuda.Stream(self.device)
+         self.allocate_forward_vars()
+         self._arm_lossless(config)
+@@ -5240,8 +5252,10 @@ def allocate_kv_cache(self, num_kvcache_blocks):
+     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
+         # Decode runs the model forward and its head on a dynamically selected
+         # (optionally CU-masked) stream so they don't contend with prefill on
+-        # the shared GPU; postprocess (sampling + async CPU copy) stays on the
+-        # default stream. The stream pool is created by DecodeEngineCore via
++        # the shared GPU; postprocess (sampling + async CPU copy) stays on this
++        # thread's current stream, which is the High-priority compute stream
++        # when ATOM_HIGH_PRIORITY_COMPUTE_STREAM moved the thread onto it. The
++        # stream pool is created by DecodeEngineCore via
+         # create_decode_stream_pool().
+         stream = self._decode_streams[batch.cu_stream_fraction]
+         self._done_event.record()
+@@ -5266,7 +5280,9 @@ def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
+         self._model_fwd_event.record(stream)
+         torch.cuda.current_stream().wait_event(self._model_fwd_event)
+ 
+-        # postprocess (sampling + async CPU copy) always runs on default stream.
++        # postprocess (sampling + async CPU copy) runs on the runner thread's
++        # current stream: the default one, or the High-priority compute stream
++        # when ATOM_HIGH_PRIORITY_COMPUTE_STREAM moved this thread onto it.
+         fwd_output = self.postprocess(
+             batch,
+             temperatures,
+@@ -5531,6 +5547,17 @@ def _cu_mask_for_fraction(fraction: float, upper: bool) -> list[int]:
+     # CU fractions for which we pre-create masked streams.
+     _CU_POOL_FRACTIONS: ClassVar[list[float]] = [0.5]
+ 
++    def _new_pool_fallback_stream(self) -> torch.cuda.Stream:
++        """The full-CU stream a prefill or decode pool falls back to.
++
++        Both pools follow the runner's compute priority, so neither side of a
++        disaggregated rank outranks the other and the flag reaches prefill as
++        well as decode.
++        """
++        if self.compute_stream is None:
++            return torch.cuda.Stream(self.device)
++        return new_compute_priority_stream(self.device)
++
+     def create_prefill_stream_pool(self) -> bool:
+         """Create a pool of CUDA streams for disaggregated prefill.
+ 
+@@ -5547,7 +5574,7 @@ def create_prefill_stream_pool(self) -> bool:
+                 mask = self._cu_mask_for_fraction(f, upper=False)
+                 self._prefill_streams[f] = self._stream_with_cu_mask(mask)
+         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode
+-        self._prefill_streams[None] = torch.cuda.Stream()
++        self._prefill_streams[None] = self._new_pool_fallback_stream()
+         logger.info(
+             f"Prefill stream pool created: fractions={list(self._prefill_streams.keys())}"
+         )
+@@ -5568,7 +5595,7 @@ def create_decode_stream_pool(self) -> bool:
+                 mask = self._cu_mask_for_fraction(f, upper=True)
+                 self._decode_streams[f] = self._stream_with_cu_mask(mask)
+         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode
+-        self._decode_streams[None] = torch.cuda.Stream()
++        self._decode_streams[None] = self._new_pool_fallback_stream()
+         self._model_fwd_event = torch.cuda.Event()
+         self._done_event = torch.cuda.Event()
+         logger.info(
+@@ -5581,8 +5608,8 @@ def prefill_forward(self, batch: ScheduledBatch) -> list[int]:
+         """Run a prefill forward pass on a dynamically selected CU-masked stream.
+ 
+         Writes KV for all prompt tokens, samples the first generated token for
+-        each sequence, then synchronizes before returning so decode's default
+-        stream sees all KV writes.  Returns a list of sampled token IDs (one
++        each sequence, then synchronizes before returning so decode sees all KV
++        writes whatever stream it runs on.  Returns a list of sampled token IDs (one
+         per sequence, in batch order) — these are included in PrefillDone so
+         the decode process can append them before the first decode step,
+         matching the num_tokens state that non-disagg postprocess would produce.
+@@ -5624,7 +5651,8 @@ def prefill_forward(self, batch: ScheduledBatch) -> list[int]:
+             )
+             sampled_cpu = sampled.view(-1).tolist()
+             self._record_forward_vars_event()
+-        # Synchronize so decode's default stream sees all KV writes.
++        # A host-side wait, so decode sees all KV writes whatever stream it
++        # runs on -- the default one, or the High-priority compute stream.
+         stream.synchronize()
+         self._record_kv_cache_ready(batch)
+         reset_forward_context()
+diff --git a/atom/models/deepseek_v41/mono/round/post_verify.py b/atom/models/deepseek_v41/mono/round/post_verify.py
+index 587cf362ee6..540936ce169 100644
+--- a/atom/models/deepseek_v41/mono/round/post_verify.py
++++ b/atom/models/deepseek_v41/mono/round/post_verify.py
+@@ -27,7 +27,7 @@
+ id from them, and the DSpark proposer stages its anchors from those, as on ATOM's logits path. The outputs are a
+ width's fixed addresses, read after the step by the runner's side-stream copies (the sampled ids, the verdict counts)
+ with no reverse wait, as ``send_draft_token_ids_to_cpu`` reads the draft graph's: the replay that rewrites them is the
+-next target forward's end, a draft pass and a whole forward later on the default stream.
++next target forward's end, a draft pass and a whole forward later on the runner's stream.
+ """
+ 
+ from __future__ import annotations
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 360fcf604eb..fedb9ca0c7b 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1285,6 +1285,12 @@ def _dp_sync_interval_env() -> int | None:
+     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
+         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
+     ),
++    # Run the model runner on a High-priority stream. HIP pools hardware queues
++    # per priority and a graph's parallel streams are always Normal, so they can
++    # never share the queue the graph is launched from.
++    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM": lambda: _flag_env(
++        "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
++    ),
+     # Fuse into a per-rank replica without EPLB. EPLB always fuses it as routed.
+     "ATOM_FUSE_SHARED_EXPERT": lambda: (
+         os.getenv("ATOM_FUSE_SHARED_EXPERT", "1").lower() == "1"
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 086e3b2b9c5..f72cf137754 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -318,8 +318,55 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
+ | **ATOM_ENABLE_DS_QKNORM_FUSION** | bool | 1 (true) | If set to `1`, use the fused Q/K RMSNorm path (`fused_qk_rmsnorm`) in the DeepSeek MLA attention module when Q-LoRA is enabled and QK norm+quant fusion is not used. If set to `0`, apply separate RMSNorm for the Q and KV branches instead. On gfx1250, with an MXFP4 `q_b_proj` in the 32x4 scale layout (`ATOM_FP4_MXSCALE_USE_32X4_SCALE_SHUFFLE=1`) and Q/KV-LoRA widths that aiter's `qkv_a_rmsnorm_fp4` serves (no indexer, `ATOM_USE_MODEL_SENSITIVE_RMSNORM=0`), the fused path also quantizes Q for `q_b_proj` in the same launch. |
+ | **ATOM_ENABLE_DS_QKNORM_QUANT_FUSION** | bool | 1 (true) | If set to `1`, fuse QK norm with quantization in MLA attention module. |
+ | **ATOM_V4_USE_TRITON_FUSION** | bool | 0 (false) | DeepSeek-V4/V4.1 shared expert: run clamp + `silu(gate) * up` + FP8 quant as one aiter triton kernel (`fused_clamp_act_mul`) and pass its scale to `w2`. A native MX `w2` (V4.1, 32x32 weights) gets a row-major 1x32 E8M0 scale, a blockscale `w2` a transposed FP32 1x128 one. The kernel needs the rank's intermediate width to be a multiple of 128 (V4.1-Flash's 2304: unsharded, e.g. under DP attention, or at TP2; not at TP4 or TP8), so other widths keep the unfused path. |
+-| **ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD** | int | 1024 | Upper bound on MoE token count (`num_tokens` in the MoE forward) for using the dual-stream path: shared experts on a secondary CUDA stream while routed experts run on the default stream. If `num_tokens` exceeds this value, that forward uses single-stream MoE instead. DeepSeek-V4 / V4.1 / V4-Pro MoE layers whose experts exchange tokens across ranks (expert parallelism over more than one DP rank) use 1536 on decode steps when the variable is not set (prefill steps and deployments without such an exchange, e.g. plain TP or TP-only expert parallelism, keep 1024); an explicit value applies to every case, as to every other model. Set to `0` to disable dual-stream setup entirely (no alt stream, no `maybe_dual_stream_forward` registration). The fork is taken in eager runs, FULL capture and token-graph segments alike; only a plugin frontend's own PIECEWISE graphs stay single-stream, and so do graphs `ATOM_GRAPH_SIDE_STREAMS` keeps on one stream. |
++| **ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD** | int | 1024 | Upper bound on MoE token count (`num_tokens` in the MoE forward) for using the dual-stream path: shared experts on a secondary CUDA stream while routed experts run on the runner's stream. If `num_tokens` exceeds this value, that forward uses single-stream MoE instead. DeepSeek-V4 / V4.1 / V4-Pro MoE layers whose experts exchange tokens across ranks (expert parallelism over more than one DP rank) use 1536 on decode steps when the variable is not set (prefill steps and deployments without such an exchange, e.g. plain TP or TP-only expert parallelism, keep 1024); an explicit value applies to every case, as to every other model. Set to `0` to disable dual-stream setup entirely (no alt stream, no `maybe_dual_stream_forward` registration). The fork is taken in eager runs, FULL capture and token-graph segments alike; only a plugin frontend's own PIECEWISE graphs stay single-stream, and so do graphs `ATOM_GRAPH_SIDE_STREAMS` keeps on one stream. |
+ | **ATOM_GRAPH_SIDE_STREAMS** | bool | 1 (true); 0 when `GPU_MAX_HW_QUEUES` > 4 on MI355X (gfx950) | `0` records every CUDA graph on one stream: in a graph window (the capture loop, its warmup forward included, or any other stream capture) the dual-stream MoE fork (shared experts on `alt_stream`), DeepSeek-V4's compressor forks (`alt_stream`, `indexer_stream`), the Engram lookup (`EngramStaging`'s side stream) and every `side_stream` region (DeepSeek-V4.1's compressor and indexer in a whole-forward graph) run inline on the capture stream. Eager forwards keep their side streams, and so do a token graph's eager regions, which run between its segments rather than in them. HIP replays each recorded branch on a parallel stream bound to one of `GPU_MAX_HW_QUEUES` hardware queues; on MI355X, a branch whose queue shares a command-processor pipe with the launch queue (queue ids four apart, so a fifth queue is the first to) ran its kernels several times slower. Without branches nothing is bound, at the cost of the side branches' overlap in every graph. Unset, it is `0` where `GPU_MAX_HW_QUEUES` is above 4 (HIP's default) on MI355X (gfx950), the one generation measured, and `1` otherwise; set it to override either way. |
++| **ATOM_HIGH_PRIORITY_COMPUTE_STREAM** | bool | 0 | Opt-in: run the model runner on a High-priority CUDA stream, so a captured graph's side branch (the dual-stream shared experts) cannot be serialized behind its main branch. Ignored (with a warning) when TBO is enabled. See the note below this table. |
++
++#### ATOM_HIGH_PRIORITY_COMPUTE_STREAM
++
++HIP gives every instantiated graph its own Normal-priority parallel streams and
++binds each to the least-used of `GPU_MAX_HW_QUEUES` hardware queues, so the
++binding rotates from graph to graph; when it lands on the launch stream's queue
++the runtime uses it anyway and the side branch runs in order behind the main
++branch. Hardware queues are pooled per priority, so a High-priority launch
++stream is never in the same pool. Only the stream a graph is *launched* from
++matters, not the one it was captured on, which covers FULL, PIECEWISE and draft
++graphs.
++
++The switch is per thread (`torch.cuda.set_stream`), so background threads keep
++the default stream and no longer share one with the forward: work that relied on
++that implicit ordering has to wait on an event instead. The KV-transfer paths do
++-- a send worker waits on the prefill's ready event before gathering state into
++staging, and the notify listener waits for its slot scatter before decode is
++told the receive is done. Both run on the connector's per-thread staging stream
++(`_thread_stream`) rather than the thread's current one, which is the null
++stream the forward may still be using.
++
++TBO overrides the flag because TBO computes on this stream, and its comm stream
++may itself be High (V4 and V4.1 both set `tbo_comm_stream_priority = -1`) to run
++ahead of the other microbatch's compute; ROCm has only one priority above Normal,
++so both would land at the same level and in the same queue pool.
++
++A plugin frontend (vLLM, SGLang) ignores the flag: it never runs ATOM's
++`ModelRunner`, which is what makes the switch.
++
++`ATOM_GRAPH_SIDE_STREAMS=0` leaves this flag nothing to do in a graph: with
++every branch recorded on the capture stream there is no parallel stream to keep
++out of the launch queue. That is the default on MI355X whenever
++`GPU_MAX_HW_QUEUES` is set above four, as the DeepSeek-V4 and V4.1 agentic and
++mesh recipes set it (to five), so the flag reaches captured graphs only where
++the variable is unset or at most four, as the Kimi-K3 recipes and the other
++DeepSeek recipes leave it. The two cover different bindings and
++neither substitutes for the other: `ATOM_GRAPH_SIDE_STREAMS` is for a branch
++queue that shares a command processor pipe with the launch queue, and a separate
++priority pool does not renumber the queues it would share that pipe with; this
++flag is for a branch queue that *is* the launch queue, which dropping the
++branches avoids only by giving up the overlap.
++
++Measured on Kimi-K3, 8x MI355X, `GPU_MAX_HW_QUEUES=2`, C32 128k/1k: without it
++every even captured batch size serialized the shared expert. At the unset
++default of four, a graph's parallel stream lands on the launch queue about a
++quarter of the time rather than half, so expect less than the measured gain.
+ 
+ ### DSpark block sampling
+ 
+diff --git a/tests/test_deepseek_v4_transfer_regions.py b/tests/test_deepseek_v4_transfer_regions.py
+index bf1fcdf6b2e..4fc669330d1 100644
+--- a/tests/test_deepseek_v4_transfer_regions.py
++++ b/tests/test_deepseek_v4_transfer_regions.py
+@@ -930,6 +930,7 @@ def write(
+         dst_ids,
+         {"slot_index": -1, "swa_block_ids": [1]},
+         "fp4",
++        None,
+         engine=selected_engine,
+     )
+     assert calls == ["block"]
+@@ -990,7 +991,7 @@ def test_fp4_pd_layout_mismatch_fails_before_any_write(
+         match="mismatch|out of range|disagree|requires the consumer|Cannot layer-map|one-to-one",
+     ):
+         conn._execute_block_slot_transfer(
+-            req, "test", [0], [1], {"slot_index": -1, "swa_block_ids": [1]}, "fp4"
++            req, "test", [0], [1], {"slot_index": -1, "swa_block_ids": [1]}, "fp4", None
+         )
+     assert not calls
+ 
+diff --git a/tests/test_envs.py b/tests/test_envs.py
+index f2f3287d5da..a2ab2f665b4 100644
+--- a/tests/test_envs.py
++++ b/tests/test_envs.py
+@@ -51,6 +51,7 @@
+     "ATOM_ENABLE_RELAXED_MTP",
+     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
+     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
++    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM",
+ ]
+ 
+ _PROFILER_DETAIL_VARS = [
+@@ -445,6 +446,31 @@ def test_mla_fp8_prefill_flag(monkeypatch):
+         assert getattr(_get_envs(), name) is expected
+ 
+ 
++@pytest.mark.parametrize(
++    ("value", "expected"),
++    [
++        ("1", True),
++        ("true", True),
++        ("True", True),
++        ("on", True),
++        (" 1 ", True),
++        ("0", False),
++        ("false", False),
++        ("off", False),
++        # `VAR=` is how a launch script clears a flag inline; it reads as off.
++        ("", False),
++    ],
++)
++def test_high_priority_compute_stream_flag(monkeypatch, value, expected):
++    name = "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
++    monkeypatch.setenv(name, value)
++    assert getattr(_get_envs(), name) is expected
++
++
++def test_high_priority_compute_stream_defaults_off():
++    assert _get_envs().ATOM_HIGH_PRIORITY_COMPUTE_STREAM is False
++
++
+ def test_offload_env_vars_are_documented():
+     """Every offload knob registered in envs.py appears in the central env
+     reference, so a new one cannot land undocumented."""
+diff --git a/tests/test_gdn_state_relocation.py b/tests/test_gdn_state_relocation.py
+index 9331d4dadc1..7a5b8954000 100644
+--- a/tests/test_gdn_state_relocation.py
++++ b/tests/test_gdn_state_relocation.py
+@@ -623,6 +623,7 @@ def transfer_args(src_slot, dst_slot):
+         "dst_block_ids": [],
+         "prefill_data": {"slot_index": src_slot},
+         "req_id": "r0",
++        "kv_cache_ready_event": None,
+     }
+ 
+ 
+diff --git a/tests/test_high_priority_compute_stream.py b/tests/test_high_priority_compute_stream.py
+new file mode 100644
+index 00000000000..213d184ab8c
+--- /dev/null
++++ b/tests/test_high_priority_compute_stream.py
+@@ -0,0 +1,230 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""The branches behind `ATOM_HIGH_PRIORITY_COMPUTE_STREAM`.
++
++The TBO branch is what keeps V4.1's comm-ahead ordering (its comm stream is
++already High), so it has to stay a branch rather than become a refactor
++casualty. The decision and both stream builders live in `compute_stream` and
++import directly; a fake `torch.cuda` is all they need to run without a device.
++
++The RapidServe pools are runner methods and a CPU runner cannot import
++`ModelRunner`: aiter resolves the chip architecture through `rocminfo` on the
++way in. They are small and self-contained, so these tests compile them out of
++the module source and run in the pre-checkin suite rather than only where a
++device happens to be, as `test_model_runner_staging_fence` does for the
++staging-fence contracts.
++"""
++
++import ast
++import logging
++import types
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from atom.model_engine import compute_stream as cs
++
++FLAG = "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
++MODEL_RUNNER = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
++# The pool builders left on the runner. The two that construct the compute
++# stream itself are imported above instead of compiled from source.
++POOL_BUILDERS = (
++    "_new_pool_fallback_stream",
++    "create_prefill_stream_pool",
++    "create_decode_stream_pool",
++)
++
++
++def _config(**overrides):
++    return SimpleNamespace(
++        **{"enable_tbo": False, "enable_tbo_decode": False, **overrides}
++    )
++
++
++class _FakeStream:
++    """Stand-in for torch.cuda.Stream that records device and priority."""
++
++    def __init__(self, device=None, priority=0):
++        self.device = device
++        self.priority = priority
++
++    @staticmethod
++    def priority_range():
++        return 0, -1
++
++
++class _FakeEvent:
++    """The decode pool records two events; this keeps the tests off a device."""
++
++
++@pytest.fixture
++def cuda(monkeypatch):
++    """Put the imported builders on a fake device; return what they ordered."""
++    calls = []
++    monkeypatch.setattr(cs.torch.cuda, "Stream", _FakeStream)
++    monkeypatch.setattr(
++        cs.torch.cuda, "synchronize", lambda device=None: calls.append("synchronize")
++    )
++    monkeypatch.setattr(
++        cs.torch.cuda, "set_stream", lambda stream: calls.append(("set_stream", stream))
++    )
++    return calls
++
++
++def _pool_builders():
++    """The runner's pool builders, compiled from the module source."""
++    module = ast.parse(MODEL_RUNNER.read_text())
++    owner = next(
++        node
++        for node in module.body
++        if isinstance(node, ast.ClassDef) and node.name == "RapidServeModelRunner"
++    )
++    methods = [
++        next(
++            node
++            for node in owner.body
++            if isinstance(node, ast.FunctionDef) and node.name == name
++        )
++        for name in POOL_BUILDERS
++    ]
++    namespace = {
++        "torch": SimpleNamespace(
++            cuda=SimpleNamespace(Stream=_FakeStream, Event=_FakeEvent)
++        ),
++        "logger": logging.getLogger(__name__),
++        # The fallback defers to the imported builder, so the pools cannot
++        # drift from the stream the runner thread actually entered.
++        "new_compute_priority_stream": cs.new_compute_priority_stream,
++    }
++    exec(  # noqa: S102 - runs the production pool builders extracted above
++        compile(ast.Module(body=methods, type_ignores=[]), str(MODEL_RUNNER), "exec"),
++        namespace,
++    )
++    return namespace
++
++
++@pytest.fixture
++def runner(cuda):
++    """A bare runner carrying only what the pool builders read."""
++    runner = SimpleNamespace(
++        device="cuda:3",
++        config=_config(),
++        calls=cuda,
++        compute_stream=None,
++        _CU_POOL_FRACTIONS=[0.5],
++    )
++    for name, built in _pool_builders().items():
++        if isinstance(built, types.FunctionType):
++            setattr(runner, name, types.MethodType(built, runner))
++    return runner
++
++
++def test_flag_off_keeps_the_default_stream(monkeypatch):
++    monkeypatch.delenv(FLAG, raising=False)
++    assert cs.high_priority_compute_stream_enabled(_config()) is False
++
++
++def test_flag_on_without_tbo_switches(monkeypatch):
++    monkeypatch.setenv(FLAG, "1")
++    assert cs.high_priority_compute_stream_enabled(_config()) is True
++
++
++@pytest.mark.parametrize("knob", ["enable_tbo", "enable_tbo_decode"])
++def test_tbo_wins_over_the_flag(monkeypatch, caplog, knob):
++    monkeypatch.setenv(FLAG, "1")
++    with caplog.at_level("WARNING", logger="atom"):
++        assert cs.high_priority_compute_stream_enabled(_config(**{knob: True})) is False
++    assert FLAG in caplog.text
++
++
++def test_flag_on_switches_this_thread(cuda, monkeypatch):
++    monkeypatch.setenv(FLAG, "1")
++
++    stream = cs.enter_compute_stream(_config(), "cuda:3")
++
++    _, high = _FakeStream.priority_range()
++    assert stream.priority == high
++    assert stream.device == "cuda:3"
++    # The default stream has to drain before the switch: a torch stream does
++    # not sync with it, so anything still queued there would overlap.
++    assert cuda == ["synchronize", ("set_stream", stream)]
++
++
++def test_flag_off_builds_no_stream(cuda, monkeypatch):
++    monkeypatch.delenv(FLAG, raising=False)
++
++    assert cs.enter_compute_stream(_config(), "cuda:3") is None
++    assert cuda == []
++
++
++def _init_calls():
++    """`(line, callee name)` for every call in `ModelRunner.__init__`."""
++    module = ast.parse(MODEL_RUNNER.read_text())
++    owner = next(
++        node
++        for node in module.body
++        if isinstance(node, ast.ClassDef) and node.name == "ModelRunner"
++    )
++    init = next(
++        node
++        for node in owner.body
++        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
++    )
++    calls = []
++    for node in ast.walk(init):
++        if not isinstance(node, ast.Call):
++            continue
++        f = node.func
++        name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
++        if name:
++            calls.append((node.lineno, name))
++    return calls
++
++
++def test_the_thread_switches_streams_only_once_the_weights_are_loaded():
++    """The loader hands each `weight_loader` to a thread pool, and those
++    threads launch on the default stream, which a non-blocking stream is not
++    ordered against. Switching before the load leaves the init `zero_`s and
++    `process_weights_after_loading` racing the copies, for silently wrong
++    weights. `enter_compute_stream` drains the device before it switches, so
++    the ordering is the call's position in `__init__`.
++
++    Matched by name shape rather than exact names: the loading entry points
++    have already been restructured once under this branch, and a rename that
++    left this test matching nothing would retire it silently.
++    """
++    calls = _init_calls()
++    switch = [line for line, name in calls if name == "enter_compute_stream"]
++    assert len(switch) == 1, "one switch, or this test checks the wrong one"
++    loads = {
++        name: line
++        for line, name in calls
++        if "load" in name.lower() or name == "get_model"
++    }
++    assert loads, "no model load found in __init__; have they been renamed?"
++
++    assert switch[0] > max(loads.values()), (
++        f"enter_compute_stream at line {switch[0]} runs before a weight load "
++        f"({loads}); the loader threads' copies are unordered against it"
++    )
++
++
++@pytest.mark.parametrize("flag", ["0", "1"])
++def test_rapidserve_prefill_and_decode_pools_share_a_priority(
++    runner, monkeypatch, flag
++):
++    """One side of a disaggregated rank must not outrank the other, and the
++    flag has to reach prefill as well as decode."""
++    monkeypatch.setenv(FLAG, flag)
++    runner.compute_stream = cs.enter_compute_stream(runner.config, runner.device)
++
++    runner.create_prefill_stream_pool()
++    runner.create_decode_stream_pool()
++
++    prefill = runner._prefill_streams[None]
++    decode = runner._decode_streams[None]
++    expected = _FakeStream.priority_range()[1] if flag == "1" else 0
++    assert (prefill.priority, decode.priority) == (expected, expected)
++    assert (prefill.device, decode.device) == (runner.device, runner.device)
+diff --git a/tests/test_mha_landing.py b/tests/test_mha_landing.py
+index 405ec9164b8..be11c973034 100644
+--- a/tests/test_mha_landing.py
++++ b/tests/test_mha_landing.py
+@@ -148,7 +148,7 @@ def __init__(self, stage, rank, *, offer=True, pump=True, device="cpu"):
+             chunked_transfer=False,
+         )
+         self.stream = torch.cuda.Stream() if self.device.type == "cuda" else Stream()
+-        c._send_worker_stream = lambda: self.stream
++        c._thread_stream = lambda: self.stream
+         self.event = (
+             torch.cuda.Event()
+             if self.device.type == "cuda"
+diff --git a/tests/test_mha_pp_pd_transfer.py b/tests/test_mha_pp_pd_transfer.py
+index f015d7e761d..94ce1d5d736 100644
+--- a/tests/test_mha_pp_pd_transfer.py
++++ b/tests/test_mha_pp_pd_transfer.py
+@@ -188,7 +188,7 @@ def _refused(producer, request, mem, match, slot=False):
+                 dst_slot_index=0,
+             )
+             producer._execute_block_slot_transfer(
+-                request, "consumer", [0], [0], {"slot_index": 0}, "slot"
++                request, "consumer", [0], [0], {"slot_index": 0}, "slot", None
+             )
+         else:
+             producer._execute_block_transfer(request, "consumer", [0], [0], "bad")
+diff --git a/tests/test_pd_chunked_transfer.py b/tests/test_pd_chunked_transfer.py
+index c4e3660c11d..24fe202b2d1 100644
+--- a/tests/test_pd_chunked_transfer.py
++++ b/tests/test_pd_chunked_transfer.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: MIT
+ """Chunked P/D protocol tests using CPU buffers and the real address planner."""
+ 
++import contextlib
+ import ctypes
+ import queue
+ import threading
+@@ -48,6 +49,28 @@ def synchronize(self):
+         assert self.ready.wait(5), "fake GPU event was never completed"
+ 
+ 
++class Stream:
++    """A send worker's staging stream, recording what was ordered on it."""
++
++    def __init__(self):
++        self.waited = []
++        self.entered = 0
++        self.synchronized = 0
++
++    def wait_event(self, event):
++        self.waited.append(event)
++
++    def synchronize(self):
++        self.synchronized += 1
++
++    @contextlib.contextmanager
++    def as_current(self, stream):
++        """Stand in for `torch.cuda.stream`, which needs a device."""
++        assert stream is self
++        self.entered += 1
++        yield
++
++
+ class MemoryEngine:
+     """Replace only the NIC; exercise actual region/page address construction."""
+ 
+@@ -604,9 +627,11 @@ def test_producer_abort_publishes_cancel_instead_of_dropping_claim(
+     assert not connector.should_defer_free(seq)
+ 
+ 
+-def test_mutable_slot_is_sent_once_after_final_metadata():
+-    c, state, req, _, dst = producer()
+-    state.slot_index = 0
++def slot_state(c, req, dst):
++    """One 4-byte slot region on the producer, with the request pointed at it.
++
++    Returns the source and destination buffers; the caller keeps them alive.
++    """
+     slot_src = (ctypes.c_ubyte * 8)(*range(1, 9))
+     slot_dst = (ctypes.c_ubyte * 8)()
+     c._block_regions = [(c.kv_caches_base_addr[0], 4)]
+@@ -625,6 +650,13 @@ def test_mutable_slot_is_sent_once_after_final_metadata():
+         consumer_slot_base_addrs=[ctypes.addressof(slot_dst)],
+         consumer_slot_bps=[4],
+     )
++    return slot_src, slot_dst
++
++
++def test_mutable_slot_is_sent_once_after_final_metadata():
++    c, state, req, _, dst = producer()
++    state.slot_index = 0
++    slot_src, slot_dst = slot_state(c, req, dst)
+     with ThreadPoolExecutor(1) as pool:
+         publish(state, 4)
+         future = pool.submit(dispatch, c, req)
+@@ -641,6 +673,125 @@ def test_mutable_slot_is_sent_once_after_final_metadata():
+     c._notify_transfer_result.assert_called_once_with(req, success=True)
+ 
+ 
++def staged_slot_state(c, req, dst, monkeypatch):
++    """As `slot_state`, with the compressor state staged through a 1-slot pool.
++
++    Returns the slot buffers, the staging buffer and the consumer's staging
++    destination; the caller keeps them alive.
++    """
++    slot_src, slot_dst = slot_state(c, req, dst)
++    staging = (ctypes.c_ubyte * 4)()
++    consumer_staging = (ctypes.c_ubyte * 4)()
++    c._staging_base_addr = ctypes.addressof(staging)
++    c._staging_slot_bytes = 4
++    c._staging_slots = mc.SlotPool(1)
++    req["consumer_staging_addr"] = ctypes.addressof(consumer_staging)
++    stream = Stream()
++    c._thread_stream = lambda: stream
++    monkeypatch.setattr(mc.torch.cuda, "stream", stream.as_current)
++    return slot_src, slot_dst, staging, consumer_staging, stream
++
++
++def test_chunked_staged_slot_gather_waits_for_the_final_forward(monkeypatch):
++    """The gather reads compressor state the final forward wrote.
++
++    It runs on a send worker, whose current stream is not the runner's once
++    the forward moves to a High-priority one, so this request's ready event is
++    what orders the two.
++    """
++    c, state, req, _, dst = producer()
++    state.slot_index = 0
++    slot_src, _slot_dst, _staging, consumer_staging, stream = staged_slot_state(
++        c, req, dst, monkeypatch
++    )
++    gathers = []
++
++    def gather_slot(src_slot, pool_idx):
++        gathers.append((src_slot, pool_idx, list(stream.waited), stream.entered))
++        ctypes.memmove(c._staging_base_addr + pool_idx * 4, slot_src, 4)
++
++    c._gather_slot = gather_slot
++    ready = Event()
++    # Keyed by the producer's own request id, as `record_kv_cache_ready` and
++    # `get_finished` key it; the request carries the consumer's.
++    c._kv_cache_ready_events[7] = ready
++
++    publish(state, 10)
++    state.finish({"first_token_id": 42}, slot_index=1)
++    dispatch(c, req)
++
++    c._notify_transfer_result.assert_called_once_with(req, success=True)
++    # Once, for the final state: the per-chunk sends carry blocks only. The
++    # gather waits on the event first, and runs on the worker's own stream.
++    assert gathers == [(1, 0, [ready], 1)]
++    # The NIC must not read the staging slot while the gather is in flight.
++    assert stream.synchronized == 1
++    assert bytes(consumer_staging) == bytes(slot_src[:4])
++    assert c._staging_slots.free == [0]
++
++
++def test_a_staged_slot_gather_without_a_ready_event_keeps_its_pool_intact(monkeypatch):
++    """Nothing to wait on means the gather could read a half-written state.
++
++    Taking the slot before that check would stop the pool from ever filling
++    again: `SlotPool.acquire` has no timeout, so the next send worker would
++    wait on it for good rather than fail.
++    """
++    c, _state, req, _, dst = producer()
++    _slot_src, _slot_dst, _staging, _consumer_staging, _stream = staged_slot_state(
++        c, req, dst, monkeypatch
++    )
++    c._gather_slot = MagicMock()
++
++    with pytest.raises(RuntimeError, match="ready event"):
++        mc.MooncakeConnector._execute_block_slot_transfer(
++            c,
++            req,
++            "cpu:1",
++            [],
++            [],
++            {"slot_index": 1, "swa_block_ids": []},
++            req["request_id"],
++            None,
++        )
++
++    c._gather_slot.assert_not_called()
++    assert c._staging_slots.free == [0]
++    assert c.transfer_engine.writes.empty()
++
++
++@pytest.mark.parametrize("raiser", ["_gather_slot", "_rdma_write"])
++def test_a_raised_staged_slot_transfer_returns_its_slot(monkeypatch, raiser):
++    """Whatever the gather or the RDMA write raises, the slot goes back.
++
++    The NIC reads the staging row, so it is held across the write; one row
++    lost to a raise parks the next send worker on the pool for good. The row
++    also has to be quiet before it goes back: the gather copies arena by
++    arena, so one that raised partway still has earlier copies in flight.
++    """
++    c, _state, req, _, dst = producer()
++    *_, stream = staged_slot_state(c, req, dst, monkeypatch)
++    c._gather_slot = MagicMock()
++    ready = Event()
++    c._kv_cache_ready_events[7] = ready
++    setattr(c, raiser, MagicMock(side_effect=RuntimeError("transfer blew up")))
++
++    with pytest.raises(RuntimeError, match="transfer blew up"):
++        mc.MooncakeConnector._execute_block_slot_transfer(
++            c,
++            req,
++            "cpu:1",
++            [],
++            [],
++            {"slot_index": 1, "swa_block_ids": []},
++            req["request_id"],
++            ready,
++        )
++
++    assert c._staging_slots.free == [0]
++    assert stream.synchronized == 1
++
++
+ @pytest.mark.parametrize("reverse_indexed", [False, True])
+ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_indexed):
+     import msgpack
+diff --git a/tests/test_pd_mla_landing.py b/tests/test_pd_mla_landing.py
+index 6e33ed86585..f6fc085cb6f 100644
+--- a/tests/test_pd_mla_landing.py
++++ b/tests/test_pd_mla_landing.py
+@@ -843,7 +843,7 @@ def _producer(mc, regions, *, staging_rows=None):
+         )
+         conn._kv_staging_slots = mc.SlotPool(2)
+         conn._stream = _Stream()
+-        conn._send_worker_stream = lambda: conn._stream
++        conn._thread_stream = lambda: conn._stream
+         conn._kv_source_views = {
+             i: t.view(-1, TOKEN_BYTES) for i, t in enumerate(regions)
+         }
+diff --git a/tests/test_pd_mla_staging.py b/tests/test_pd_mla_staging.py
+index a1b8f451b39..c600e009671 100644
+--- a/tests/test_pd_mla_staging.py
++++ b/tests/test_pd_mla_staging.py
+@@ -148,7 +148,7 @@ def test_staged_index_descriptors_stay_inside_one_destination_mr(monkeypatch):
+     conn = object.__new__(mc.MooncakeConnector)
+     conn._MAX_RDMA_CHUNK_BYTES = 2 * 64 + 10  # two 64-byte pages per MR
+     conn._index_staging_slots = mc.SlotPool(1)
+-    conn._send_worker_stream = _Stream
++    conn._thread_stream = _Stream
+     conn._gather_sharded_index = lambda *_args: (10000, 5)
+     conn._nic = _Nic()
+     writes = []
+@@ -265,7 +265,7 @@ def _producer(mc, regions, *, pool_size=0, slot_pages=0):
+         )
+         conn._kv_staging_slots = mc.SlotPool(pool_size)
+         conn._stream = _Stream()
+-        conn._send_worker_stream = lambda: conn._stream
++        conn._thread_stream = lambda: conn._stream
+         conn._kv_source_views = {
+             i: t.view(-1, TOKEN_BYTES) for i, t in enumerate(regions)
+         }
+@@ -524,7 +524,7 @@ def test_a_failed_index_gather_ends_before_its_slot_is_released(monkeypatch):
+     events = []
+     stream = _Stream()
+     stream.synchronize = lambda: events.append("sync")
+-    conn._send_worker_stream = lambda: stream
++    conn._thread_stream = lambda: stream
+     conn._index_staging_slots = mc.SlotPool(1)
+     conn._index_staging_slots.release = lambda _idx: events.append("release")
+ 
+@@ -793,8 +793,8 @@ def test_staged_mla_gathers_on_the_gpu(dcp_rank):
+     new = _producer(mc, regions, pool_size=1, slot_pages=2)
+     new._kv_staging = new._kv_staging.to(device)
+     new._cuda_device = device.index
+-    new._send_worker_streams = threading.local()
+-    del new._send_worker_stream  # the real per-worker stream
++    new._thread_streams = threading.local()
++    del new._thread_stream  # the real per-thread stream
+     old._rdma_write = _DeviceNic(regions + dst_old).write
+     nic = _DeviceNic(regions + dst_new + [new._kv_staging])
+     new._rdma_write = nic.write
+diff --git a/tests/test_pd_pp.py b/tests/test_pd_pp.py
+index e3e6db2146f..78fbf33f2c4 100644
+--- a/tests/test_pd_pp.py
++++ b/tests/test_pd_pp.py
+@@ -3,6 +3,7 @@
+ # Copyright (c) 2026 ATOM Project Contributors
+ # PD-disaggregation + pipeline-parallel unit tests (GPU-free).
+ 
++import contextlib
+ import logging
+ import os
+ import subprocess
+@@ -1188,10 +1189,12 @@ def _make_transfer_connector(prefill_data, captured):
+     conn.done_sending = set()
+     conn._wait_for_prefill_data = lambda _transfer_id: dict(prefill_data)
+     conn._execute_block_slot_transfer = (
+-        lambda request, target, src, dst, data, req_id, *, engine=None: captured.append(
+-            (request, target, src, dst, data, req_id, engine)
++        lambda request, target, src, dst, data, req_id, ready_event, *, engine=None: (
++            captured.append(
++                (request, target, src, dst, data, req_id, ready_event, engine)
++            )
++            or True
+         )
+-        or True
+     )
+     conn._send_write_done = lambda *_args, **_kwargs: None
+     return conn
+@@ -1231,7 +1234,22 @@ def test_tp_transfer_uses_final_source_slot_after_checkpoint_move():
+     assert transferred["swa_block_ids"] == [7]
+     # The slot path takes the engine `_execute_transfer` picked, so #2276's
+     # matched-rail routing reaches it too.
+-    assert captured[0][6] is conn.transfer_engine
++    assert captured[0][7] is conn.transfer_engine
++
++
++def test_tp_transfer_hands_the_slot_gather_its_prefill_ready_event():
++    """Staging the state slot gathers it on a send-worker stream, which only
++    this event orders against the forward that wrote it."""
++    captured = []
++    conn = _make_transfer_connector(
++        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, captured
++    )
++    ready_event = object()
++    conn._kv_cache_ready_events["prefill-1"] = ready_event
++
++    conn._execute_transfer(_stateful_write_request())
++
++    assert captured[0][6] is ready_event
+ 
+ 
+ @pytest.mark.parametrize("invalid_slot", [-1, None, "invalid"])
+@@ -1357,6 +1375,124 @@ def test_failed_write_done_returns_the_staging_row_to_the_pool():
+     assert "r1" in conn.failed_recving
+ 
+ 
++def test_a_landed_state_slot_is_scattered_before_the_request_is_done(monkeypatch):
++    """The receive-side twin of the staged gather's ready event.
++
++    `_scatter_slot` is an async copy and nothing else makes decode's read of
++    the state slot wait for it, so the wait happens here, before the request
++    is published and before the staging row goes back for the next RDMA write
++    to overwrite. It runs on a private stream: with the flag off this thread's
++    current stream is the null stream the decode forward is enqueued on, and
++    waiting on that would hold every notification behind the in-flight decode
++    step.
++    """
++    mc = pytest.importorskip(
++        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
++    )
++    order = []
++    scatter_stream = SimpleNamespace(
++        synchronize=lambda: order.append("synchronize"),
++    )
++    devices = []
++    monkeypatch.setattr(
++        mc.torch.cuda,
++        "Stream",
++        lambda device: devices.append(device) or scatter_stream,
++    )
++
++    @contextlib.contextmanager
++    def as_current(stream):
++        assert stream is scatter_stream
++        order.append("enter")
++        yield
++
++    monkeypatch.setattr(mc.torch.cuda, "stream", as_current)
++
++    def _no_current_stream(*args, **kwargs):
++        raise AssertionError(
++            "waiting on the listener's current stream parks every "
++            "notification behind the decode forward"
++        )
++
++    monkeypatch.setattr(mc.torch.cuda, "current_stream", _no_current_stream)
++    conn = _make_connector(
++        _staging_slots=mc.SlotPool(),
++        _scatter_slot=lambda *args: order.append(("scatter", *args)),
++        _mla_landing=None,
++        _cuda_device=3,
++        _thread_streams=threading.local(),
++    )
++    release = conn._staging_slots.release
++    conn._staging_slots.release = lambda idx: (
++        order.append(("release", idx)),
++        release(idx),
++    )
++    conn._pending_recv_expected["r1"] = 1
++    conn._pending_recv.add("r1")
++    conn._pending_recv_slots["r1"] = (7, 3)
++
++    assert conn._record_write_done("r1", 0, 0, 0)
++
++    assert order == ["enter", ("scatter", 7, 3), "synchronize", ("release", 3)]
++    # The scatter stream belongs to the KV cache's device, which is not
++    # necessarily the listener thread's current one.
++    assert devices == [conn._cuda_device]
++    assert conn._staging_slots.free == [3]
++    assert "r1" in conn.done_recving
++
++
++@pytest.mark.parametrize("raiser", ["scatter", "synchronize"])
++def test_a_raised_scatter_returns_its_staging_row(monkeypatch, raiser):
++    """The twin of the gather side's failure arm.
++
++    The row is handed back however the scatter leaves, and it has to be quiet
++    first: a scatter that raised partway still has copies in flight. Losing
++    one row parks every later receive on the pool, which has no acquire
++    timeout. `synchronize` is where HIP surfaces an earlier fault, so it
++    raising is the likeliest way here, not the unlikeliest.
++    """
++    mc = pytest.importorskip(
++        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
++    )
++    order = []
++
++    def _sync():
++        order.append("synchronize")
++        if raiser == "synchronize":
++            raise RuntimeError("scatter blew up")
++
++    scatter_stream = SimpleNamespace(synchronize=_sync)
++    monkeypatch.setattr(mc.torch.cuda, "Stream", lambda device: scatter_stream)
++    monkeypatch.setattr(mc.torch.cuda, "stream", contextlib.nullcontext)
++
++    def _boom(*args):
++        order.append("scatter")
++        if raiser == "scatter":
++            raise RuntimeError("scatter blew up")
++
++    conn = _make_connector(
++        _staging_slots=mc.SlotPool(),
++        _scatter_slot=_boom,
++        _mla_landing=None,
++        _cuda_device=3,
++        _thread_streams=threading.local(),
++    )
++    release = conn._staging_slots.release
++    conn._staging_slots.release = lambda idx: (
++        order.append(("release", idx)),
++        release(idx),
++    )
++    conn._pending_recv_expected["r1"] = 1
++    conn._pending_recv.add("r1")
++    conn._pending_recv_slots["r1"] = (7, 3)
++
++    with pytest.raises(RuntimeError, match="scatter blew up"):
++        conn._record_write_done("r1", 0, 0, 0)
++
++    assert order == ["scatter", "synchronize", ("release", 3)]
++    assert conn._staging_slots.free == [3]
++
++
+ def test_failed_write_done_without_a_staging_row_is_a_noop():
+     """Block-only transfers reserve no row; the failure path must not crash."""
+     mc = pytest.importorskip(
+@@ -2123,6 +2259,7 @@ def _run_slot_transfer(mc, connector, request_data):
+         [1, 2],
+         {"slot_index": 5},
+         "req-1",
++        None,
+     )
+ 
+ 
+@@ -2238,7 +2375,7 @@ def on_stream(stream):
+     )
+     connector._gather_sharded_index = MagicMock()
+     staging_stream = MagicMock()
+-    connector._send_worker_stream = MagicMock(return_value=staging_stream)
++    connector._thread_stream = MagicMock(return_value=staging_stream)
+     connector._execute_staged_index_layer_chunk = MagicMock(return_value=True)
+     connector._rdma_write = MagicMock(return_value=True)
+     ready_event = object()
+@@ -2302,7 +2439,7 @@ def test_dcp_index_staging_rejects_missing_request_ready_event():
+     connector._index_staging_chunk_pages = 256
+     connector._prepare_sharded_index = MagicMock(return_value=object())
+     connector._gather_sharded_index = MagicMock()
+-    connector._send_worker_stream = MagicMock()
++    connector._thread_stream = MagicMock()
+     connector._rdma_write = MagicMock(return_value=True)
+     request_data = {
+         "consumer_base_addrs": [3_000_000, 4_000_000],
+@@ -2353,6 +2490,47 @@ def test_mooncake_records_one_ready_event_for_a_prefill_batch(monkeypatch):
+     assert connector._kv_cache_ready_events == {11: ready_event, 12: ready_event}
+ 
+ 
++@pytest.mark.parametrize(
++    "staging,recorded",
++    [
++        ({"_staging_slot_bytes": 4}, True),
++        ({"_kv_staging": object()}, True),
++        ({}, False),
++    ],
++)
++def test_mooncake_records_a_ready_event_for_any_staged_path(
++    monkeypatch, staging, recorded
++):
++    """A backend that stages only the state slot needs the event too.
++
++    V4/V4.1 compressor state has no index or MLA staging, and the staged slot
++    gather fails closed without an event rather than reading a partial state.
++    """
++    mc = pytest.importorskip(
++        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
++    )
++    connector = object.__new__(mc.MooncakeConnector)
++    connector.is_producer = True
++    connector._index_staging_pool_size = 0
++    connector._kv_staging = None
++    connector._staging_slot_bytes = 0
++    connector._cuda_device = 3
++    connector._kv_cache_ready_events = {}
++    connector._kv_cache_ready_batches = deque()
++    connector._kv_ready_done_event = None
++    connector._kv_ready_expired = {}
++    connector._completed_prefills_lock = threading.Lock()
++    for name, value in staging.items():
++        setattr(connector, name, value)
++    ready_event = MagicMock()
++    monkeypatch.setattr(mc.torch.cuda, "Event", MagicMock(return_value=ready_event))
++    monkeypatch.setattr(mc.torch.cuda, "current_stream", MagicMock())
++
++    connector.record_kv_cache_ready([11])
++
++    assert connector._kv_cache_ready_events == ({11: ready_event} if recorded else {})
++
++
+ def _ready_event_producer(mc, monkeypatch):
+     connector = object.__new__(mc.MooncakeConnector)
+     connector.is_producer = True
+@@ -2725,7 +2903,7 @@ def test_staged_index_write_preserves_selected_engine(monkeypatch):
+     conn._index_staging_slots = MagicMock()
+     conn._index_staging_slots.acquire.return_value = 3
+     staging_stream = SimpleNamespace(synchronize=MagicMock())
+-    conn._send_worker_stream = lambda: staging_stream
++    conn._thread_stream = lambda: staging_stream
+     conn._gather_sharded_index = lambda *_args: (10000, 2)
+     conn._rdma_write = MagicMock(return_value=True)
+     monkeypatch.setattr(mc.torch.cuda, "stream", lambda _: nullcontext())
+diff --git a/tests/test_pd_send_process.py b/tests/test_pd_send_process.py
+index 104c910f749..7917d199943 100644
+--- a/tests/test_pd_send_process.py
++++ b/tests/test_pd_send_process.py
+@@ -109,7 +109,7 @@ def created_state(h, monkeypatch):
+ # What `serve` sets, and the harness's sockets and streams, taken from its stage.
+ SERVED = (
+     "transfer_engine", "_kv_staging", "_kv_staging_slots", "_send_on_socket",
+-    "_send_worker_stream",
++    "_thread_stream",
+ )  # fmt: skip
+ 
+ 
+diff --git a/tests/test_v41_index_layout.py b/tests/test_v41_index_layout.py
+index b2efb4b0e84..f6f6902568f 100644
+--- a/tests/test_v41_index_layout.py
++++ b/tests/test_v41_index_layout.py
+@@ -316,7 +316,16 @@ def test_pd_checks_physical_layout_before_writing(
+         "dst_slot_index": 0,
+     }
+     run = mooncake_page_writer["_execute_block_slot_transfer"]
+-    args = (connector, request, "cpu-test", [0], [1], {"slot_index": 0}, "request")
++    args = (
++        connector,
++        request,
++        "cpu-test",
++        [0],
++        [1],
++        {"slot_index": 0},
++        "request",
++        None,
++    )
+     if consumer_layout == "mfma":
+         assert run(*args, blocks_only=True)
+         writes.assert_called_once()

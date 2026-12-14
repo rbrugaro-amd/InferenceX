@@ -33,6 +33,7 @@ Tags: [M] measured (ours or upstream, with source), [R] read in code or a recipe
 1. **Bring back the existing LMCache KV+state tier, in-process and local, on driver-owned GTT memory.**
    - Settings: `HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`, `LMCACHE_NUMA_MODE` unset, 96 GiB per stage (64 KV + 32 state), page cache evicted before start, stall watchdog on.
    - Config only. Projected: about 85-90% prefix-cached and TTFT p50 in single-digit seconds at C=128.
+   - **Validated on one node (section 6):** 28 min, 97.8% revisit reuse, 0 stalls, 0 failed loads. It also needs `ATOM_OFFLOAD_POOL_STAGE_WEIGHTS=1,1,1,1,1,1,1,1`.
 2. **2P/1D16 (a second PP8 prefill node, with `dp_sticky` session routing).**
    - Halves each prefill's working set and doubles prefill compute. No code.
    - Costs +8 GPUs (32 instead of 24).
@@ -252,3 +253,70 @@ Gates: each prefill ≥ 85% prefix-cached, TTFT p50 ≤ 5 s. Compare tok/s/GPU o
 - Mooncake: [deployment guide](https://kvcache-ai.github.io/Mooncake/deployment/mooncake-store-deployment-guide.html), [#2430](https://github.com/kvcache-ai/Mooncake/issues/2430), [#2744](https://github.com/kvcache-ai/Mooncake/pull/2744), [#3918](https://github.com/kvcache-ai/Mooncake/pull/3918), [#4217](https://github.com/kvcache-ai/Mooncake/pull/4217), [#5110](https://github.com/kvcache-ai/Mooncake/issues/5110), [#5781](https://github.com/kvcache-ai/Mooncake/pull/5781).
 - SGLang: [HiCache best practices](https://docs.sglang.io/docs/advanced_features/hicache_best_practices), [#42443](https://github.com/sgl-project/sglang/pull/42443) (the host Mamba pool is undersized when split by device bytes; the same failure as our checkpoint store).
 - Ours: `notes/PREFIX_REUSE_AND_SCHEDULING_2026-12-08.md`, `notes/PREFILL_STATE_OFFLOAD_SLOWDOWN_*`, `notes/STORE_OWNER_NUMA1_REGISTRATION_*`, `notes/STORE_PORT_EP_PREFILL_2026-12-08.md`, `notes/EVENING_2026-12-08.md`, `notes/VLLM_MUM_DI_VS_ATOM_2026-12-04.md`.
+
+## 6. Results (2026-12-09 07:33-09:12, node 235): E1 confirmed, E2 single-node passes
+
+E1 (coordinator's runs `runs/20261209T0253Z_pinned-stall-probe-235`, `..._078`):
+- Default pinning: NUMA-1 GPUs stalled for up to 33 s.
+- GTT (`HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`): 0 ops over 1 s.
+- Node 078 behaved the same way.
+
+E2 single-node run: `runs/20261209T0715Z_e2-gtt-lmcache-235` (`E2_LOG`; per arm: `plan.json`, `init_facts.txt`, `end_facts.txt`, `analysis.json`, `client/`, `prefill0/{server.log,hostmem.log,stalls/}`).
+
+**Setup**
+- Scripts: `scratch/cpu_offload/{e2_plan.py,e2_run.sh,e2_run2.sh,reuse_client.py,watch.sh,e2_analyze.py}`.
+- Server: one standalone PP8 prefill, built from item 1's `pd_plan.json`.
+  - Full stack: overlay `dspark-full2`, GEMM v3_1 + bf16, MoE offsite_sp801, balanced split, DSA/Opus/MLA-plan/conv1d-tile flags, demote.
+  - Prefix caching on.
+  - KV connector: `multi[Mooncake kv_producer, lmcache_offload]`.
+- Memory: GTT env set, `LMCACHE_NUMA_MODE` unset, `LMCACHE_MAX_LOCAL_CPU_SIZE=96`, `OFFLOAD_STATE_CPU_SIZE=32`.
+- To force spills within minutes, the GPU caches were shrunk on purpose:
+  - GMU 0.85: 112,823 KV blocks, i.e. 14.4M tokens.
+  - 64 checkpoint slots.
+- Page cache of the model shards and image tars evicted with `posix_fadvise` once the server was up.
+- Watchdog every 10 s. py-spy is in neither the image nor on the host, so stack dumps were not possible; no stall triggered one.
+- Workload (`reuse_client.py`), the same for every arm:
+  - 184 sessions, each with a private 102,400-token base. Each turn adds 2,048 tokens; `max_tokens` 1; 16 requests in flight.
+  - Requests go round-robin over the sessions. The working set (18.8M tokens at pass 0, growing every pass) is larger than the GPU pool, and 184 sessions are more than the 64 checkpoint slots.
+  - So every revisit must come from the CPU tier, for both the KV and the KDA state, or be recomputed.
+
+| Arm | Duration | Requests | Revisit cached at first schedule | Revisit latency (cold pass 0) | CPU-tier loads | Failures / stalls |
+|---|---|---|---|---|---|---|
+| **tier2** (equal 96 GiB/stage) | 28 min (37 passes) | 6,961 | **97.8%** (pass 1-37: 97.1 → 98.3%, the per-turn ceiling) | **2.2-3.7 s** (32 s) | 6,777 request loads (54,216 stage loads, all `status=ok`); state 6,777/6,777, 0 failed | 0 abandoned saves, 0 `Timeout occurred for rank`, 0 `units were reclaimed`, 0 failed KV loads, 0 tracebacks; one 21 s pause at the first CPU restores (see below) |
+| tier (first try, default pool split) | 28 min (17 passes) | 3,231 | 97.1-97.6% for passes 1-12, then collapsed (pass 13: 94%, 14: 84%, 15: 45%, 16: 12%) | 2.5-2.8 s, then 21-34 s from pass 15 (28 s) | 3,078 state loads OK, 29 failed; 29 `Offload KV load failed` | No stalls; longest completion gap 3.1 s |
+| **notier** (Mooncake producer only, same GMU/slots) | 13 min (2.3 passes) | 429 | **0.0%** | 30-31 s (29 s) | none | none |
+
+**Throughput.** With the tier, a revisit costs only its 2K new tokens plus about 100 ms of loads per stage: 248 requests/min against 32/min without the tier, i.e. **7.8x**.
+
+**Reading**
+1. **The stall did not reproduce under real compaction pressure.**
+   - During the tier arms the kernel kept compacting and migrating: `compact_stall` +61K, `pgmigrate_success` +4.8M pages over tier2.
+   - Meanwhile the GPU never stalled, and saves and loads stayed in the tens of milliseconds. LMCache reported 5.5-7.2 GB/s per stage load, about 30 ms for 101K tokens.
+   - Both tier arms ran past minute 18 (28 min each, about 56 min of tier load in total). This matches E1: driver-owned GTT pages cannot be migrated, so KFD has no reason to evict the queues.
+2. **The Mooncake producer initialises fine under the GTT env.**
+   - All 8 stages logged `Mooncake KV registration complete: role=PRODUCER ... num_blocks=112823`, and `batch_register_memory OK`.
+   - The write listeners bound on 6301-6308.
+   - It registers HBM through dma-buf and the GEM pool, which the env does not touch.
+   - Plain requests (no `kv_transfer_params`) are served locally, so producer + LMCache ran together in every tier arm.
+   - Not tested: an actual P->D transfer, because there was no decode.
+3. **The first tier arm collapsed for a sizing reason, not a stall.**
+   - `ATOM_OFFLOAD_POOL_SCALE=bytes` (inherited from the endpoints env) split the 768 GiB as 55 GiB on each of stages 0-6 and 382 GiB on stage 7. Its per-stage bytes/token estimate counts the drafter pages that `OFFLOAD_SKIP_DRAFT_PAGES=1` never stores; the measured chunk size is 2.16 KB/token on every stage, stage 7 included.
+   - The K3 state images share that pool (`state tier up ... sharing the paged-KV CPU pool, max_state_entries=999`, 31.4 MiB each).
+   - Stages 0-6 therefore overflowed once the KV working set passed about 23M tokens (pass 13). LMCache logged `Failed to allocate memory block of size 32956416`, state images were lost, `skip_per_req_cache_state_boundary` rose, and revisits recomputed from 0.
+   - Fix used for tier2: `ATOM_OFFLOAD_POOL_STAGE_WEIGHTS=1,1,1,1,1,1,1,1`, i.e. 96 GiB on every stage.
+   - **Any K3.1 PP8 LMCache recipe needs equal weights (or `ATOM_OFFLOAD_POOL_SCALE=layers`), and per-stage size must cover KV + about 999 x 31-42 MiB of images.** Worth an upstream fix: make the bytes estimate honour `OFFLOAD_SKIP_DRAFT_PAGES`.
+4. **One 21 s pause at the first CPU restores** (tier2, 08:28:22-08:28:44, the pass-0 to pass-1 transition).
+   - 15 requests were parked, 1 was running, there was about 1 load line every 2 s, and prompt throughput was 0 for one stat interval. It then ran at full speed for 36 more passes with a longest completion gap of about 3 s.
+   - Tier run 1 did not show it. Its first restores happened earlier, during the mis-sized client start (`client.bad_argv`).
+   - So it looks like a one-time warm-up of the restore path (first state restore / first H2D from GTT), not the userptr stall.
+   - For P/D: add a restore warm-up (one revisit of a probe session) to the pre-client gate. Under a strict ">10 s gap" gate this is the only exception.
+5. **GTT headroom is the new limit to watch.**
+   - card0's `mem_info_gtt_used` reached 1.27 TB of the 1.477 TB GTT cap. About 445 GB of that was already in use before LMCache allocated anything: during weight load, the pinned staging buffers (now GTT because of the env) are not released. LMCache added 768 GiB on top.
+   - So about 200 GB is left. Do not raise the tier above 96 GiB/stage without first freeing the loader's pinned buffers (e.g. `torch.cuda.empty_host_cache()` after load) or making the env apply only to the LMCache allocation.
+   - GTT is not visible in RSS or the cgroup. Node 0/1 MemFree stayed at 300-700 GB.
+
+**Next (P/D, E2 proper).** Re-render the C=128 full-stack config with the tier2 prefill settings:
+- `multi[mooncake producer, lmcache_offload]`, GTT env, `LMCACHE_NUMA_MODE` unset, 96 GiB/stage with equal stage weights, `OFFLOAD_STATE_CPU_SIZE=32`.
+- Keep GMU 0.95 and the C=128 slot count, so the GPU tier stays at full size.
+- Add a restore warm-up to the pre-client gate.
+- Gates as in section 5. Also check one real P->D transfer under the GTT env, i.e. GSM8K through P/D.

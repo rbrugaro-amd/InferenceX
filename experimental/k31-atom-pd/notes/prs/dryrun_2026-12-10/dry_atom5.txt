@@ -1,0 +1,67 @@
+=== pp-pd-dsa (onto f74a2976a)
+  OK       e659389f1 feat(kimi-k3.1): P/D from a PP prefill with the DSA indexer
+  OK       03133cd54 fix(pp-pd): a stage without the drafter counts no draft MLA rows for a
+  ruff F821/F811/F401/F841 on changed .py:
+      All checks passed!
+=== dsa-dense-hip-4373 (onto f74a2976a)
+  OK       049d004c1 feat(dsa-indexer): dense HIP prefill scoring behind ATOM_DSA_PREFILL_D
+  ruff F821/F811/F401/F841 on changed .py:
+      All checks passed!
+=== offload-prio-r2version+timing (onto f74a2976a)
+  TRIVIAL  81d09b43c feat(offload): ATOM_OFFLOAD_STREAM_PRIORITY=high creates the staging s  [union-resolved: docs/environment_variables.md] code:none
+  OK       d229aad87 feat(offload): OFFLOAD_PROFILE times staged transfers with GPU events
+  ruff F821/F811/F401/F841 on changed .py:
+      All checks passed!
+=== offload-prio-orig (onto f74a2976a)
+  TRIVIAL  737f9282b feat(offload): ATOM_OFFLOAD_STREAM_PRIORITY=high creates the staging s  [union-resolved: docs/environment_variables.md] code:none
+  ruff F821/F811/F401/F841 on changed .py:
+      F821 Undefined name `_choice_env`
+          --> atom/utils/envs.py:1882:45
+           |
+      1880 |     # device's greatest stream priority, so a transfer is not queued behind
+      1881 |     # the forward's work.
+      1882 |     "ATOM_OFFLOAD_STREAM_PRIORITY": lambda: _choice_env(
+           |                                             ^^^^^^^^^^^
+      1883 |         "ATOM_OFFLOAD_STREAM_PRIORITY", "default", ("default", "high")
+      1884 |     ),
+           |
+      
+      Found 1 error.
+=== host-park+kda-host-cu (onto f74a2976a)
+  TRIVIAL  24b4bb8f5 perf(replayssm): park a prefill's cursors from the host slots (ATOM_RE  [union-resolved: docs/environment_variables.md] code:none
+  OK       2afd5ac7c test(replayssm): the host prefill park test skips without a GPU, as th
+  OK       8f6157704 style(tests): drop the unused noqa in the host prefill park test
+      (ours: atom/model_ops/attentions/kimi_mla_gdn_attn.py)
+  TRIVIAL  194e8e667 perf(kimi-k3): KDA prefill plans from a host cu_seqlens (ATOM_KDA_HOST  [union-resolved: atom/model_ops/attentions/kimi_mla_gdn_attn.py] code: atom/model_ops/attentions/kimi_mla_gdn_attn.py
+  OK       bf1bcad63 test(kimi-k3): the host cu_seqlens wiring tests need a GPU to import t
+  ruff F821/F811/F401/F841 on changed .py:
+      All checks passed!
+=== mono-fb-bf16 (onto f74a2976a)
+  OK       509f876c2 feat(k3-mono): K1 reads a bf16 f_b next to an FP8 in_proj
+  ruff F821/F811/F401/F841 on changed .py:
+      All checks passed!
+=== mono-guard (onto f74a2976a)
+  TRIVIAL  7f5d7675e feat(kimi-k3): serve mono decode behind a Mooncake P/D decode with dec  [union-resolved: docs/environment_variables.md] code:none
+  ruff F821/F811/F401/F841 on changed .py:
+      All checks passed!
+=== attnres-local-stack (onto f74a2976a)
+  OK       c24ffd8ca feat(kimi-k3): row-tail RS/AG on aiter's intranode collectives (ATOM_K
+  OK       cf934a683 perf(kimi-k3): overlap the row tail's shared experts + RS on the alt s
+  OK       c77af25a6 feat(kimi-k3 attn-res): run a site on some rows of a step with the ste
+  TRIVIAL  85f168678 perf(kimi-k3): next layer's AttnRes mix on local rows in the TP8 row t  [union-resolved: atom/models/kimi_k3/model.py] code: atom/models/kimi_k3/model.py
+  ruff F821/F811/F401/F841 on changed .py:
+           |
+      
+      F821 Undefined name `_choice_env`
+          --> atom/utils/envs.py:1380:43
+           |
+      1378 |     ),
+      1379 |     # "fly" row tail: the reduce-scatter's wire level ("fp" = exact bf16).
+      1380 |     "ATOM_K3_ROW_TAIL_FLY_LEVEL": lambda: _choice_env(
+           |                                           ^^^^^^^^^^^
+      1381 |         "ATOM_K3_ROW_TAIL_FLY_LEVEL", "fp", ("fp", "int8", "int6", "int4")
+      1382 |     ),
+           |
+      
+      Found 4 errors.
+      [*] 2 fixable with the `--fix` option.

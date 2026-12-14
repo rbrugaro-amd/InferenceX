@@ -1,0 +1,1 @@
+Hip error: 'operation not permitted when stream is capturing'(900) at /longer_pathname_so_that_rpms_can_support_packaging_the_debug_info_for_all_os_profiles/src/rocm-libraries/projects/hipblaslt/library/src/amd_detail/hipblaslt.cpp:147

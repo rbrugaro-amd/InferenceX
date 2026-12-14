@@ -1,0 +1,95 @@
+### ROCm/ATOM :: prefill cudagraph
+#4297 open merged=False 2026-12-11 feat: enable Kimi-K3 pipeline prefill token graphs
+#3746 open merged=False 2026-12-09 fix(runner): the startup memory profile covers a DP group's unsplit TBO prefill
+#4192 open merged=False 2026-12-10 Replay DeepSeek V4 mixed prefill and decode with token graphs
+#3747 open merged=False 2026-12-09 fix(rapidserve): an eager decode process compiles its model before READY
+#2501 open merged=False 2026-10-13 fix(plugin/dsv4): score 1-token prefill rows on the dense indexer path
+#2542 open merged=False 2026-10-12 ci: tune GLM-5.2 FP8 MTP3 benchmark memory
+#2604 open merged=False 2026-12-02 fix(cudagraph): run the model runner on a High-priority stream so graph side streams never share its queue
+#3548 open merged=False 2026-12-09 fix(rapidserve): a request receives the token prefill sampled
+### ROCm/ATOM :: piecewise
+#2248 open merged=False 2026-10-16 [WIP]fix(attention): stabilize MLA/MHA outputs for piecewise replay
+#2963 open merged=False 2026-11-04 [GDN] Write the linear-attention output into the graph buffer (no replay copy)
+#3747 open merged=False 2026-12-09 fix(rapidserve): an eager decode process compiles its model before READY
+#2629 open merged=False 2026-12-09 follow-up(#2535): mono review items that need no GPU
+#3548 open merged=False 2026-12-09 fix(rapidserve): a request receives the token prefill sampled
+#3640 open merged=False 2026-12-01 perf(minimax-m3): overlap independent shared and routed MoE
+#2604 open merged=False 2026-12-02 fix(cudagraph): run the model runner on a High-priority stream so graph side streams never share its queue
+#1901 open merged=False 2026-08-25 [ATOM-vLLM] Add support for Qwen3.8
+### ROCm/ATOM :: prefill host overhead
+#2381 open merged=False 2026-11-06 [Performance] Reduce TP host-control overhead for C16
+#3431 open merged=False 2026-12-10 [Sgl Atom][Native][perf] cut Qwen4Exp prefill host overhead: HC, GDN, output-gate, QSA and q/k-norm Triton wra
+#3831 open merged=False 2026-12-11 perf(deepseek-v41): fuse and capture quantized prefill attention
+#4191 open merged=False 2026-12-11 Support native eager mixed prefill and decode on DeepSeek V4.1
+#3460 open merged=False 2026-12-11 feat(v4): enable prefill TBO for mixed batches
+#2873 open merged=False 2026-11-13 [Perf] Use finer gfx1250 index-score chunks for small decode grids
+#3910 open merged=False 2026-12-04 feat(mesh): serve P/D legs from ATOM standalone's Rust frontend
+#4050 open merged=False 2026-12-03 pd_admission: KV-aware admission on a MoRIIO consumer with per-request state
+### ROCm/ATOM :: high priority compute stream
+#2604 open merged=False 2026-12-02 fix(cudagraph): run the model runner on a High-priority stream so graph side streams never share its queue
+#2737 open merged=False 2026-12-04 [DCP] Prefetch the next MLA layer's cached-prefix KV all-gathers on a high-priority side stream (opt-in)
+#4136 open merged=False 2026-12-04 [atomrl] Kimi K3 DSpark draft distillation in MXFP4
+#3169 closed merged=True 2026-11-10 fix(v4): run V4's TBO comm stream at high priority
+#4402 closed merged=True 2026-12-10 perf(engram): cap the side-stream UVA lookup grid at 32 programs per layer
+#3103 closed merged=True 2026-11-14 feat(tokenizer): segment-encode prompts under a normalizer, so the tokenize cache stays on
+#3748 closed merged=True 2026-11-27 fix(graphs): ATOM_GRAPH_SIDE_STREAMS=0 records every CUDA graph on one stream
+#3374 closed merged=True 2026-11-18 refactor(offload): shared kv_store layer for store-backed offload, with save dedup
+### ROCm/ATOM :: kimi attnres allreduce
+#1788 closed merged=True 2026-08-12 optimize attn res ref fla and fuse all possible part around it
+#2535 closed merged=True 2026-10-16 feat(mono): GLM-5.2 and Kimi-K3 mono decode, with the kernels vendore…
+### ROCm/ATOM :: shortest first
+#4335 open merged=False 2026-12-12 Scheduler: busy decode interval, shortest-first admission and a partial-prefill reserve (off by default)
+#3644 open merged=False 2026-12-11 perf(dp): opt-in short-first prefill and confirmed prefix-owner routing
+#2158 closed merged=False 2026-12-01 [Scheduler] Shortest-job-first prefill admission to cut p90 TTFT
+#4360 open merged=False 2026-12-11 feat(mesh): the gRPC routers record their dispatches and reconcile the cached tokens ATOM reports
+#3583 closed merged=False 2026-11-21 feat(mesh): check where a tokenizer's prompts can be cut exactly
+#4196 closed merged=False 2026-12-04 feat(mesh): a store vLLM engines share is declared to the router, asked by their keys and counted by cache_awa
+#4063 closed merged=True 2026-12-10 [AtomRL] Insight P1: RL observability core, trainer instrumentation and RTL profiler plugin
+#3344 closed merged=True 2026-11-27 feat(mesh): KV events 5/5 — tiered scoring: cache_aware weighs Mooncake Store hits
+### ROCm/ATOM :: admission prefill
+#4404 open merged=False 2026-12-11 scheduler: lift the long-prefill clamp for a rank's only prefill (ATOM_LONG_PREFILL_LIFT_WHEN_ALONE, default o
+#4050 open merged=False 2026-12-03 pd_admission: KV-aware admission on a MoRIIO consumer with per-request state
+#4335 open merged=False 2026-12-12 Scheduler: busy decode interval, shortest-first admission and a partial-prefill reserve (off by default)
+#4429 open merged=False 2026-12-11 feat(pool): re-ask and bound a waiting request's prefix copies (PP2 prefix hit 2.5% -> 92.1% at C200)
+#2600 open merged=False 2026-12-03 scheduler: DP prefill-sync — align prefill waves across DP ranks
+#3827 open merged=False 2026-11-25 [MiniMax-M3.1] P/D prefill producer under PP: small prefill steps unless the queued prefill fills full ones
+#4328 open merged=False 2026-12-10 [Scheduler] Promote a landed P/D receive to its first decode before the prefill delayer
+#4281 open merged=False 2026-12-10 [SGLang plugin] DeepSeek-V4.1-Flash recipe: aiter aa62b8657 or later; DSpark's default admission delay and its
+### ROCm/ATOM :: allgather hang
+#4393 open merged=False 2026-12-11 perf(dp-lm-head): measure the DP-sharded decode head's token bound at warmup (ATOM_DP_LM_HEAD_MAX_TOKENS overr
+#3353 closed merged=True 2026-11-27 [DP] ATOM_DP_LM_HEAD_MODE=argmax: exchange the DP-sharded LM head's greedy ids, not logits
+#3632 closed merged=True 2026-11-27 perf(sglang): Qwen3.8-Flash-Next sequence-parallel reduce-scatter / all-gathers over SDMA (mori)
+#2108 closed merged=False 2026-09-01 [MoE] Add native RCCL DEP transport and decode-aware EPLB
+#2076 closed merged=True 2026-09-03 feat(dp): DP-sharded LM head with all-to-all logits exchange
+#2290 closed merged=True 2026-09-24 [DCP] Allow query replication (QREP) with MTP
+#2128 closed merged=True 2026-09-03 feat(dp): DP-vocab-sharded greedy argmax for speculative drafting
+#1779 closed merged=False 2026-10-12 sparsekv cache glm52 agentic task optimization 
+### ROCm/ATOM :: kda verify
+#3330 open merged=False 2026-11-13 KDA ReplaySSM: optional HIP decode / verify step (ATOM_REPLAYSSM_KDA_HIP)
+#3922 open merged=False 2026-12-11 Perf/kda conv1d opt
+#3373 open merged=False 2026-11-16 [gfx1250] Integrate AITER ReplaySSM KDA backend
+#3362 open merged=False 2026-11-21 [gfx1250] KDA Decode with AITER fused gating on GFX1250
+#4365 open merged=False 2026-12-12 [Kimi-K3.1] Fused KDA decode: two waves, launched lean past the first
+#3896 open merged=False 2026-12-10 Kimi-K3.1 KDA prefill: paged FlashKDA state, aiter tile conv, checkpoint split
+#3582 open merged=False 2026-12-01 Split qualified Kimi KDA prefill input projections
+#3656 open merged=False 2026-11-21 [draft][PD][Kimi-K3] moriio: PP prefill producer for TP/DCP/DP+EP decode, release protocol, PP-aware ATOM_MORI
+### ROCm/aiter :: allreduce attnres
+#7157 open merged=False 2026-12-11 [FlyDSL] Fuse the TP all-reduce with the Kimi-K3 AttnRes read (decode and prefill)
+### ROCm/aiter :: sparse mla decode
+#9257 open merged=False 2026-12-11 [Triton/Gluon] Sparse mla dsv4 prefill
+#8113 open merged=False 2026-11-17 [Gluon] Attention: batch-invariant sparse MLA forward (sparse_mla_bi)
+#7891 open merged=False 2026-11-27 [Triton/Gluon] [GFX12] sparse_mla_fwd wiring for 640-B aligned format and sparse MLA prefill
+#9351 open merged=False 2026-12-10 [HIP] [Bugfix] Reject page sizes above 1 in the gfx950 asm MLA decode and prefill launchers
+#9025 open merged=False 2026-12-02 [ASM] [HIP] [Perf] Fuse output inverse RoPE + MXFP8 quant into gfx1250 MLA v4 sparse prefill
+#8220 open merged=False 2026-12-11 [Triton/Gluon] sparse_mla_fwd: 64-head fp8 decode kernels for GLM-5.2 EP8 on gfx950
+#9245 open merged=False 2026-12-10 [Triton/Gluon] Improve model benchmarking tool coverage
+#8071 open merged=False 2026-12-07 [Triton/Gluon] [gfx1250] Sparse MLA with a 640 B FP8 KV record for Kimi-K3.1
+### ROCm/aiter :: mqa logits fp4
+#9297 open merged=False 2026-12-07 [Triton/Gluon] [QSA] Fit the >256-row scorer's FP32 key tile in RDNA LDS
+#7017 open merged=False 2026-11-27 [FlyDSL] Add gfx942 FP4 paged MQA logits for decode and prefill
+#7530 open merged=False 2026-12-01 [Triton/Gluon] [Kernel] Add a Triton fallback for paged_mxfp4_mqa_logits on archs without the Gluon kernel
+#7537 open merged=False 2026-11-06 [FlyDSL] FP4 row-group MQA logits: opt-in |s| epilogue and 16-key tile maxima
+#5282 open merged=False 2026-09-06 [FlyDSL][DSv4] Prototype FP4 MQA streaming TopK
+#7377 open merged=False 2026-11-12 Qsa index scorer/stage2
+#8010 open merged=False 2026-11-27 [HIP] [JIT] Fuse gfx950 FP8 MQA prefill logits and exact top-k
+#5707 open merged=False 2026-09-24 [FlyDSL][gfx950] Optimize FP4 MQA prefill and decode

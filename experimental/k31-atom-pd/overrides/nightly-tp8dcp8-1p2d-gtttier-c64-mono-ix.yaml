@@ -1,0 +1,37 @@
+# Mono + mono DSA indexer variant: as nightly-tp8dcp8-1p2d-gtttier-c64-mono.yaml, and the decode keeps the DSA indexer's
+# wq_b bf16 (the mono indexer's q GEMV reads bf16 only: "Kimi-K3 mono indexer off: wq_b torch.float8_e4m3fn-per_Token").
+# notes/TP8_DCP8_MONO_DECODE_2026-12-10.md. The FP8 dense projections stay quantized: the decode tree carries #2980.
+# vLLM-layout comparison (apples to apples with vLLM AMD C=64 on 24 GPUs, PR #5313 override_1p2d_c64):
+# 1 prefill TP8/DCP8 + 2 decodes TP8/DCP8 (max-num-seqs 16 each, as vLLM), DSpark, synthetic AL 3.363.
+# Base: runs/20261204T2041Z_nightly-gem-numaunset (nightly1204 image + src/atom-k31-ring-pd, GEM pool, GSM8K 0.9925),
+# whose client died on the pinned-pool LMCache stall -> prefill tier on GTT memory (fix validated on PP8 in E2).
+# Plan: notes/ATOM_TP8_DCP8_VS_VLLM_C64_PLAN_2026-12-10.md. Separate from the PP8xTP1 + ADP16/EP16 stack.
+name_suffix: -nightly-tp8dcp8-1p2d-gtttier-c64-mono-ix
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null
+      OFFLOAD_STATE_SUPERSEDE: null
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      # GTT host tier (no movable userptr pinned pool): all ranks' pools land on NUMA 0, so stay at ~1 TB total.
+      HSA_USERPTR_FOR_PAGED_MEM: "0"
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "96"
+      OFFLOAD_STATE_CPU_SIZE: "16"
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      # K3 mono decode behind the Mooncake consumer under DCP8 (needs the decode tree src/atom-k31-ring-pd-mono:
+      # DECODE_ATOM_SRC, or MONO=1 in driver/launch_tp8dcp8.sh). ATOM_MONO_ENABLE defaults to 1.
+      ATOM_K3_MONO_DCP_PD_DECODE: "1"
+    args:
+      gpu-memory-utilization: 0.90
+      online_quant_config: '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*self_attn.[qkv]_conv1d*","*self_attn.f_b_proj*","*self_attn.fused_qkv_a_proj*","*indexer.wk*","*indexer.wq_b*","*indexer.weights_proj*","*block_sparse_moe.experts*","*block_sparse_moe.routed_expert_*","*vision_tower*","*mm_projector*"]}'

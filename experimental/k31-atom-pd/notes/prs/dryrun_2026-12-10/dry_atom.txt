@@ -1,0 +1,72 @@
+=== pp-pd-dsa (onto f74a2976a)
+  OK       e659389f1 feat(kimi-k3.1): P/D from a PP prefill with the DSA indexer
+  OK       03133cd54 fix(pp-pd): a stage without the drafter counts no draft MLA rows for a
+=== dsa-dense-hip-4373 (onto f74a2976a)
+  OK       049d004c1 feat(dsa-indexer): dense HIP prefill scoring behind ATOM_DSA_PREFILL_D
+=== offload-prio (onto f74a2976a)
+  CONFLICT 737f9282b feat(offload): ATOM_OFFLOAD_STREAM_PRIORITY=high creates the staging s
+      U docs/environment_variables.md
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== offload-prio+timing (onto f74a2976a)
+  CONFLICT 737f9282b feat(offload): ATOM_OFFLOAD_STREAM_PRIORITY=high creates the staging s
+      U docs/environment_variables.md
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== rowtail-comm (onto f74a2976a)
+  OK       c24ffd8ca feat(kimi-k3): row-tail RS/AG on aiter's intranode collectives (ATOM_K
+  OK       cf934a683 perf(kimi-k3): overlap the row tail's shared experts + RS on the alt s
+=== router-local (onto f74a2976a)
+  OK       c24ffd8ca feat(kimi-k3): row-tail RS/AG on aiter's intranode collectives (ATOM_K
+  OK       cf934a683 perf(kimi-k3): overlap the row tail's shared experts + RS on the alt s
+  CONFLICT 6f75c2bd0 perf(kimi-k3): router gate + latent down-projection on local rows in t
+      U atom/models/kimi_k3/model.py
+        atom/models/kimi_k3/model.py: 1 hunks
+  (stopped)
+=== attnres-local (onto f74a2976a)
+  OK       c24ffd8ca feat(kimi-k3): row-tail RS/AG on aiter's intranode collectives (ATOM_K
+  OK       cf934a683 perf(kimi-k3): overlap the row tail's shared experts + RS on the alt s
+  OK       c77af25a6 feat(kimi-k3 attn-res): run a site on some rows of a step with the ste
+  CONFLICT 85f168678 perf(kimi-k3): next layer's AttnRes mix on local rows in the TP8 row t
+      U atom/models/kimi_k3/model.py
+        atom/models/kimi_k3/model.py: 1 hunks
+  (stopped)
+=== attnres-mixrows-only (onto f74a2976a)
+  OK       c77af25a6 feat(kimi-k3 attn-res): run a site on some rows of a step with the ste
+=== step-prof (onto f74a2976a)
+  CONFLICT 6a873257f feat(engine): ATOM_STEP_PROFILE logs per-step host phases and per-forw
+      U atom/model_engine/engine_core.py
+      U atom/model_engine/model_runner.py
+      U docs/environment_variables.md
+        atom/model_engine/engine_core.py: 1 hunks
+        atom/model_engine/model_runner.py: 2 hunks
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== host-park (onto f74a2976a)
+  CONFLICT 24b4bb8f5 perf(replayssm): park a prefill's cursors from the host slots (ATOM_RE
+      U docs/environment_variables.md
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== kda-host-cu (onto f74a2976a)
+  CONFLICT 194e8e667 perf(kimi-k3): KDA prefill plans from a host cu_seqlens (ATOM_KDA_HOST
+      U atom/model_ops/attentions/kimi_mla_gdn_attn.py
+      U atom/utils/envs.py
+      U docs/environment_variables.md
+        atom/model_ops/attentions/kimi_mla_gdn_attn.py: 1 hunks
+        atom/utils/envs.py: 1 hunks
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== mono-guard (onto f74a2976a)
+  CONFLICT 7f5d7675e feat(kimi-k3): serve mono decode behind a Mooncake P/D decode with dec
+      U docs/environment_variables.md
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== mono-guard+fb-bf16 (onto f74a2976a)
+  CONFLICT 7f5d7675e feat(kimi-k3): serve mono decode behind a Mooncake P/D decode with dec
+      U docs/environment_variables.md
+        docs/environment_variables.md: 1 hunks
+  (stopped)
+=== mono-fb-bf16-only (onto f74a2976a)
+  OK       509f876c2 feat(k3-mono): K1 reads a bf16 f_b next to an FP8 in_proj
+=== mesh-reserve (onto f74a2976a)
+  OK       0723ea0d5 feat(mesh): dp_sticky reserves an unseen parent on its first subagent'

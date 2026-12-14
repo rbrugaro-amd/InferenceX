@@ -1,0 +1,40 @@
+# 2P (2 x PP8xTP1, 16 GPUs) + 1D (DP16/EP16, 16 GPUs) = 32 GPUs, full stack, C=128 (each prefill ~C=64 conditions).
+# Full prefill optimization stack (24 GPUs): endpoints images; prefill overlay overlay-k31-prefill-dspark-full (launch
+# PREFILL_OVERLAY=src/overlay-k31-prefill-dspark-full) = DSA dense HIP indexer + on-device sparse-MLA plan + checkpoint
+# demotion + cheap_first (off); Opus
+# sparse-MLA prefill kernel; cost-balanced PP split; G9 GEMM table (PREFILL_GEMM) and MoE table + #8641 kernels
+# (PREFILL_MOE); no prefill CPU tier; DP16/EP16 decode; C=64, full hour.
+name_suffix: -2p-fullstack-dspark-nolmc-c128
+conc: 128
+duration: 3600
+roles:
+  prefill:
+    nodes: 2
+    env:
+      VLLM_PP_LAYER_PARTITION: "12,12,12,12,12,12,12,9"
+      ATOM_DSA_PREFILL_DENSE_HIP: "1"
+      AITER_MLA_USE_OPUS: "1"
+      ATOM_MLA_PREFILL_DEVICE_PLAN: "1"
+      # 250 checkpoint slots bind before KV (idle sessions lose their KDA checkpoint and recompute from 0). Demote a
+      # checkpoint to the eviction head on its first restore (branch infx/k31-dspark-ep-prefill-sched b79a25533):
+      # projected computed tokens 18.4% -> 4.6% and mean TTFT 15.6 s -> ~4.3 s, keeping the full KV pool
+      # (notes/PREFIX_REUSE_AND_SCHEDULING_2026-12-08.md). cheap_first ordering adds little once demote is on: off.
+      ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE: "1"
+      # conv1d varlen prefill tile 32x512 (branch infx/k31-kda-conv1d-tiles f33686fe1, needs overlay full2): -24% conv1d, bitwise
+      ATOM_CAUSAL_CONV1D_TILE: "32x512"
+    args:
+      max-num-seqs: 64
+      extra-kv-connectors: []
+  decode:
+    env:
+      # D1 (overlay-k31-decode-dspark-d1 + aiter-d1-strided): KDA f_a read in place, fused DSpark ring prep. Both bitwise.
+      ATOM_K3_KDA_F_A_STRIDED: "1"
+      ATOM_K3_DSPARK_FUSED_RING_PREP: "1"
+    args:
+      # MegaMoEInternode cost is set by its per-rank token capacity (= max-num-batched-tokens), not live rows:
+      # 350 / 258 / 252 us per MoE layer at 256 / 64 / 32 (notes/MEGAMOE_DECODE_LATENCY_2026-12-08.md). Decode width at
+      # C=64 is 8 seqs x (1+4 draft) = 40 tokens per rank, so 64 is enough; saves ~8 ms of the 63.9 ms step.
+      max-num-batched-tokens: 128
+      # C=128 over 16 DP ranks: up to 16 seqs/rank; MegaMoE capacity 128 >= 16 x 5
+      max-num-seqs: 16
+      cudagraph-capture-sizes: '[1,2,4,8,16]'

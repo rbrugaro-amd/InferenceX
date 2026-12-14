@@ -1,0 +1,8 @@
+2026-12-10T12:01:55Z prof: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1201Z_k31-pdfinish-prof-1h (92afdf8d1 fix(engine): stamp a write request's arrival only )
+2026-12-10T12:34:55Z prof: 12:25:27 arm: gsm8k: gsm8k 5-shot greedy: 0.9900 on 400 (0 request errors) in 28s 12:25:36 bench: phase warm start 12:25:39 bench: phase warm: {"phase": "warm", "start": 1796905536.3095284, "max_tokens": 8, "end": 1796905539.6756938, "n_ok": 6, "n_err": 0, "lat_p50": 1.34, "lat_mean": 1.182, "computed_tok_s": 7780.4} 12:25:39 bench: phase probe start 12:26:24 bench: phase probe: {"phase": "probe", "start": 1796905539.7479236, "max_tokens": 8, "cases": {"one_final": {"start_profile": "{\"status\":\"success\",\"message\":\"Profiling started\"}", "t0": 1796905568.780781, "r": [{"n": 60833, "promp
+2026-12-10T12:37:10Z prof: stopped
+2026-12-10T12:37:10Z A/B done
+2026-12-10T12:37:12Z defer: /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1237Z_k31-pdfinish-defer-1h (5cc26173a fix(engine): stamp a write request's arrival only )
+2026-12-10T13:00:13Z defer: 12:50:59 arm: gsm8k: gsm8k 5-shot greedy: 0.9875 on 400 (0 request errors) in 28s 12:51:14 bench: phase warm start 12:51:18 bench: phase warm: {"phase": "warm", "start": 1796907074.9170399, "max_tokens": 8, "end": 1796907078.323464, "n_ok": 6, "n_err": 0, "lat_p50": 1.469, "lat_mean": 1.286, "computed_tok_s": 7688.4} 12:51:18 bench: phase short start 12:54:20 bench: phase short: {"phase": "short", "start": 1796907078.3894336, "max_tokens": 8, "end": 1796907260.7491858, "n_ok": 1977, "n_err": 0, "lat_p50": 2.928, "lat_mean": 2.934, "computed_tok_s": 22202.8} 12:54:20 bench: phase long start 12:
+2026-12-10T13:02:28Z defer: stopped
+2026-12-10T13:02:28Z A/B done

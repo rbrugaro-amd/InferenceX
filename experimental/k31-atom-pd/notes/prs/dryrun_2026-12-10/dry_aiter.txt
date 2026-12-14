@@ -1,0 +1,16 @@
+=== tuned-gemm (onto 300869ea2)
+  TRIVIAL  04e4b65ec [Config] Kimi-K3.1 gfx950: a8w8 bpreshuffle rows for the TP1 (PP8) pre  [union-resolved: aiter/configs/model_configs/a8w8_bpreshuffle_tuned_gemm_kimik3.csv aiter/configs/model_configs/a8w8_bpreshuffle_untuned_gemm_kimik3.csv] code: aiter/configs/model_configs/a8w8_bpreshuffle_tuned_gemm_kimik3.csv aiter/configs/model_configs/a8w8_bpreshuffle_untuned_gemm_kimik3.csv
+  TRIVIAL  cd4f63341 [Config] Kimi-K3.1 gfx950: BF16 rows for the DSpark drafter decode and  [union-resolved: aiter/configs/model_configs/kimik3_bf16_tuned_gemm.csv aiter/configs/model_configs/kimik3_bf16_untuned_gemm.csv] code: aiter/configs/model_configs/kimik3_bf16_tuned_gemm.csv aiter/configs/model_configs/kimik3_bf16_untuned_gemm.csv
+  py_compile of changed .py:
+  files changed vs base: 4
+=== tuned-moe (onto 300869ea2)
+  OK       3ad4d27d5 [Config] Kimi-K3.1 gfx950: A4W4 MXFP4 MoE rows for TP1 prefill (E=896,
+  py_compile of changed .py:
+  files changed vs base: 2
+=== megamoe-decode (onto 300869ea2)
+  OK       93c957500 [FlyDSL] test_megamoe_internode: --input-rows and --live-ranks (decode
+  OK       7a51b9ffb [FlyDSL] [Perf] MegaMoEInternode: skip experts with no routes on the u
+  OK       1a6644cd4 [FlyDSL] [Perf] MegaMoEInternode: size two-node rail transfers by the 
+  OK       2d8104026 [FlyDSL] [Perf] MegaMoEInternode: drain the two-node rail return one f
+  py_compile of changed .py:
+  files changed vs base: 5

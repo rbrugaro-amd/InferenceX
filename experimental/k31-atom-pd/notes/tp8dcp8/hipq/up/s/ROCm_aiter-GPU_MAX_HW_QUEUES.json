@@ -1,0 +1,85 @@
+{
+  "total_count": 1,
+  "incomplete_results": false,
+  "items": [
+    {
+      "url": "https://api.github.com/repos/ROCm/aiter/issues/4666",
+      "repository_url": "https://api.github.com/repos/ROCm/aiter",
+      "labels_url": "https://api.github.com/repos/ROCm/aiter/issues/4666/labels{/name}",
+      "comments_url": "https://api.github.com/repos/ROCm/aiter/issues/4666/comments",
+      "events_url": "https://api.github.com/repos/ROCm/aiter/issues/4666/events",
+      "html_url": "https://github.com/ROCm/aiter/pull/4666",
+      "id": 5115333932,
+      "node_id": "PR_kwDONNkFic79RAIm",
+      "number": 4666,
+      "title": "configs: add DSv4 FP8/FP4 E=385/topk7 inter_dim=384 fused-MoE shape  (shared-expert fusion)",
+      "user": {
+        "login": "karverma-amd",
+        "id": 199967584,
+        "node_id": "U_kgDOC-tDYA",
+        "avatar_url": "https://avatars.githubusercontent.com/u/199967584?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/karverma-amd",
+        "html_url": "https://github.com/karverma-amd",
+        "followers_url": "https://api.github.com/users/karverma-amd/followers",
+        "following_url": "https://api.github.com/users/karverma-amd/following{/other_user}",
+        "gists_url": "https://api.github.com/users/karverma-amd/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/karverma-amd/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/karverma-amd/subscriptions",
+        "organizations_url": "https://api.github.com/users/karverma-amd/orgs",
+        "repos_url": "https://api.github.com/users/karverma-amd/repos",
+        "events_url": "https://api.github.com/users/karverma-amd/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/karverma-amd/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "labels": [
+
+      ],
+      "state": "closed",
+      "locked": false,
+      "assignees": [
+
+      ],
+      "milestone": null,
+      "comments": 1,
+      "created_at": "2026-08-10T23:52:29Z",
+      "updated_at": "2026-08-11T08:45:31Z",
+      "closed_at": "2026-08-11T08:45:31Z",
+      "assignee": null,
+      "author_association": "CONTRIBUTOR",
+      "issue_field_values": [
+
+      ],
+      "type": null,
+      "active_lock_reason": null,
+      "draft": false,
+      "pull_request": {
+        "url": "https://api.github.com/repos/ROCm/aiter/pulls/4666",
+        "html_url": "https://github.com/ROCm/aiter/pull/4666",
+        "diff_url": "https://github.com/ROCm/aiter/pull/4666.diff",
+        "patch_url": "https://github.com/ROCm/aiter/pull/4666.patch",
+        "merged_at": "2026-08-11T08:45:31Z"
+      },
+      "body": "## Summary\r\n\r\nAdds the one shared-expert-fused DSv4 MoE shape that has no tuned rows: `model_dim=7168, inter_dim=384, expert=385, topk=7`, i.e. **TP8 with shared-experts fusion on**.\r\n\r\nThe fused variants at `inter_dim` 512, 768 and 1536 are already covered, and `inter_dim=384` is covered for the routed-only shape (`expert=384, topk=6`). Only the TP8 fused combination is missing, so at TP8 the dispatch misses and falls back to heuristic kernel selection, logging `no tuned FlyDSL config` across the whole token range.\r\n\r\n- 16 rows added to `dsv4_fp8fp4_tuned_fmoe.csv`\r\n- 16 matching input rows added to `dsv4_fp8fp4_untuned_fmoe.csv`\r\n\r\nToken buckets are the contiguous powers of two `1..32768` that `get_padded_M` can request, so there is no cache-miss gap. Same FP8 x FP4X2 x BF16 + `per_1x32` dtype combo as the neighbouring rows. Pure addition; no existing row is touched.\r\n\r\n\r\n## Performance\r\n\r\n8x MI355X (gfx950, `cu_num=256`), SGLang DeepSeek-V4, TP8 + DP attention, shared-experts fusion on. Both arms are the same config file; the only difference is these 16 rows.\r\n\r\n| concurrency | output tok/s (stock -> +rows) | delta | mean TPOT ms (stock -> +rows) | delta |\r\n|---|---|---|---|---|\r\n| 8 | 331.82 -> 336.36 | +1.4% | 22.16 -> 21.74 | -1.9% |\r\n| 16 | 626.46 -> 640.24 | +2.2% | 24.12 -> 23.58 | -2.2% |\r\n| 32 | 840.43 -> 850.51 | +1.2% | 27.67 -> 27.31 | -1.3% |\r\n| 64 | 1482.03 -> 1515.73 | +2.3% | 32.51 -> 31.61 | -2.8% |\r\n| 128 | 2330.46 -> 2360.33 | +1.3% | 41.46 -> 40.81 | -1.6% |\r\n\r\nConcurrency 8-32 is one repetition per arm; 64 and 128 are two. Arm order was alternated across runs so drift does not systematically favour one side. Every tuned arm logged zero `no tuned FlyDSL config` misses and every stock arm logged them, confirming the rows were actually picked up.\r\n\r\n## Accuracy, and a note on kernel selection\r\n\r\nGSM8K is **0.954** over 1319 questions with these rows installed, and max `err1`/`err2` across the 16 rows is **0.1%**.\r\n\r\n## Reproduction\r\n\r\nTuning:\r\n\r\n```\r\npython3 csrc/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py \\\r\n    -i dsv4_fp8fp4_untuned_fmoe.csv -o tuned.csv -o2 profile.csv \\\r\n    --mp 8 --shape_grouped --batch 20\r\n```\r\n\r\nBenchmark, on `rocm/mlperf-inference:v0.5.16-rocm720-mi35x-20260803_prs` with\r\nsgl-project/sglang#32340 applied and no other changes. Both arms are identical\r\nexcept for which config file is installed; the file is swapped whole rather than\r\nlayered, because aiter rewrites config sources in place to resolve duplicate\r\nshape keys.\r\n\r\n```\r\nexport SGLANG_DEFAULT_THINKING=1\r\nexport SGLANG_DSV4_REASONING_EFFORT=max\r\nexport SGLANG_USE_ROCM700A=0\r\nexport SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton\r\nexport SGLANG_USE_AITER=1\r\nexport AITER_BF16_FP8_MOE_BOUND=0\r\nexport SGLANG_OPT_USE_AITER_BATCHED_GEMM=1\r\nexport SGLANG_SHARED_EXPERT_TP1=1\r\nexport SGLANG_DP_SHARED_EXPERT_LOCAL=1\r\nexport SGLANG_DP_USE_GATHERV=1\r\nexport SGLANG_DP_USE_REDUCE_SCATTER=1\r\nexport GPU_MAX_HW_QUEUES=5\r\n\r\nsglang serve --model-path /models/DeepSeek-V4-pro \\\r\n    --host=0.0.0.0 --port 31000 \\\r\n    --tensor-parallel-size 8 --dp 8 --enable-dp-attention \\\r\n    --enable-prefill-delayer --enable-two-batch-overlap \\\r\n    --trust-remote-code --disable-radix-cache \\\r\n    --attention-backend dsv4 \\\r\n    --cuda-graph-max-bs $CONC --max-running-requests $CONC \\\r\n    --mem-fraction-static 0.90 --swa-full-tokens-ratio 0.15 \\\r\n    --page-size 256 --kv-cache-dtype fp8_e4m3 \\\r\n    --context-length 16384 --chunked-prefill-size 65536 \\\r\n    --enforce-shared-experts-fusion \\\r\n    --tool-call-parser deepseekv4 --reasoning-parser deepseek-v4 \\\r\n    --watchdog-timeout 1800\r\n\r\npython3 -m sglang.bench_serving \\\r\n    --backend sglang-oai --host 127.0.0.1 --port 31000 \\\r\n    --model /models/DeepSeek-V4-pro \\\r\n    --dataset-name random \\\r\n    --random-input-len 8192 --random-output-len 1024 --random-range-ratio 1.0 \\\r\n    --num-prompts $((CONC * 10)) --max-concurrency $CONC\r\n```\r\n\r\nGSM8K, against the same server settings:\r\n\r\n```\r\npython3 benchmark/gsm8k/bench_sglang.py \\\r\n    --host 127.0.0.1 --port 31000 \\\r\n    --num-questions 1319 --num-shots 5 \\\r\n    --max-new-tokens 512 --parallel 1200 --temperature 0\r\n```\r\n\r\n## Test plan\r\n\r\n- [x] Both CSVs parse; 168 and 96 rows, column counts unchanged (29 and 12)\r\n- [x] Zero duplicate rows against the loader's 14-column index key, so no `duplicate tuned rows` warning\r\n- [x] All 16 token tiers for the new shape resolve in the `primary` lookup dict\r\n- [x] End-to-end A/B on 8x MI355X at concurrency 8/16/32/64/128 (table above)\r\n- [x] GSM8K 1319 questions\r\n",
+      "reactions": {
+        "url": "https://api.github.com/repos/ROCm/aiter/issues/4666/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "timeline_url": "https://api.github.com/repos/ROCm/aiter/issues/4666/timeline",
+      "performed_via_github_app": null,
+      "state_reason": null,
+      "score": 1.0
+    }
+  ],
+  "search_type": "lexical"
+}

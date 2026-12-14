@@ -1,0 +1,85 @@
+{
+  "total_count": 1,
+  "incomplete_results": false,
+  "items": [
+    {
+      "url": "https://api.github.com/repos/ROCm/ATOM/issues/4365",
+      "repository_url": "https://api.github.com/repos/ROCm/ATOM",
+      "labels_url": "https://api.github.com/repos/ROCm/ATOM/issues/4365/labels{/name}",
+      "comments_url": "https://api.github.com/repos/ROCm/ATOM/issues/4365/comments",
+      "events_url": "https://api.github.com/repos/ROCm/ATOM/issues/4365/events",
+      "html_url": "https://github.com/ROCm/ATOM/pull/4365",
+      "id": 6898554467,
+      "node_id": "PR_kwDOQQ5Hkc8AAAABVeU4Hw",
+      "number": 4365,
+      "title": "[Kimi-K3.1] Fused KDA decode: two waves, launched lean past the first",
+      "user": {
+        "login": "whx-sjtu",
+        "id": 56632993,
+        "node_id": "MDQ6VXNlcjU2NjMyOTkz",
+        "avatar_url": "https://avatars.githubusercontent.com/u/56632993?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/whx-sjtu",
+        "html_url": "https://github.com/whx-sjtu",
+        "followers_url": "https://api.github.com/users/whx-sjtu/followers",
+        "following_url": "https://api.github.com/users/whx-sjtu/following{/other_user}",
+        "gists_url": "https://api.github.com/users/whx-sjtu/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/whx-sjtu/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/whx-sjtu/subscriptions",
+        "organizations_url": "https://api.github.com/users/whx-sjtu/orgs",
+        "repos_url": "https://api.github.com/users/whx-sjtu/repos",
+        "events_url": "https://api.github.com/users/whx-sjtu/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/whx-sjtu/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "labels": [
+
+      ],
+      "state": "open",
+      "locked": false,
+      "assignees": [
+
+      ],
+      "milestone": null,
+      "comments": 6,
+      "created_at": "2026-12-09T15:04:43Z",
+      "updated_at": "2026-12-11T16:17:23Z",
+      "closed_at": null,
+      "assignee": null,
+      "author_association": "CONTRIBUTOR",
+      "issue_field_values": [
+
+      ],
+      "type": null,
+      "active_lock_reason": null,
+      "draft": false,
+      "pull_request": {
+        "url": "https://api.github.com/repos/ROCm/ATOM/pulls/4365",
+        "html_url": "https://github.com/ROCm/ATOM/pull/4365",
+        "diff_url": "https://github.com/ROCm/ATOM/pull/4365.diff",
+        "patch_url": "https://github.com/ROCm/ATOM/pull/4365.patch",
+        "merged_at": null
+      },
+      "body": "Kimi-K3.1's fused KDA decode/verify kernel now also serves a second wave of programs, launched lean (two programs a CU), from 1.65 programs a CU up to two waves: 36-42 padded requests at TP8 (was up to 21). 22-35 keep `main`'s split path. Under CUDA graphs the padded bucket decides, and ATOM's default capture sizes at TP8 put no bucket in 36-42. So only launches with a BF16 `f_b_proj` and capture sizes in 36-42 (every-integer, as in the sweep), eager steps, or decode TBO micro-batches of 36-42 (`--enable-tbo all`, off by default) change path; no recipe in the repo does (the agentic Kimi recipes quantize `f_b_proj` to FP8, which never takes the fused kernel).\n\nBatch sweep, decode step PR vs `main` (8x MI355X, TP8, 3 paired rounds): 40 requests −1.12% (3/3 rounds), 36 −0.78% (2/3; GPU kernel time −0.88%, 3/3), 32 −0.58% (2/3, kernel time equal), 28 +0.63% and 24 +0.80% (3/3). So the second wave starts at 36 (1.65 programs a CU); 24-32 keep `main`'s path. Table: issuecomment-7568188933.\n\n- **Two waves** (`KimiKDAAttention.fused_kda_waves = 2`): past one wave `main` runs the split path (f_a copy, f_b_proj GEMM, conv update, recurrence). A third wave (43 requests at TP8) is not admitted: on the K3.1 perf branch it lost to the split path.\n- **Floor** (`fused_kda_lean_from = 1.65` programs a CU): a step past one wave and below the floor keeps the split path, from the sweep above.\n- **Lean launch past one wave** (`LEAN`, `waves_per_eu=2`): the default launch takes 301 VGPRs (+45 AGPRs), one program a CU, so a second wave ran in two rounds. Lean keeps the arithmetic in at most 256 VGPRs at the default record cache (234, no spill; a 64-record cache spills): the checkpoint load and replay GEMM move after phase 3's stores, and each token's output and u record are stored as the loop applies it. The default launch's ISA is unchanged. (Offline gfx950 compile in `rocm/atom-dev:nightly_202612011644`.)\n- **Numerics:** 36-42 padded requests now take the fused kernel, whose outputs match the split path to 1 BF16 ulp on at most 2e-4 of the elements (conv state bit-equal), as at 1-21 requests today. Hence the GSM8K pair below.\n- GLM-5 Next's KDA keeps one wave (`fused_kda_waves = 1`, unmeasured past it). No env switch.\n\n## Review focus\n- The floor is a programs-per-CU ratio measured at TP8 only (12 local heads, 256 CUs). At TP4 (24 local heads) it would send 18-21 padded requests to the lean second wave unmeasured. Those steps would move from the split path to the fused kernel, within the same 1-ulp contract it holds at 1-10 requests there, so the risk is perf only. No recipe runs Kimi fused at TP4 (the TP4 x PP2 DSpark case quantizes `f_b_proj` to FP8).\n\n<details><summary>Evidence</summary>\n\n- Sweep setup: `main` f8b83d080 vs 837464b08 (two waves, lean, no floor; kernel identical to the head), node 258, image `rocm/atom-dev:nightly_202612011644`, aiter 826369e9a; Kimi-K3.1 TP8 / DCP8, mono on, preview drafter K5, 128K context, `--max-num-seqs 42`, every-integer capture sizes; stepbench ladder 40 / 36 / 32 / 28 / 24, ABBAAB, 3 rounds per arm. The floor commit only sends 22-35 back to `main`'s path.\n- GSM8K 5-shot, full set, same capture sizes at 42 sequences max (so 22-42 took the fused kernel, a superset of the gated 36-42): `main` 0.9689 / PR 0.9636 strict, 37 discordant (22 / 15); flexible 0.9689 / 0.9651, 35 discordant (20 / 15).\n- Lean vs default, bit for bit: GPU test `test_lean_launch_is_bit_identical` (3 scenes) passes; Triton interpreter on CPU, 7 scenes (K5 flush, fork + padded slot, conv PAD, zero-length, decode flush, decode fork, T7), every output and buffer equal. No PR-only GPU test failure vs `main`.\n- CPU: `tests/models/test_kimi_k3_kda_decode_fused.py` 50 passed at f11e99e01 (two-wave bound, TP8 floor pinned at 36 / 42, lean only past one program a CU, GLM keeps one wave and logs no lean range); CPU unit tests 21792 passed, 0 failed on the floor's first version.\n- Review: repo review-pr scans and independent refutations on the two-wave commit, on the floor and at c7b4e523a (boundaries checked over 1-1024 CUs and 1-128 heads; read-after-write order across the lean barriers; default ISA identical to `main`'s; GLM keeps one wave; #3628's guards intact): no correctness finding.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "reactions": {
+        "url": "https://api.github.com/repos/ROCm/ATOM/issues/4365/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "timeline_url": "https://api.github.com/repos/ROCm/ATOM/issues/4365/timeline",
+      "performed_via_github_app": null,
+      "state_reason": null,
+      "score": 1.0
+    }
+  ],
+  "search_type": "lexical"
+}

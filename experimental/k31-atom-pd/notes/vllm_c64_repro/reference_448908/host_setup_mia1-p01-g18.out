@@ -1,0 +1,21 @@
+[mia1-p01-g18] found all 8 expected RDMA devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
+[mia1-p01-g18] RDMA QoS/DCQCN preflight passed
+GPUs clean (vram%max=0 <= 2 after 10s)
+MI355X host memory before preparation:
+MemFree:        3098545132 kB
+MemAvailable:   3096540472 kB
+HugePages_Total:    5656
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugetlb:        11583488 kB
+MI355X host memory after preparation (KV_OFFLOADING=dram):
+MemFree:        3104564776 kB
+MemAvailable:   3099451856 kB
+HugePages_Total:    5656
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugetlb:        11583488 kB
+Node 0 MemFree:        1545336824 kB
+Node 1 MemFree:        1559223932 kB

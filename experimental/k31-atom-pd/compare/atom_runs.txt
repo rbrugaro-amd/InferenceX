@@ -1,0 +1,12 @@
+# MI355X ATOM P/D attempts plotted as "MI355X ATOM (WIP)" (unconnected points).
+# One run dir per line; each must contain exactly one results/*.json.
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261208T2317Z_k31-fullstack-c64-1h
+# /shared_nfs/rbrugaro/infx_k31_atom/runs/20261209T2124Z_k31-1p-fullstack-gtttier-c192-1h  # dropped from chart
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T0017Z_k31-1p-fullstack-gtttier-hiprio-c128-1h
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T1939Z_k31-tp8dcp8-c64-r5-1h
+# /shared_nfs/rbrugaro/infx_k31_atom/runs/20261210T2126Z_k31-tp8dcp8-c64-r7-1h  # dropped from chart
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261211T1027Z_k31-tp8dcp8-1p1d-c32-r11-1h
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261211T1713Z_k31-tp8dcp8-c64-r11-1h
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261211T1952Z_k31-2p-fullstack-gtttier-hiprio-c384-1h
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261212T0121Z_k31-tp8dcp8-c64-d1bdiag-1h
+/shared_nfs/rbrugaro/infx_k31_atom/runs/20261213T0013Z_k31-tp8dcp8-c64-r13h-1h

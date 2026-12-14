@@ -1,0 +1,95 @@
+{
+  "total_count": 1,
+  "incomplete_results": false,
+  "items": [
+    {
+      "url": "https://api.github.com/repos/ROCm/ATOM/issues/1788",
+      "repository_url": "https://api.github.com/repos/ROCm/ATOM",
+      "labels_url": "https://api.github.com/repos/ROCm/ATOM/issues/1788/labels{/name}",
+      "comments_url": "https://api.github.com/repos/ROCm/ATOM/issues/1788/comments",
+      "events_url": "https://api.github.com/repos/ROCm/ATOM/issues/1788/events",
+      "html_url": "https://github.com/ROCm/ATOM/pull/1788",
+      "id": 5059038559,
+      "node_id": "PR_kwDOQQ5Hkc76dymU",
+      "number": 1788,
+      "title": "optimize attn res ref fla and fuse all possible part around it",
+      "user": {
+        "login": "ganyi1996ppo",
+        "id": 38376071,
+        "node_id": "MDQ6VXNlcjM4Mzc2MDcx",
+        "avatar_url": "https://avatars.githubusercontent.com/u/38376071?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/ganyi1996ppo",
+        "html_url": "https://github.com/ganyi1996ppo",
+        "followers_url": "https://api.github.com/users/ganyi1996ppo/followers",
+        "following_url": "https://api.github.com/users/ganyi1996ppo/following{/other_user}",
+        "gists_url": "https://api.github.com/users/ganyi1996ppo/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/ganyi1996ppo/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/ganyi1996ppo/subscriptions",
+        "organizations_url": "https://api.github.com/users/ganyi1996ppo/orgs",
+        "repos_url": "https://api.github.com/users/ganyi1996ppo/repos",
+        "events_url": "https://api.github.com/users/ganyi1996ppo/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/ganyi1996ppo/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      },
+      "labels": [
+        {
+          "id": 11459255818,
+          "node_id": "LA_kwDOQQ5Hkc8AAAACqwZeCg",
+          "url": "https://api.github.com/repos/ROCm/ATOM/labels/ci:atom",
+          "name": "ci:atom",
+          "color": "B5D74F",
+          "default": false,
+          "description": "",
+          "archived_at": null,
+          "archived_by": null
+        }
+      ],
+      "state": "closed",
+      "locked": false,
+      "assignees": [
+
+      ],
+      "milestone": null,
+      "comments": 1,
+      "created_at": "2026-08-04T09:48:22Z",
+      "updated_at": "2026-08-12T08:29:41Z",
+      "closed_at": "2026-08-12T08:29:38Z",
+      "assignee": null,
+      "author_association": "CONTRIBUTOR",
+      "issue_field_values": [
+
+      ],
+      "type": null,
+      "active_lock_reason": null,
+      "draft": false,
+      "pull_request": {
+        "url": "https://api.github.com/repos/ROCm/ATOM/pulls/1788",
+        "html_url": "https://github.com/ROCm/ATOM/pull/1788",
+        "diff_url": "https://github.com/ROCm/ATOM/pull/1788.diff",
+        "patch_url": "https://github.com/ROCm/ATOM/pull/1788.patch",
+        "merged_at": "2026-08-12T08:29:38Z"
+      },
+      "body": "## Summary\r\n\r\nKimi-K3 runs 186 `apply_attn_res` calls per forward (93 layers x 2 sites). This\r\nrewrites that kernel from two HBM passes to one, folds the surrounding rmsnorm\r\nand elementwise adds into it, and extracts the call-site branching into an\r\n`AttnRes` layer.\r\n\r\nThree independent changes, each standing on its own.\r\n\r\n### 1. Two-pass -> single-pass kernel\r\n\r\n`atom/model_ops/kimi_k3/attention_residual.py`\r\n\r\nThe old kernel tiled over `H`, which forced two passes: softmax probabilities\r\naren't known until the `H`-reduction completes, so the weighted-sum combine had\r\nto re-read every candidate. Retiling over the *candidate* axis (`BL`) lets the\r\nwhole `[BD]` output live in registers, so the softmax runs online, flash-style —\r\neach tile rescales the accumulator by `exp(m_prev - m_new)`. **Every candidate is\r\nread exactly once.**\r\n\r\nCost is registers: `BD = next_pow2(H)` floats ~= 32 KB VGPR at H=7168, so `BL` is\r\nkept small.\r\n\r\n### 2. Fusions the single-pass form makes free\r\n\r\n- `OUT_NORM` — the caller's output rmsnorm folds into the store. `y` is already\r\n  formed in registers when the loop ends, so it costs nothing. The H-tiled\r\n  version needed a *third* pass for this plus a token-count gate to decide when\r\n  it stopped paying; both are gone.\r\n- `DO_ADD2` — a second addend on-load, so an MoE layer hands back its routed and\r\n  shared expert outputs **unsummed** and the next layer's kernel absorbs the sum.\r\n  Removes a `[T, H]` elementwise kernel on each of the 92 MoE layers.\r\n\r\n### 3. `AttnRes` layer\r\n\r\nNew file: `atom/model_ops/attention_residual.py`\r\n\r\n`KimiDecoderLayer.forward` had two near-duplicate residual paths — one for\r\n`use_attn_residuals`, one open-coding the ordinary pre-norm step — plus branching\r\non whether any candidates existed yet. All of it moved into `AttnRes`, which\r\ndecides on three axes (`enabled`, empty-vs-populated `block_residual`, `out_norm`\r\npresent) and presents one shape to callers: hand it prefix + block + pending\r\naddends, get `(mixed_output, prefix_out)`.\r\n\r\n**A disabled `AttnRes` *is* the ordinary pre-norm residual step** — that's what\r\ncollapsed the two paths into one rather than adding a third.\r\n\r\n## Results\r\n\r\nCorrectness, 120 configs across the real K3 shape space (T in 1..2048, B in\r\n1..12, all addend combinations):\r\n\r\n```\r\ncorrectness: 120/120 configs ok, worst y rel err 0.00389\r\n```\r\n\r\nDisabled path, bit-exact against the deleted hand-written branch transcribed\r\nverbatim from HEAD:\r\n\r\n```\r\ndisabled-path parity: 12/12 exact\r\n5-layer chain + model tail: exact\r\nPARITY OK\r\n```\r\n\r\nIn-graph kernel time (H=7168, B=8, both addends + out-norm folded):\r\n\r\n| T | us |\r\n|---:|---:|\r\n| 1 | 9.87 |\r\n| 8 | 10.09 |\r\n| 128 | 10.59 |\r\n| 512 | 21.96 |\r\n| 2048 | 93.42 |\r\n\r\nThe second addend costs ~0.2 us inside the kernel vs ~2.7 us as a standalone\r\n`[T, H]` add — ~250 us/forward saved across 92 MoE layers at decode shapes.\r\n\r\n## Notable side effects\r\n\r\n- **`KimiSparseMoeBlock.forward` now returns `(routed, shared)`**, unsummed.\r\n  `forward_split`/`_forward_impl` collapsed into it.\r\n- **`DSparkProposer._extract_layer_hidden` updated**\r\n  (`atom/spec_decode/dspark_proposer.py`). Aux-capture hooks sit on *decoder\r\n  layers*, so they observe the deferred pendings before any later kernel folds\r\n  them. The extractor must reconstruct the sum the HF reference records, or the\r\n  draft gets a wrong aux hidden state — a silent acceptance-rate regression, not\r\n  a crash. The new form (`output[1:-1]`) is arity-independent; the old\r\n  `output[1]` hardcoded the tuple length, which is exactly why it broke.\r\n- Deleted: `_attn_res_score_weight`, `_apply_attn_res`, two hand-written\r\n  `process_weights_after_loading` hooks, the `_ffn`/`_ffn_split` split, and the\r\n  whole `if not self.use_attn_residuals:` branch.\r\n\r\n## Attribution\r\n\r\nThe kernel is adapted from flash-linear-attention's `fused_attnres`\r\n(`fla/ops/attnres/fused.py`, MIT, fla 0.5.2) — [Attention\r\nResiduals](https://arxiv.org/abs/2603.15031). Upstream copyright notice added\r\nfollowing the convention already used in `atom/model_ops/fla_ops/`.\r\n\r\nFour documented divergences; notably **FLA's kernel cannot run on ROCm at all** —\r\nits pointer-table gather miscompiles (`TritonAMDGPUCanonicalizePointers` rejects\r\n`arith.select` on `tensor<Nx!tt.ptr>`), so the packed `[T, B, H]` indexing here\r\nis necessary, not merely faster.\r\n## Test Result\r\ngsm8k test:\r\n```\r\n|Tasks|Version|     Filter     |n-shot|  Metric   |   |Value |   |Stderr|\r\n|-----|------:|----------------|-----:|-----------|---|-----:|---|-----:|\r\n|gsm8k|      3|flexible-extract|     5|exact_match|↑  |0.9560|±  |0.0056|\r\n|     |       |strict-match    |     5|exact_match|↑  |0.9553|±  |0.0057|\r\n```\r\n\r\n\r\n\r\nthis PR:\r\n<img width=\"1511\" height=\"367\" alt=\"image\" src=\"https://github.com/user-attachments/assets/b1911560-b579-4d65-a47f-b2dcadb9886b\" />\r\n```\r\n============ Serving Benchmark Result ============\r\nSuccessful requests:                     128       \r\nFailed requests:                         0         \r\nMaximum request concurrency:             32        \r\nBenchmark duration (s):                  194.93    \r\nTotal input tokens:                      1048576   \r\nTotal generated tokens:                  131072    \r\nRequest throughput (req/s):              0.66      \r\nOutput token throughput (tok/s):         672.39    \r\nPeak output token throughput (tok/s):    1056.00   \r\nPeak concurrent requests:                35.00     \r\nTotal token throughput (tok/s):          6051.51   \r\n---------------Time to First Token----------------\r\nMean TTFT (ms):                          4169.48   \r\nMedian TTFT (ms):                        3110.63   \r\nP99 TTFT (ms):                           16570.62  \r\n-----Time per Output Token (excl. 1st token)------\r\nMean TPOT (ms):                          43.51     \r\nMedian TPOT (ms):                        45.30     \r\nP99 TPOT (ms):                           47.10     \r\n---------------Inter-token Latency----------------\r\nMean ITL (ms):                           43.51     \r\nMedian ITL (ms):                         31.49     \r\nP99 ITL (ms):                            1034.26   \r\n==================================================\r\n```\r\nbefore:\r\n<img width=\"1350\" height=\"446\" alt=\"image\" src=\"https://github.com/user-attachments/assets/7141ae2f-95ea-4753-883c-61cdaa881adf\" />\r\n```\r\n============ Serving Benchmark Result ============\r\nSuccessful requests:                     128       \r\nFailed requests:                         0         \r\nMaximum request concurrency:             32        \r\nBenchmark duration (s):                  204.72    \r\nTotal input tokens:                      1048576   \r\nTotal generated tokens:                  131072    \r\nRequest throughput (req/s):              0.63      \r\nOutput token throughput (tok/s):         640.24    \r\nPeak output token throughput (tok/s):    992.00    \r\nPeak concurrent requests:                36.00     \r\nTotal token throughput (tok/s):          5762.12   \r\n---------------Time to First Token----------------\r\nMean TTFT (ms):                          4462.52   \r\nMedian TTFT (ms):                        3228.30   \r\nP99 TTFT (ms):                           17117.50  \r\n-----Time per Output Token (excl. 1st token)------\r\nMean TPOT (ms):                          45.61     \r\nMedian TPOT (ms):                        47.28     \r\nP99 TPOT (ms):                           49.43     \r\n---------------Inter-token Latency----------------\r\nMean ITL (ms):                           45.61     \r\nMedian ITL (ms):                         33.02     \r\nP99 ITL (ms):                            1067.81   \r\n==================================================\r\n```\r\n<!-- Briefly summarize test outcomes. -->\r\n\r\n## Submission Checklist\r\n\r\n- [ ] Look over the contributing guidelines at https://github.com/ROCm/ROCm/blob/develop/CONTRIBUTING.md#pull-requests.\r\n",
+      "reactions": {
+        "url": "https://api.github.com/repos/ROCm/ATOM/issues/1788/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "timeline_url": "https://api.github.com/repos/ROCm/ATOM/issues/1788/timeline",
+      "performed_via_github_app": null,
+      "state_reason": null,
+      "score": 1.0
+    }
+  ],
+  "search_type": "lexical"
+}

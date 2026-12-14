@@ -1,0 +1,8 @@
+# Large downloaded logs: re-fetch with notes/tp8dcp8/fetch_vllm_reference.sh (+ the server-log loop in
+# notes/VLLM_C64_REPRO_SETUP_2026-12-11.md). Kept in git: config.yaml, sweep_55945.log (compare_reference.py inputs),
+# router/UMBP-pool logs, fingerprints, host_setup.
+*_prefill_w0.out
+*_decode_w*.out
+umbp-master.head
+benchmarks_k31.json
+benchmark.out

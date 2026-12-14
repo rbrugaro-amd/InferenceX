@@ -1,0 +1,290 @@
+pyxis: importing docker image: registry-1.docker.io#vllm/vllm-openai-rocm:sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
+pyxis: imported docker image: registry-1.docker.io#vllm/vllm-openai-rocm:sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
+RLIMIT_MEMLOCK of pid 243781: soft 8388608 -> -1
+[2026-12-03 16:48:20.962] [243781] [umbp] [info] [HbmCopyEngine] prewarmed 64 gather streams on 8 devices
+[2026-12-03 16:48:20.962] [243781] [umbp] [info] [StandaloneServer] metrics endpoint not started: a master is configured (10.24.112.109:25190), so this node's metrics are reported to it
+[2026-12-03 16:48:21.007] [243781] [umbp] [info] HostMemAllocator: THP buffer size=1073741824 fully backed by 2 MiB pages
+[2026-12-03 16:48:21.051] [243781] [umbp] [info] HostMemAllocator: THP buffer size=1073741824 fully backed by 2 MiB pages
+[2026-12-03 16:48:21.123] [243781] [umbp] [info] HostMemAllocator: THP buffer size=1073741824 fully backed by 2 MiB pages
+[2026-12-03 16:48:21.194] [243781] [umbp] [info] HostMemAllocator: THP buffer size=1073741824 fully backed by 2 MiB pages
+[2026-12-03 16:48:21.194] [243781] [umbp] [info] [DistributedClient] ranged scratch: 2 arenas x 2097152 KiB by NUMA node (node 0: 4 x 262144 KiB, node 1: 4 x 262144 KiB), 2048 KiB pages (THP)
+[2026-12-03 16:48:21.194] [243781] [umbp] [info] [Client] Created, master=10.24.112.109:25190
+[2026-12-03 16:48:21.196] [243781] [umbp] [info] [hipFile] libhipfile loaded — GDS path available
+[2026-12-03 16:48:21.196] [243781] [io] [info] Create engine key mia1-p01-g19 node_id 79810ea7-876b-4618-a33c-5a713aab0014 hostname mia1-p01-g19
+[2026-12-03 16:48:21.243] [243781] [io] [info] RdmaBackend created with config: qpPerTransfer[4] postBatchSize[-1] numWorkerThreads[1] enableNotification[0] notifPerQp[1024] enableTransferChunking[1] chunkBytes[65536] maxChunksPerTransfer[64] numNicsPerTransfer[1] maxSendWr[0] maxCqeNum[0] maxMsgSge[0]
+[2026-12-03 16:48:21.243] [243781] [io] [info] Auto XGMI creation is disabled by MORI_DISABLE_AUTO_XGMI
+[2026-12-03 16:48:21.243] [243781] [io] [info] Create backend type 2
+[2026-12-03 16:48:21.254] [243781] [umbp] [info] [MoriIoEngine] initialized on 10.24.112.110:25300 bounce_bytes=67108864
+[2026-12-03 16:48:21.254] [243781] [umbp] [info] [HostPageMemorySource] tier layout (target): buffer=0 node=0 bytes=899499950080 policy=preferred prefault_threads=8
+[2026-12-03 16:48:21.254] [243781] [umbp] [info] [HostPageMemorySource] tier layout (target): buffer=1 node=1 bytes=899500049920 policy=preferred prefault_threads=8
+[2026-12-03 16:48:50.320] [243781] [umbp] [info] HostMemAllocator: THP buffer size=899502047232 fully backed by 2 MiB pages
+[2026-12-03 16:48:50.328] [243781] [umbp] [info] HostMemAllocator: THP buffer size=899499950080 fully backed by 2 MiB pages
+[2026-12-03 16:48:50.328] [243781] [umbp] [info] [HostPageMemorySource] tier layout (actual sampled): buffer=0 node=0 pages=256/256
+[2026-12-03 16:48:50.329] [243781] [umbp] [info] [HostPageMemorySource] tier layout (actual sampled): buffer=1 node=1 pages=256/256
+[2026-12-03 16:48:50.329] [243781] [umbp] [info] [PageBackend] Init: buffer 0 (899499950080 bytes of 2097152-byte pages) registered as 2 regions of at most 549755813888 bytes (UMBP_DRAM_MAX_MR_BYTES=549755813888)
+[2026-12-03 16:48:50.329] [243781] [umbp] [info] [PageBackend] Init: buffer 1 (899502047232 bytes of 2097152-byte pages) registered as 2 regions of at most 549755813888 bytes (UMBP_DRAM_MAX_MR_BYTES=549755813888)
+[2026-12-03 16:48:50.330] [243781] [umbp] [info] [PageBackend] Init tier=2 source=HostPageMemorySource loc=1 device=-1 buffers=4 total_bytes=1799001997312
+[2026-12-03 16:48:50.331] [243781] [umbp] [info] [PeerPool] local eviction ON backend=dram tier=DRAM high=0.99 low=0.97
+[2026-12-03 16:48:50.364] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 1024 MiB in 0.0 s as 2 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:50.402] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 1024 MiB in 0.0 s as 2 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:50.443] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 1024 MiB in 0.0 s as 2 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 1024 MiB in 0.0 s as 2 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [PoolClient] ranged get scratch on NUMA node 0: 1073741824B in 268435456B shards
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [PoolClient] ranged get scratch on NUMA node 1: 1073741824B in 268435456B shards
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [PoolClient] ranged put scratch on NUMA node 0: 1073741824B in 268435456B shards
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [PoolClient] ranged put scratch on NUMA node 1: 1073741824B in 268435456B shards
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [PoolClient] routing: local_first=true cache_remote_fetches=false ranged_locality_prefetch=false ranged_whole_object_cache=false remote_single_flight=true (wait 30000 ms)
+[2026-12-03 16:48:50.473] [243781] [umbp] [info] [PoolClient] periodic activity summary every 60000ms
+[2026-12-03 16:48:50.474] [243781] [umbp] [info] [PeerService] Listening on 0.0.0.0:25200
+[2026-12-03 16:48:50.475] [243781] [umbp] [info] [Client] Registered with master (heartbeat=5000ms)
+[2026-12-03 16:48:50.476] [243781] [umbp] [info] [Client] Metrics reporting thread started (interval=1000ms)
+[2026-12-03 16:48:50.476] [243781] [umbp] [info] [PoolClient] eviction mode: local
+[2026-12-03 16:48:50.476] [243781] [umbp] [info] [Client] Heartbeat thread started (interval=5000ms)
+[2026-12-03 16:48:50.476] [243781] [umbp] [info] [PoolClient] Initialized node_id='mia1-p01-g19'
+[2026-12-03 16:48:50.476] [243781] [umbp] [info] [DistributedClient] initialized — node_id=mia1-p01-g19 node_address=10.24.112.110 master=10.24.112.109:25190 medium=[DRAM pool=1715660MB hugepages=false hugepage_size=2MB numa_nodes=0,1] page_size=2048KB staging_buffer=64MB peer_port=25200 cache_remote=false io_engine=10.24.112.110:25300 tags=[]
+[2026-12-03 16:48:50.477] [243781] [umbp] [info] [StandaloneServer] listening grpc=unix:///logs/umbp/pool.sock fd_socket=/logs/umbp/pool.sock.fd.sock
+[2026-12-03 16:48:50.477] [243781] [umbp] [info] [StandaloneServer] data plane: concurrent reads and writes, unlocked lookups (medium=DRAM)
+[2026-12-03 16:48:50.477] [243781] [umbp] [info] [StandaloneServer] running on unix:///logs/umbp/pool.sock backend=configured
+[2026-12-03 16:48:57.184] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 333544 MiB in 6.9 s as 327 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:57.193] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 333542 MiB in 6.9 s as 326 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:58.322] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 524288 MiB in 8.0 s as 513 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:48:58.323] [243781] [umbp] [info] [DRAMTier] host memory registered for GPU access: 524288 MiB in 8.0 s as 513 pieces of up to 1024 MiB (8/8 devices gatherable)
+[2026-12-03 16:49:50.473] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:50:50.473] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:51:50.474] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:52:50.474] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:53:50.474] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:54:50.474] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:55:50.474] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:56:50.474] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:57:50.475] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:58:33.749] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-0b88f67a9fbd71fcc88e8180770f95d2 worker_base=0x6fd04be00000 size=77192MB device=4
+[2026-12-03 16:58:33.907] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-e43fcd2113b44ea3a3837dcbb7376b08 worker_base=0x7910f7600000 size=77192MB device=0
+[2026-12-03 16:58:33.983] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-118077f8cf0bc87cfde448c78a7f5ac1 worker_base=0x737b0c200000 size=77192MB device=5
+[2026-12-03 16:58:34.105] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-19647a6aa1730545f033ca75730ead69 worker_base=0x75acef600000 size=77192MB device=7
+[2026-12-03 16:58:34.106] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-44acc9f1dbd4ebd4593716ec95a25783 worker_base=0x77eba6600000 size=77192MB device=2
+[2026-12-03 16:58:34.108] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-65dfa69f190b584a7484d1b855a6ce2e worker_base=0x7f44faa00000 size=77192MB device=6
+[2026-12-03 16:58:34.117] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-e890600bdd0fd7dc57b4f36b9fd784a0 worker_base=0x7261b2e00000 size=77192MB device=3
+[2026-12-03 16:58:34.133] [243781] [umbp] [info] [StandaloneServer] registered GPU dma-buf client_id=umbp-596b19deda6a4c027d6960cbdb9c24c7 worker_base=0x75e226e00000 size=77192MB device=1
+[2026-12-03 16:58:50.475] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 16:59:50.475] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 17:00:50.475] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 17:01:50.475] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 17:02:50.475] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, tiers empty
+[2026-12-03 17:03:42.285] [243781] [application] [info] UDP sport[0] = 49153
+[2026-12-03 17:03:42.285] [243781] [application] [info] UDP sport[1] = 49154
+[2026-12-03 17:03:42.285] [243781] [application] [info] UDP sport[2] = 49155
+[2026-12-03 17:03:42.285] [243781] [application] [info] UDP sport[3] = 49156
+[2026-12-03 17:03:42.393] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:42.395] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:42.452] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:42.454] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:42.513] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:42.516] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:42.573] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:42.575] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:43.565] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:43.568] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:43.606] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:43.608] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:43.646] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:43.649] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:43.688] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:43.690] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:44.610] [243781] [io] [info] Register remote engine mia1-p01-g37 node_id 5c5a1708-4861-4411-8f30-cfebc1ab7a55 hostname mia1-p01-g37
+[2026-12-03 17:03:44.610] [243781] [io] [info] Register remote engine mia1-p01-g18 node_id cad944fb-903d-4e1f-a1c8-b55a4f36b212 hostname mia1-p01-g18
+[2026-12-03 17:03:44.643] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:44.645] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:44.649] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:44.685] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:44.687] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:44.691] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:44.724] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:44.726] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:44.731] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:44.765] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:44.767] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:44.771] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:45.547] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:45.549] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:45.553] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:45.588] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:45.590] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:45.594] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:45.627] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:45.629] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:45.633] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:45.668] [243781] [application] [info] ibverbs attr.ah_attr.sl:0 attr.ah_attr.grh.traffic_class:104
+[2026-12-03 17:03:45.670] [243781] [application] [info] ibverbs attr.timeout:14 attr.retry_cnt:7 attr.rnr_retry:7 attr.max_rd_atomic:1
+[2026-12-03 17:03:45.674] [243781] [io] [info] Built RdmaConn for engine mia1-p01-g37 with topo local(-1,1) remote(-1,1)
+[2026-12-03 17:03:50.475] [243781] [umbp] [info] [UMBP] 60.0s: offload 1.26 GiB/82 keys (21.5 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:03:50.475] [243781] [umbp] [info] [UMBP]   DRAM resident 1.35 GiB/1.64 TiB (0%) 82 keys
+[2026-12-03 17:04:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 12.58 GiB/783 keys (214.7 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:04:50.476] [243781] [umbp] [info] [UMBP]   DRAM resident 14.80 GiB/1.64 TiB (1%) 865 keys
+[2026-12-03 17:05:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 10.03 GiB/614 keys (171.2 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:05:50.476] [243781] [umbp] [info] [UMBP]   DRAM resident 25.51 GiB/1.64 TiB (2%) 1479 keys
+[2026-12-03 17:06:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 9.25 GiB/544 keys (157.8 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:06:50.476] [243781] [umbp] [info] [UMBP]   DRAM resident 35.36 GiB/1.64 TiB (2%) 2023 keys
+[2026-12-03 17:07:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 8.45 GiB/490 keys (144.2 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:07:50.476] [243781] [umbp] [info] [UMBP]   DRAM resident 44.35 GiB/1.64 TiB (3%) 2513 keys
+[2026-12-03 17:08:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 9.17 GiB/529 keys (156.5 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:08:50.476] [243781] [umbp] [info] [UMBP]   DRAM resident 54.10 GiB/1.64 TiB (3%) 3042 keys
+[2026-12-03 17:09:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 7.44 GiB/424 keys (126.9 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:09:50.476] [243781] [umbp] [info] [UMBP]   DRAM resident 62.01 GiB/1.64 TiB (4%) 3466 keys
+[2026-12-03 17:10:50.476] [243781] [umbp] [info] [UMBP] 60.0s: offload 8.27 GiB/472 keys (141.2 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:10:50.477] [243781] [umbp] [info] [UMBP]   DRAM resident 70.80 GiB/1.64 TiB (4%) 3938 keys
+[2026-12-03 17:11:50.477] [243781] [umbp] [info] [UMBP] 60.0s: offload 7.36 GiB/431 keys (125.6 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:11:50.477] [243781] [umbp] [info] [UMBP]   DRAM resident 78.64 GiB/1.64 TiB (5%) 4369 keys
+[2026-12-03 17:12:50.477] [243781] [umbp] [info] [UMBP] 60.0s: idle — no offload/load/evict, resident 78.64 GiB (5% of 1.64 TiB) in 4369 keys
+[2026-12-03 17:13:50.477] [243781] [umbp] [info] [UMBP] 60.0s: offload 879.38 MiB/50 keys (14.7 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:13:50.477] [243781] [umbp] [info] [UMBP]   DRAM resident 79.56 GiB/1.64 TiB (5%) 4419 keys
+[2026-12-03 17:14:50.477] [243781] [umbp] [info] [UMBP] 60.0s: offload 10.67 GiB/696 keys (182.1 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:14:50.477] [243781] [umbp] [info] [UMBP]   DRAM resident 91.01 GiB/1.64 TiB (5%) 5115 keys
+[2026-12-03 17:15:50.477] [243781] [umbp] [info] [UMBP] 60.0s: offload 22.87 GiB/1607 keys (390.3 MiB/s) · load 25.16 GiB/1417 keys (429.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:15:50.477] [243781] [umbp] [info] [UMBP]   DRAM resident 115.70 GiB/1.64 TiB (7%) 6722 keys
+[2026-12-03 17:16:50.477] [243781] [umbp] [info] [UMBP] 60.0s: offload 16.61 GiB/1165 keys (283.6 MiB/s) · load 20.09 GiB/1165 keys (342.9 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:16:50.477] [243781] [umbp] [info] [UMBP]   DRAM resident 133.61 GiB/1.64 TiB (8%) 7887 keys
+[2026-12-03 17:17:50.477] [243781] [umbp] [info] [UMBP] 60.0s: offload 28.16 GiB/1997 keys (480.6 MiB/s) · load 34.99 GiB/1994 keys (597.2 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:17:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 164.02 GiB/1.64 TiB (10%) 9884 keys
+[2026-12-03 17:18:50.478] [243781] [umbp] [info] [UMBP] 60.0s: offload 34.24 GiB/2445 keys (584.4 MiB/s) · load 30.61 GiB/1750 keys (522.4 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:18:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 201.00 GiB/1.64 TiB (12%) 12329 keys
+[2026-12-03 17:19:50.478] [243781] [umbp] [info] [UMBP] 60.0s: offload 21.69 GiB/1577 keys (370.1 MiB/s) · load 5.96 GiB/337 keys (101.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:19:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 224.45 GiB/1.64 TiB (13%) 13906 keys
+[2026-12-03 17:20:50.478] [243781] [umbp] [info] [UMBP] 60.0s: offload 22.99 GiB/1657 keys (392.4 MiB/s) · load 3.72 GiB/232 keys (63.5 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:20:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 249.29 GiB/1.64 TiB (15%) 15563 keys
+[2026-12-03 17:21:50.478] [243781] [umbp] [info] [UMBP] 60.0s: offload 24.97 GiB/1853 keys (426.1 MiB/s) · load 959.28 MiB/56 keys (16.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:21:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 276.33 GiB/1.64 TiB (16%) 17416 keys
+[2026-12-03 17:22:50.478] [243781] [umbp] [info] [UMBP] 60.0s: offload 19.56 GiB/1440 keys (333.8 MiB/s) · load 4.40 GiB/273 keys (75.1 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:22:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 297.50 GiB/1.64 TiB (18%) 18856 keys
+[2026-12-03 17:23:50.478] [243781] [umbp] [info] [UMBP] 60.0s: offload 11.68 GiB/871 keys (199.3 MiB/s) · load 2.61 GiB/146 keys (44.6 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:23:50.478] [243781] [umbp] [info] [UMBP]   DRAM resident 310.15 GiB/1.64 TiB (19%) 19727 keys
+[2026-12-03 17:24:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 9.92 GiB/723 keys (169.3 MiB/s) · load 0 B/0 keys · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:24:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 320.88 GiB/1.64 TiB (19%) 20450 keys
+[2026-12-03 17:25:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 41.31 GiB/2995 keys (705.1 MiB/s) · load 54.79 GiB/3145 keys (935.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:25:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 365.57 GiB/1.64 TiB (22%) 23445 keys
+[2026-12-03 17:26:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 39.35 GiB/2812 keys (671.7 MiB/s) · load 17.21 GiB/982 keys (293.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:26:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 408.08 GiB/1.64 TiB (24%) 26257 keys
+[2026-12-03 17:27:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 45.17 GiB/3239 keys (770.8 MiB/s) · load 17.65 GiB/1019 keys (301.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:27:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 456.89 GiB/1.64 TiB (27%) 29496 keys
+[2026-12-03 17:28:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 41.12 GiB/2979 keys (701.8 MiB/s) · load 18.91 GiB/1086 keys (322.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:28:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 501.37 GiB/1.64 TiB (30%) 32475 keys
+[2026-12-03 17:29:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 34.99 GiB/2490 keys (597.1 MiB/s) · load 13.85 GiB/779 keys (236.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:29:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 539.18 GiB/1.64 TiB (32%) 34965 keys
+[2026-12-03 17:30:50.479] [243781] [umbp] [info] [UMBP] 60.0s: offload 24.98 GiB/1780 keys (426.4 MiB/s) · load 9.27 GiB/535 keys (158.2 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:30:50.479] [243781] [umbp] [info] [UMBP]   DRAM resident 566.18 GiB/1.64 TiB (34%) 36745 keys
+[2026-12-03 17:31:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 28.07 GiB/1985 keys (479.0 MiB/s) · load 8.34 GiB/502 keys (142.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:31:50.480] [243781] [umbp] [info] [UMBP]   DRAM resident 596.49 GiB/1.64 TiB (36%) 38730 keys
+[2026-12-03 17:32:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 31.99 GiB/2347 keys (546.0 MiB/s) · load 6.70 GiB/390 keys (114.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:32:50.480] [243781] [umbp] [info] [UMBP]   DRAM resident 631.11 GiB/1.64 TiB (38%) 41077 keys
+[2026-12-03 17:33:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 26.37 GiB/1957 keys (450.0 MiB/s) · load 13.99 GiB/811 keys (238.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:33:50.480] [243781] [umbp] [info] [UMBP]   DRAM resident 659.66 GiB/1.64 TiB (39%) 43034 keys
+[2026-12-03 17:34:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 24.07 GiB/1786 keys (410.9 MiB/s) · load 15.36 GiB/878 keys (262.1 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:34:50.480] [243781] [umbp] [info] [UMBP]   DRAM resident 685.73 GiB/1.64 TiB (41%) 44820 keys
+[2026-12-03 17:35:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 26.42 GiB/1971 keys (450.9 MiB/s) · load 12.47 GiB/716 keys (212.8 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:35:50.480] [243781] [umbp] [info] [UMBP]   DRAM resident 714.36 GiB/1.64 TiB (43%) 46791 keys
+[2026-12-03 17:36:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 29.15 GiB/2174 keys (497.5 MiB/s) · load 13.48 GiB/783 keys (230.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:36:50.480] [243781] [umbp] [info] [UMBP]   DRAM resident 745.93 GiB/1.64 TiB (45%) 48965 keys
+[2026-12-03 17:37:50.480] [243781] [umbp] [info] [UMBP] 60.0s: offload 27.57 GiB/2010 keys (470.6 MiB/s) · load 9.20 GiB/530 keys (157.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:37:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 775.75 GiB/1.64 TiB (46%) 50975 keys
+[2026-12-03 17:38:50.481] [243781] [umbp] [info] [UMBP] 60.0s: offload 29.72 GiB/2186 keys (507.2 MiB/s) · load 11.42 GiB/670 keys (194.9 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:38:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 807.91 GiB/1.64 TiB (48%) 53161 keys
+[2026-12-03 17:39:50.481] [243781] [umbp] [info] [UMBP] 60.0s: offload 25.78 GiB/1894 keys (440.0 MiB/s) · load 14.81 GiB/866 keys (252.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:39:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 835.81 GiB/1.64 TiB (50%) 55055 keys
+[2026-12-03 17:40:50.481] [243781] [umbp] [info] [UMBP] 60.0s: offload 30.70 GiB/2214 keys (523.9 MiB/s) · load 7.03 GiB/416 keys (120.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:40:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 868.99 GiB/1.64 TiB (52%) 57269 keys
+[2026-12-03 17:41:50.481] [243781] [umbp] [info] [UMBP] 60.0s: offload 39.29 GiB/2825 keys (670.5 MiB/s) · load 13.48 GiB/759 keys (230.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:41:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 911.46 GiB/1.64 TiB (54%) 60094 keys
+[2026-12-03 17:42:50.481] [243781] [umbp] [info] [UMBP] 60.0s: offload 32.51 GiB/2402 keys (554.8 MiB/s) · load 4.29 GiB/254 keys (73.1 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:42:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 946.64 GiB/1.64 TiB (57%) 62496 keys
+[2026-12-03 17:43:50.481] [243781] [umbp] [info] [UMBP] 60.0s: offload 31.85 GiB/2288 keys (543.5 MiB/s) · load 18.39 GiB/1063 keys (313.8 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:43:50.481] [243781] [umbp] [info] [UMBP]   DRAM resident 981.06 GiB/1.64 TiB (59%) 64784 keys
+[2026-12-03 17:44:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 29.91 GiB/2167 keys (510.4 MiB/s) · load 12.89 GiB/751 keys (220.1 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:44:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1013.40 GiB/1.64 TiB (60%) 66951 keys
+[2026-12-03 17:45:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 23.81 GiB/1763 keys (406.3 MiB/s) · load 13.63 GiB/772 keys (232.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:45:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1.01 TiB/1.64 TiB (62%) 68714 keys
+[2026-12-03 17:46:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 24.13 GiB/1774 keys (411.8 MiB/s) · load 11.60 GiB/671 keys (198.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:46:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1.04 TiB/1.64 TiB (64%) 70488 keys
+[2026-12-03 17:47:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 15.34 GiB/1125 keys (261.8 MiB/s) · load 7.25 GiB/431 keys (123.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:47:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1.06 TiB/1.64 TiB (65%) 71613 keys
+[2026-12-03 17:48:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 26.71 GiB/1997 keys (455.8 MiB/s) · load 14.05 GiB/824 keys (239.8 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:48:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1.08 TiB/1.64 TiB (66%) 73610 keys
+[2026-12-03 17:49:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 26.69 GiB/2014 keys (455.4 MiB/s) · load 5.18 GiB/317 keys (88.4 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:49:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1.11 TiB/1.64 TiB (68%) 75624 keys
+[2026-12-03 17:50:50.482] [243781] [umbp] [info] [UMBP] 60.0s: offload 38.72 GiB/2774 keys (660.9 MiB/s) · load 9.73 GiB/573 keys (166.1 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:50:50.482] [243781] [umbp] [info] [UMBP]   DRAM resident 1.15 TiB/1.64 TiB (71%) 78398 keys
+[2026-12-03 17:51:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 36.13 GiB/2597 keys (616.6 MiB/s) · load 20.02 GiB/1143 keys (341.6 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:51:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.19 TiB/1.64 TiB (73%) 80995 keys
+[2026-12-03 17:52:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 35.16 GiB/2599 keys (600.1 MiB/s) · load 10.62 GiB/622 keys (181.2 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:52:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.23 TiB/1.64 TiB (75%) 83594 keys
+[2026-12-03 17:53:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 34.72 GiB/2525 keys (592.5 MiB/s) · load 27.17 GiB/1551 keys (463.8 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:53:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.27 TiB/1.64 TiB (77%) 86119 keys
+[2026-12-03 17:54:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 31.66 GiB/2327 keys (540.3 MiB/s) · load 17.07 GiB/987 keys (291.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:54:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.30 TiB/1.64 TiB (79%) 88446 keys
+[2026-12-03 17:55:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 36.25 GiB/2626 keys (618.7 MiB/s) · load 15.51 GiB/913 keys (264.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:55:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.34 TiB/1.64 TiB (82%) 91072 keys
+[2026-12-03 17:56:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 34.06 GiB/2574 keys (581.3 MiB/s) · load 13.22 GiB/778 keys (225.6 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:56:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.37 TiB/1.64 TiB (84%) 93646 keys
+[2026-12-03 17:57:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 36.18 GiB/2609 keys (617.5 MiB/s) · load 17.13 GiB/991 keys (292.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:57:50.483] [243781] [umbp] [info] [UMBP]   DRAM resident 1.41 TiB/1.64 TiB (86%) 96255 keys
+[2026-12-03 17:58:50.483] [243781] [umbp] [info] [UMBP] 60.0s: offload 37.57 GiB/2667 keys (641.3 MiB/s) · load 26.00 GiB/1505 keys (443.8 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:58:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.45 TiB/1.64 TiB (89%) 98922 keys
+[2026-12-03 17:59:50.484] [243781] [umbp] [info] [UMBP] 60.0s: offload 31.99 GiB/2315 keys (546.0 MiB/s) · load 6.31 GiB/364 keys (107.7 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 17:59:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.49 TiB/1.64 TiB (91%) 101237 keys
+[2026-12-03 18:00:50.484] [243781] [umbp] [info] [UMBP] 60.0s: offload 31.49 GiB/2240 keys (537.4 MiB/s) · load 11.84 GiB/693 keys (202.1 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 18:00:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.52 TiB/1.64 TiB (93%) 103477 keys
+[2026-12-03 18:01:50.484] [243781] [umbp] [info] [UMBP] 60.0s: offload 27.31 GiB/1964 keys (466.1 MiB/s) · load 15.20 GiB/894 keys (259.5 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 18:01:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.55 TiB/1.64 TiB (95%) 105441 keys
+[2026-12-03 18:02:50.484] [243781] [umbp] [info] [UMBP] 60.0s: offload 23.33 GiB/1707 keys (398.1 MiB/s) · load 14.65 GiB/847 keys (250.0 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 18:02:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.57 TiB/1.64 TiB (96%) 107148 keys
+[2026-12-03 18:03:50.484] [243781] [umbp] [info] [UMBP] 60.0s: offload 25.46 GiB/1825 keys (434.5 MiB/s) · load 12.97 GiB/792 keys (221.4 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 18:03:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.60 TiB/1.64 TiB (98%) 108973 keys
+[2026-12-03 18:04:50.484] [243781] [umbp] [info] [UMBP] 60.0s: offload 31.76 GiB/2278 keys (542.1 MiB/s) · load 20.53 GiB/1189 keys (350.3 MiB/s) · evict 31.03 GiB/2240 keys (529.6 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:04:50.484] [243781] [umbp] [info] [UMBP]   DRAM resident 1.60 TiB/1.64 TiB (98%) 109011 keys
+[2026-12-03 18:05:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 23.99 GiB/1795 keys (409.4 MiB/s) · load 13.64 GiB/790 keys (232.8 MiB/s) · evict 31.06 GiB/2193 keys (530.2 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:05:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108613 keys
+[2026-12-03 18:06:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 26.81 GiB/1967 keys (457.6 MiB/s) · load 12.74 GiB/753 keys (217.5 MiB/s) · evict 31.20 GiB/2100 keys (532.5 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:06:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108480 keys
+[2026-12-03 18:07:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 35.22 GiB/2593 keys (601.0 MiB/s) · load 13.29 GiB/758 keys (226.8 MiB/s) · evict 30.99 GiB/2299 keys (528.9 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:07:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108774 keys
+[2026-12-03 18:08:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 45.46 GiB/3262 keys (775.9 MiB/s) · load 27.61 GiB/1595 keys (471.1 MiB/s) · evict 31.01 GiB/2249 keys (529.3 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:08:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.61 TiB/1.64 TiB (98%) 109787 keys
+[2026-12-03 18:09:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 42.26 GiB/3084 keys (721.3 MiB/s) · load 20.46 GiB/1179 keys (349.2 MiB/s) · evict 30.96 GiB/2296 keys (528.4 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:09:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.62 TiB/1.64 TiB (99%) 110575 keys
+[2026-12-03 18:10:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 39.17 GiB/2771 keys (668.5 MiB/s) · load 11.69 GiB/670 keys (199.5 MiB/s) · evict 62.11 GiB/4499 keys (1059.9 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:10:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.60 TiB/1.64 TiB (98%) 108847 keys
+[2026-12-03 18:11:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 45.21 GiB/3202 keys (771.7 MiB/s) · load 17.94 GiB/1069 keys (306.1 MiB/s) · evict 31.01 GiB/2236 keys (529.2 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:11:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.61 TiB/1.64 TiB (98%) 109813 keys
+[2026-12-03 18:12:50.485] [243781] [umbp] [info] [UMBP] 60.0s: offload 40.33 GiB/2910 keys (688.3 MiB/s) · load 26.16 GiB/1501 keys (446.5 MiB/s) · evict 62.03 GiB/4480 keys (1058.7 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:12:50.485] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108243 keys
+[2026-12-03 18:13:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 37.08 GiB/2607 keys (632.9 MiB/s) · load 14.71 GiB/862 keys (251.0 MiB/s) · evict 30.99 GiB/2246 keys (528.9 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:13:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108604 keys
+[2026-12-03 18:14:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 43.39 GiB/3063 keys (740.6 MiB/s) · load 33.73 GiB/1938 keys (575.6 MiB/s) · evict 30.97 GiB/2263 keys (528.6 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:14:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.61 TiB/1.64 TiB (98%) 109404 keys
+[2026-12-03 18:15:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 36.91 GiB/2673 keys (629.9 MiB/s) · load 21.85 GiB/1286 keys (372.8 MiB/s) · evict 31.22 GiB/2196 keys (532.9 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:15:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.61 TiB/1.64 TiB (99%) 109881 keys
+[2026-12-03 18:16:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 38.85 GiB/2798 keys (663.1 MiB/s) · load 24.35 GiB/1401 keys (415.5 MiB/s) · evict 62.08 GiB/4393 keys (1059.5 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:16:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108286 keys
+[2026-12-03 18:17:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 33.88 GiB/2354 keys (578.2 MiB/s) · load 30.95 GiB/1787 keys (528.2 MiB/s) · evict 31.24 GiB/2335 keys (533.2 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:17:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.59 TiB/1.64 TiB (97%) 108305 keys
+[2026-12-03 18:18:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 35.13 GiB/2547 keys (599.6 MiB/s) · load 24.86 GiB/1465 keys (424.3 MiB/s) · evict 30.93 GiB/2316 keys (527.9 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:18:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.60 TiB/1.64 TiB (98%) 108536 keys
+[2026-12-03 18:19:50.486] [243781] [umbp] [info] [UMBP] 60.0s: offload 32.52 GiB/2312 keys (555.0 MiB/s) · load 13.08 GiB/761 keys (223.2 MiB/s) · evict 31.01 GiB/2277 keys (529.2 MiB/s) · promote 0 B · demote 0 B
+[2026-12-03 18:19:50.486] [243781] [umbp] [info] [UMBP]   DRAM resident 1.60 TiB/1.64 TiB (98%) 108571 keys
+[2026-12-03 18:20:50.487] [243781] [umbp] [info] [UMBP] 60.0s: offload 396.21 MiB/21 keys (6.6 MiB/s) · load 4.00 GiB/224 keys (68.3 MiB/s) · evict 0 B/0 keys · promote 0 B · demote 0 B
+[2026-12-03 18:20:50.487] [243781] [umbp] [info] [UMBP]   DRAM resident 1.60 TiB/1.64 TiB (98%) 108592 keys
+[2026-12-03 18:21:32.591] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-596b19deda6a4c027d6960cbdb9c24c7 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.593] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-e890600bdd0fd7dc57b4f36b9fd784a0 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.594] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-65dfa69f190b584a7484d1b855a6ce2e regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.596] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-0b88f67a9fbd71fcc88e8180770f95d2 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.597] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-118077f8cf0bc87cfde448c78a7f5ac1 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.598] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-44acc9f1dbd4ebd4593716ec95a25783 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.599] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-19647a6aa1730545f033ca75730ead69 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03 18:21:32.600] [243781] [umbp] [info] [StandaloneServer] unmapped client_id=umbp-e43fcd2113b44ea3a3837dcbb7376b08 regions=1 ipc_allocations_released=0 ipc_allocations_remaining=0
+[2026-12-03T18:21:48.689] error: *** STEP 55945.11 ON mia1-p01-g19 CANCELLED AT 2026-12-03T18:21:48 DUE to SIGNAL Terminated ***
+[2026-12-03 18:21:48.689] [243781] [umbp] [info] [StandaloneServer] caught signal 15, shutting down
+[2026-12-03 18:21:48.692] [243781] [umbp] [info] [Client] Heartbeat thread stopped
+[2026-12-03 18:21:48.693] [243781] [umbp] [info] [Client] Metrics reporting thread stopped
+[2026-12-03 18:21:48.929] [243781] [umbp] [info] [UMBP] 58.4s: idle — no offload/load/evict, resident 1.60 TiB (98% of 1.64 TiB) in 108592 keys
+[2026-12-03 18:21:48.929] [243781] [umbp] [info] [PeerService] Shutting down
+[2026-12-03 18:21:55.096] [243781] [umbp] [info] [DistributedClient] closed
+[2026-12-03 18:21:55.097] [243781] [umbp] [info] [StandaloneServer] exited cleanly

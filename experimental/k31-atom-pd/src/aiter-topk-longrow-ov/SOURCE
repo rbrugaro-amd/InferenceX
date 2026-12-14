@@ -1,0 +1,15 @@
+aiter overlay for the Kimi-K3.1 TP8/DCP8 decode: long-row split decode top-k (notes/TP8_DCP8_DECODE_LONGROW_TOPK_2026-12-11.md).
+
+Image aiter: b1bf2baa8 (rocm/atom-dev:nightly_202612041506, image profile nightly1204; aiter at /app/aiter-test).
+Branch: infx/aiter-topk-longrow in the workspace aiter clone (worktree src/aiter-topk-longrow, sparse: top-k files),
+three commits over b1bf2baa8:
+  363f2494f  [FlyDSL] decode top-k: long-row split kernel for mostly-short planes (backend single_split; no gate uses it)
+  043645ab5  [FlyDSL] decode top-k gate: AITER_TOPK_DECODE_LONG_ROW_SPLIT (off by default)
+  8cf76c697  test: the reference ranks by the kernels' order key (-0.0 below +0.0)
+Files: 4 aiter/ files (BASE_MD5 = image copies), op_tests/test_topk_per_row_long_row_split.py (not mounted).
+Built with driver/make_aiter_overlay.sh. No csrc change, no JIT module rebuild.
+
+Use: mount on the DECODE nodes (NIGHTLY_AITER="... , decode <this dir>"), set AITER_TOPK_DECODE_LONG_ROW_SPLIT=1 in the
+decode env. Unset, every call runs the image's kernel (the gate answers as before). Mounting it touches no other aiter
+op; files do not overlap src/aiter-qr-rs-ag (prefill).
+Check on a node: bash driver/check_overlay_base.sh infx-k31-atom-nightly:20261204 src/aiter-topk-longrow-ov

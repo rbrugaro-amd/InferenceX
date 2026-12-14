@@ -1,0 +1,9 @@
+steps 2
+0 span 394.52 busy 392.61 idle 1.92 cpu 236.25 period 404.56 k 4477
+1 span 439.19 busy 435.39 idle 3.8 cpu 372.09 period None k 5550
+comm split:
+  ['Comm: all-reduce (TP)', 'aiter::qr_all_reduce', 'void aiter::allreduce_prototype_twoshot<aiter::AllReduceTwos', 132.7]
+  ['Comm: all-gather (DCP)', 'nccl:_all_gather_base', 'ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<4096ul>)', 16.14]
+  ['Comm: all-gather (DCP)', '?', 'void aiter::allgather_vec<half, 8>(aiter::RankData*, aiter::', 12.31]
+  ['Comm: all-gather (DCP)', '?', 'void aiter::allgather_lastdim<std::bfloat16_t, 8>(aiter::Ran', 0.03]
+  ['Comm: all-reduce (TP)', 'nccl:broadcast', 'ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<4096ul>)', 0.01]

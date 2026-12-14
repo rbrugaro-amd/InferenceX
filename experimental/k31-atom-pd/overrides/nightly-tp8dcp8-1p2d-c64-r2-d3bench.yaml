@@ -1,0 +1,38 @@
+# D3 bench variant of nightly-tp8dcp8-1p2d-c64-r2.yaml: decode max-num-batched-tokens 8192 so a standalone decode can prefill 100K contexts
+# quickly for the mono on/off step A/B (both arms identical apart from the mono flag). Not for P/D runs.
+# R2: 1P TP8/DCP8 + 2D TP8/DCP8 (vLLM layout), C=64. notes/TP8_DCP8_KERNEL_WORK_PLAN_2026-12-10.md section 3.
+# Prefill tree src/atom-k31-tp8-prefill-r2 (2316b3a7a + #4335 + #4258 + #4061 [+ #4324] + stream priority [+ supersede]);
+# decode tree src/atom-k31-tp8-decode-r2 (mono 7f5d7675e + #3622 + #3628 + #4226).
+# Trees and TP8 GEMM tables come from the launcher: R2=1 driver/launch_tp8dcp8.sh (PREFILL_ATOM_SRC, DECODE_ATOM_SRC,
+# TP8_GEMM=1). As built (2026-12-10): #4324 not taken; #4323 (pinned-upload numpy fill) taken; supersede ported but off
+# here (OFFLOAD_STATE_SUPERSEDE null; -r2-supersede.yaml turns it on).
+name_suffix: -nightly-tp8dcp8-1p2d-c64-r2-d3bench
+conc: 64
+duration: 3600
+roles:
+  prefill:
+    env:
+      ATOM_PD_PREBUILD_RAILS: null
+      ATOM_OFFLOAD_POOL_SCALE: null          # PP-stage split, no effect at TP8
+      OFFLOAD_SKIP_DRAFT_PAGES: null
+      ATOM_K3_STATE_SEGMENTS: null
+      LMCACHE_NUMA_MODE: null
+      HSA_USERPTR_FOR_PAGED_MEM: "0"         # GTT host tier (held the full hour in 0146Z)
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "72"       # was 96; 8 x (72 + 48) = 960 GB on NUMA 0
+      OFFLOAD_STATE_CPU_SIZE: "48"           # was 16 (499 entries ~ 300 s); 48 -> ~1.5K entries
+      OFFLOAD_STATE_SUPERSEDE: null          # "1" only if the supersede port is in the prefill tree
+      ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120" # ROCm/ATOM#4335
+      ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "4096"
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      # ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD: "1000000"   # only if D2 passed (row-shard off, INT4 quick-reduce)
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 2
+    env:
+      ATOM_KV_HOST_TIER_BLOCKS: null
+      ATOM_K3_MONO_DCP_PD_DECODE: "1"        # only if D3 passed; else null and DECODE_ATOM_SRC unset
+    args:
+      gpu-memory-utilization: 0.90
+      max-num-batched-tokens: 8192

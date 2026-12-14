@@ -1,0 +1,816 @@
+[
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138323",
+    "pull_request_review_id": 5545873079,
+    "id": 4293138323,
+    "node_id": "PRRC_kwDOQQ5Hkc7_5BeT",
+    "diff_hunk": "@@ -4282,6 +4314,7 @@ def build_capture(*args, **kwargs):\n                         continue\n \n                     # Capture\n+                    self._pad_graph_queues()",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "original_commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "This is only reached on the manual FULL path. The PIECEWISE branch above `continue`s before it, and PIECEWISE is the default for every model except V4.1, so `auto` silently does nothing there. `warmup_draft_graphs` after the loop and `_capture_attn_ffn_graphs` are not padded either. Launching all captures from one High-priority stream (see the summary) would cover every path at once.",
+    "created_at": "2026-10-16T09:41:40Z",
+    "updated_at": "2026-10-16T09:41:40Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138323",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138323"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138323"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138323/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 4317,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 43,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138337",
+    "pull_request_review_id": 5545873079,
+    "id": 4293138337,
+    "node_id": "PRRC_kwDOQQ5Hkc7_5Beh",
+    "diff_hunk": "@@ -3984,6 +3984,38 @@ def _capture_attn_ffn_graphs(\n             fc.batch_descriptor = None\n             self._piecewise_captured_tokens.add(num_tokens_dp)\n \n+    def _pad_graph_queues(self):\n+        \"\"\"Hold ATOM_GRAPH_QUEUE_PAD idle HIP streams before a graph capture.\n+\n+        HIP gives each instantiated graph its own parallel stream and binds it\n+        to the least-used of GPU_MAX_HW_QUEUES hardware queues, rotating per\n+        graph. When that is the launch stream's queue the runtime still uses\n+        it, so the side branch (shared experts) runs in order behind the main\n+        branch. Taking GPU_MAX_HW_QUEUES - 1 queue slots before each capture\n+        keeps every graph's parallel stream off the launch queue. The streams\n+        must stay alive: releasing them shifts the rotation again.\n+        \"\"\"\n+        pad = envs.ATOM_GRAPH_QUEUE_PAD\n+        if pad == \"auto\":\n+            n = int(os.environ.get(\"GPU_MAX_HW_QUEUES\", \"4\")) - 1\n+        else:\n+            n = int(pad)\n+        if n <= 0:\n+            return\n+        if not hasattr(self, \"_graph_queue_pad_streams\"):\n+            self._graph_queue_pad_streams = []\n+            self._hip = ctypes.CDLL(\"libamdhip64.so\")\n+            self._hip.hipStreamCreateWithFlags.restype = ctypes.c_int\n+            self._hip.hipStreamCreateWithFlags.argtypes = [\n+                ctypes.POINTER(ctypes.c_void_p),\n+                ctypes.c_uint,\n+            ]\n+        for _ in range(n):\n+            s = ctypes.c_void_p()\n+            ret = self._hip.hipStreamCreateWithFlags(ctypes.byref(s), 1)",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "original_commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "Each (bs, max_q_len) capture creates `n` raw HIP streams that are never `hipStreamDestroy`ed. With 4 queues, ~67 capture sizes and 2 q buckets, that is ~400 streams per rank per capture, and a rollout sleep/wake re-capture adds the same again. On sleep the graphs' parallel streams are freed but the pads stay, so the queue counts no longer match what this relies on.",
+    "created_at": "2026-10-16T09:41:40Z",
+    "updated_at": "2026-10-16T09:41:40Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138337",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138337"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138337"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138337/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 4015,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 32,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138347",
+    "pull_request_review_id": 5545873079,
+    "id": 4293138347,
+    "node_id": "PRRC_kwDOQQ5Hkc7_5Ber",
+    "diff_hunk": "@@ -3984,6 +3984,38 @@ def _capture_attn_ffn_graphs(\n             fc.batch_descriptor = None\n             self._piecewise_captured_tokens.add(num_tokens_dp)\n \n+    def _pad_graph_queues(self):\n+        \"\"\"Hold ATOM_GRAPH_QUEUE_PAD idle HIP streams before a graph capture.\n+\n+        HIP gives each instantiated graph its own parallel stream and binds it\n+        to the least-used of GPU_MAX_HW_QUEUES hardware queues, rotating per\n+        graph. When that is the launch stream's queue the runtime still uses\n+        it, so the side branch (shared experts) runs in order behind the main\n+        branch. Taking GPU_MAX_HW_QUEUES - 1 queue slots before each capture\n+        keeps every graph's parallel stream off the launch queue. The streams\n+        must stay alive: releasing them shifts the rotation again.\n+        \"\"\"\n+        pad = envs.ATOM_GRAPH_QUEUE_PAD\n+        if pad == \"auto\":\n+            n = int(os.environ.get(\"GPU_MAX_HW_QUEUES\", \"4\")) - 1",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "original_commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "`GPU_MAX_HW_QUEUES` and the pad value are parsed with `int()` here, at capture time. An invalid value (`AUTO`, `true`, an empty string) raises only after weight loading, KV allocation and the first warmup forward. A negative value is silently treated as off. Parsing in `envs.py` (as `_finite_float_env` does) would fail at startup.",
+    "created_at": "2026-10-16T09:41:40Z",
+    "updated_at": "2026-10-16T09:41:40Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138347",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138347"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138347"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138347/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 4000,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 17,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138352",
+    "pull_request_review_id": 5545873079,
+    "id": 4293138352,
+    "node_id": "PRRC_kwDOQQ5Hkc7_5Bew",
+    "diff_hunk": "@@ -3984,6 +3984,38 @@ def _capture_attn_ffn_graphs(\n             fc.batch_descriptor = None\n             self._piecewise_captured_tokens.add(num_tokens_dp)\n \n+    def _pad_graph_queues(self):\n+        \"\"\"Hold ATOM_GRAPH_QUEUE_PAD idle HIP streams before a graph capture.\n+\n+        HIP gives each instantiated graph its own parallel stream and binds it\n+        to the least-used of GPU_MAX_HW_QUEUES hardware queues, rotating per\n+        graph. When that is the launch stream's queue the runtime still uses\n+        it, so the side branch (shared experts) runs in order behind the main\n+        branch. Taking GPU_MAX_HW_QUEUES - 1 queue slots before each capture\n+        keeps every graph's parallel stream off the launch queue. The streams\n+        must stay alive: releasing them shifts the rotation again.\n+        \"\"\"\n+        pad = envs.ATOM_GRAPH_QUEUE_PAD\n+        if pad == \"auto\":\n+            n = int(os.environ.get(\"GPU_MAX_HW_QUEUES\", \"4\")) - 1\n+        else:\n+            n = int(pad)\n+        if n <= 0:\n+            return\n+        if not hasattr(self, \"_graph_queue_pad_streams\"):",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "original_commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "`hasattr`-based lazy state means nothing owns the lifetime of these streams or of the library handle. This also repeats the `ctypes.CDLL('libamdhip64.so')` and argtypes setup from `_stream_with_cu_mask` in the same file. A module-level HIP helper, plus a list initialized in `__init__`, would give one place to create and destroy them.",
+    "created_at": "2026-10-16T09:41:40Z",
+    "updated_at": "2026-10-16T09:41:40Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138352",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138352"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138352"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138352/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 4005,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 22,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138365",
+    "pull_request_review_id": 5545873079,
+    "id": 4293138365,
+    "node_id": "PRRC_kwDOQQ5Hkc7_5Be9",
+    "diff_hunk": "@@ -819,6 +819,10 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:\n     \"ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD\": lambda: int(\n         os.getenv(\"ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD\", \"1024\")\n     ),\n+    # Idle HIP streams held before each decode-graph capture so the graph's\n+    # parallel stream never shares the launch stream's hardware queue. \"auto\"\n+    # means GPU_MAX_HW_QUEUES - 1; an integer sets the count; 0 disables.\n+    \"ATOM_GRAPH_QUEUE_PAD\": lambda: os.getenv(\"ATOM_GRAPH_QUEUE_PAD\", \"0\"),",
+    "path": "atom/utils/envs.py",
+    "commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "original_commit_id": "c9963a08412c1b9c40f072087c2fb25874121089",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "This returns the raw string, unlike the other integer variables in this file, which are parsed here. The two new tests only check that `os.getenv` is passed through, so the `auto` derivation and the invalid and `<= 0` cases are untested.",
+    "created_at": "2026-10-16T09:41:40Z",
+    "updated_at": "2026-10-16T09:41:40Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138365",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138365"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4293138365"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4293138365/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 825,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 7,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577010",
+    "pull_request_review_id": 5610569379,
+    "id": 4345577010,
+    "node_id": "PRRC_kwDOQQ5Hkc8AAAABAwQ-Mg",
+    "diff_hunk": "@@ -985,6 +986,36 @@ def _kv_budget_extra_reserve(self, total_bytes: int) -> int:\n         setups that share the GPU with another process.\"\"\"\n         return 0\n \n+    def _enter_compute_stream(self) -> torch.cuda.Stream | None:\n+        \"\"\"Make a High-priority stream this thread's current stream.\n+\n+        HIP pools hardware queues per priority and a graph's parallel streams\n+        are always Normal, so a Normal launch stream can share their queue and\n+        run the graph's side branch (the dual-stream shared experts) behind its\n+        main branch instead of beside it. Only the stream a graph is launched\n+        from matters, not the one it was captured on, so making this the runner\n+        thread's current stream covers FULL, PIECEWISE and draft graphs.\n+        \"\"\"\n+        if not envs.ATOM_HIGH_PRIORITY_COMPUTE_STREAM:\n+            return None\n+        if self.config.enable_tbo or self.config.enable_tbo_decode:\n+            # UBatchWrapper computes on this stream, and a builder's\n+            # tbo_comm_stream_priority (High on V4.1) puts comm ahead of the\n+            # other ubatch's compute. ROCm has a single level above Normal, so\n+            # a High compute stream would erase that ordering and share comm's\n+            # queue pool.\n+            logger.warning(\n+                \"ATOM_HIGH_PRIORITY_COMPUTE_STREAM is ignored with TBO enabled: \"\n+                \"the compute stream would match the TBO comm stream's priority.\"\n+            )\n+            return None\n+        _, high = torch.cuda.Stream.priority_range()\n+        stream = torch.cuda.Stream(self.device, priority=high)\n+        # Torch streams do not sync with the default stream; drain it first.\n+        torch.cuda.synchronize(self.device)\n+        torch.cuda.set_stream(stream)",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "41dcb8c553536267cea27f248d9094634aa26904",
+    "original_commit_id": "7bb3b6b4d264f83583d6d6d5351e5e59c7da6ad5",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "The docstring says this covers every graph launch, which holds for the runner thread. Any other thread that enqueues GPU work through `torch.cuda.current_stream()` and relied on sharing a stream with the forward loses that ordering silently once the flag is on; the Mooncake slot gather in the review body is one such case. Could the docstring (and the env-var doc) say that the switch is per thread, and could `self.compute_stream` be the thing background threads synchronize against, via an event recorded on it, rather than the default stream?",
+    "created_at": "2026-10-22T07:21:49Z",
+    "updated_at": "2026-10-22T07:21:49Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4345577010",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577010"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4345577010"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577010/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 1016,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 39,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577012",
+    "pull_request_review_id": 5610569379,
+    "id": 4345577012,
+    "node_id": "PRRC_kwDOQQ5Hkc8AAAABAwQ-NA",
+    "diff_hunk": "@@ -4938,7 +4969,11 @@ def create_decode_stream_pool(self) -> bool:\n                 mask = self._cu_mask_for_fraction(f, upper=True)\n                 self._decode_streams[f] = self._stream_with_cu_mask(mask)\n         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode\n-        self._decode_streams[None] = torch.cuda.Stream()\n+        self._decode_streams[None] = (",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "9ffd7cfa1a75a6931c464a46542b3c0f4406c585",
+    "original_commit_id": "7bb3b6b4d264f83583d6d6d5351e5e59c7da6ad5",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "Nit: this builds a second High stream next to `self.compute_stream`, without the explicit device `_enter_compute_stream` passes. Reusing `self.compute_stream` here (or one helper that builds the compute-priority stream for both places) keeps the two from drifting.",
+    "created_at": "2026-10-22T07:21:49Z",
+    "updated_at": "2026-10-22T07:21:49Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4345577012",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577012"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4345577012"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577012/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 4972,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 50,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577024",
+    "pull_request_review_id": 5610569379,
+    "id": 4345577024,
+    "node_id": "PRRC_kwDOQQ5Hkc8AAAABAwQ-QA",
+    "diff_hunk": "@@ -337,6 +338,31 @@ def test_mla_fp8_prefill_flag(monkeypatch):\n         assert getattr(_get_envs(), name) is expected\n \n \n+@pytest.mark.parametrize(",
+    "path": "tests/test_envs.py",
+    "commit_id": "f818c2a3fc07d516cb3ac662caa1df86e49a6d86",
+    "original_commit_id": "7bb3b6b4d264f83583d6d6d5351e5e59c7da6ad5",
+    "user": {
+      "login": "valarLip",
+      "id": 103567126,
+      "node_id": "U_kgDOBixPFg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/103567126?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valarLip",
+      "html_url": "https://github.com/valarLip",
+      "followers_url": "https://api.github.com/users/valarLip/followers",
+      "following_url": "https://api.github.com/users/valarLip/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valarLip/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valarLip/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valarLip/subscriptions",
+      "organizations_url": "https://api.github.com/users/valarLip/orgs",
+      "repos_url": "https://api.github.com/users/valarLip/repos",
+      "events_url": "https://api.github.com/users/valarLip/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valarLip/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "These cover the env parsing only. The three branches of `_enter_compute_stream` (flag off, ignored under `enable_tbo` / `enable_tbo_decode`, switched otherwise) can be tested without a GPU by mocking `torch.cuda`; the TBO guard in particular is what keeps V4.1's comm-ahead ordering, and is easy to lose in a later refactor.",
+    "created_at": "2026-10-22T07:21:49Z",
+    "updated_at": "2026-10-22T07:21:49Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4345577024",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577024"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4345577024"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4345577024/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": 449,
+    "original_line": 341,
+    "side": "RIGHT",
+    "author_association": "COLLABORATOR",
+    "original_position": 12,
+    "position": 12,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4425715106",
+    "pull_request_review_id": 5715070590,
+    "id": 4425715106,
+    "node_id": "PRRC_kwDOQQ5Hkc8AAAABB8sNog",
+    "diff_hunk": "@@ -3759,11 +3765,21 @@ def _execute_block_slot_transfer(\n         consumer_staging_addr = request_data.get(\"consumer_staging_addr\", 0)\n         if self._gather_slot is not None and consumer_staging_addr:\n             producer_pool_idx = self._staging_slots.acquire()\n-            self._gather_slot(src_slot, producer_pool_idx)\n+            # The forward may run on a different stream than this thread's\n+            # current one, so the gather waits on this request's prefill event\n+            # before reading what the prefill wrote.\n+            stream = self._send_worker_stream()\n+            if kv_cache_ready_event is None:",
+    "path": "atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py",
+    "commit_id": "f818c2a3fc07d516cb3ac662caa1df86e49a6d86",
+    "original_commit_id": "9ffd7cfa1a75a6931c464a46542b3c0f4406c585",
+    "user": {
+      "login": "valar-cop",
+      "id": 350155023,
+      "node_id": "U_kgDOFN7xDw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/350155023?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valar-cop",
+      "html_url": "https://github.com/valar-cop",
+      "followers_url": "https://api.github.com/users/valar-cop/followers",
+      "following_url": "https://api.github.com/users/valar-cop/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valar-cop/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valar-cop/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valar-cop/subscriptions",
+      "organizations_url": "https://api.github.com/users/valar-cop/orgs",
+      "repos_url": "https://api.github.com/users/valar-cop/repos",
+      "events_url": "https://api.github.com/users/valar-cop/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valar-cop/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "chunked caller never passes an event, so this raises for every chunked transfer.. not gated by the flag, so it's a regression. also acquire at :3767 leaks a slot on raise, no finally?",
+    "created_at": "2026-10-30T16:05:24Z",
+    "updated_at": "2026-10-30T16:05:24Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4425715106",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4425715106"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4425715106"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4425715106/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": 4294,
+    "original_line": 3772,
+    "side": "RIGHT",
+    "author_association": "NONE",
+    "original_position": 38,
+    "position": 122,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4425715119",
+    "pull_request_review_id": 5715070590,
+    "id": 4425715119,
+    "node_id": "PRRC_kwDOQQ5Hkc8AAAABB8sNrw",
+    "diff_hunk": "@@ -4857,7 +4894,11 @@ def create_decode_stream_pool(self) -> bool:\n                 mask = self._cu_mask_for_fraction(f, upper=True)\n                 self._decode_streams[f] = self._stream_with_cu_mask(mask)\n         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode\n-        self._decode_streams[None] = torch.cuda.Stream()\n+        self._decode_streams[None] = (\n+            self._new_compute_priority_stream()\n+            if self.compute_stream is not None\n+            else torch.cuda.Stream(self.device)",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "9ffd7cfa1a75a6931c464a46542b3c0f4406c585",
+    "original_commit_id": "9ffd7cfa1a75a6931c464a46542b3c0f4406c585",
+    "user": {
+      "login": "valar-cop",
+      "id": 350155023,
+      "node_id": "U_kgDOFN7xDw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/350155023?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valar-cop",
+      "html_url": "https://github.com/valar-cop",
+      "followers_url": "https://api.github.com/users/valar-cop/followers",
+      "following_url": "https://api.github.com/users/valar-cop/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valar-cop/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valar-cop/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valar-cop/subscriptions",
+      "organizations_url": "https://api.github.com/users/valar-cop/orgs",
+      "repos_url": "https://api.github.com/users/valar-cop/repos",
+      "events_url": "https://api.github.com/users/valar-cop/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valar-cop/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "prefill pool still normal stream? then the flag does nothing in RapidServe prefill, and decode now outranks it..",
+    "created_at": "2026-10-30T16:05:24Z",
+    "updated_at": "2026-10-30T16:05:24Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4425715119",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4425715119"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4425715119"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4425715119/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 4900,
+    "side": "RIGHT",
+    "author_association": "NONE",
+    "original_position": 66,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  },
+  {
+    "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4623558427",
+    "pull_request_review_id": 5968398108,
+    "id": 4623558427,
+    "node_id": "PRRC_kwDOQQ5Hkc8AAAABE5XnGw",
+    "diff_hunk": "@@ -872,6 +876,7 @@ def __init__(self, rank: int, config: Config):\n \n         self.attn_backend = get_attn_backend(self.attn_family)\n         self._setup_device_and_distributed(rank, config)\n+        self.compute_stream = enter_compute_stream(self.config, self.device)",
+    "path": "atom/model_engine/model_runner.py",
+    "commit_id": "cfe05cbec54ea2475f7a6a3f71ad9a8f72431abe",
+    "original_commit_id": "cfe05cbec54ea2475f7a6a3f71ad9a8f72431abe",
+    "user": {
+      "login": "valar-cop",
+      "id": 350155023,
+      "node_id": "U_kgDOFN7xDw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/350155023?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/valar-cop",
+      "html_url": "https://github.com/valar-cop",
+      "followers_url": "https://api.github.com/users/valar-cop/followers",
+      "following_url": "https://api.github.com/users/valar-cop/following{/other_user}",
+      "gists_url": "https://api.github.com/users/valar-cop/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/valar-cop/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/valar-cop/subscriptions",
+      "organizations_url": "https://api.github.com/users/valar-cop/orgs",
+      "repos_url": "https://api.github.com/users/valar-cop/repos",
+      "events_url": "https://api.github.com/users/valar-cop/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/valar-cop/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "body": "still open: enter_compute_stream before weight load, nothing orders loader threads before process_weights_after_loading on High. move it after load_model, or sync around the threaded load?",
+    "created_at": "2026-11-19T02:23:56Z",
+    "updated_at": "2026-11-19T02:23:56Z",
+    "html_url": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4623558427",
+    "pull_request_url": "https://api.github.com/repos/ROCm/ATOM/pulls/2604",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4623558427"
+      },
+      "html": {
+        "href": "https://github.com/ROCm/ATOM/pull/2604#discussion_r4623558427"
+      },
+      "pull_request": {
+        "href": "https://api.github.com/repos/ROCm/ATOM/pulls/2604"
+      }
+    },
+    "reactions": {
+      "url": "https://api.github.com/repos/ROCm/ATOM/pulls/comments/4623558427/reactions",
+      "total_count": 0,
+      "+1": 0,
+      "-1": 0,
+      "laugh": 0,
+      "hooray": 0,
+      "confused": 0,
+      "heart": 0,
+      "rocket": 0,
+      "eyes": 0
+    },
+    "start_line": null,
+    "original_start_line": null,
+    "start_side": null,
+    "line": null,
+    "original_line": 879,
+    "side": "RIGHT",
+    "author_association": "NONE",
+    "original_position": 15,
+    "position": 1,
+    "subject_type": "line",
+    "is_copilot_code_review": false,
+    "copilot_code_review_severity": null,
+    "copilot_code_review_sources": [
+
+    ]
+  }
+]

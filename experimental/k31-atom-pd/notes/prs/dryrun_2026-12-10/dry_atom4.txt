@@ -1,0 +1,16 @@
+=== attnres-local-no-rowtail (onto f74a2976a)
+  OK       c77af25a6 feat(kimi-k3 attn-res): run a site on some rows of a step with the ste
+  TRIVIAL  85f168678 perf(kimi-k3): next layer's AttnRes mix on local rows in the TP8 row t  [union-resolved: atom/distributed/tp_rows.py atom/models/kimi_k3/model.py atom/utils/envs.py docs/environment_variables.md] code: atom/distributed/tp_rows.py atom/models/kimi_k3/model.py
+  py_compile of changed .py:
+  files changed vs base: 10
+=== router-local-no-rowtail (onto f74a2976a)
+  TRIVIAL  6f75c2bd0 perf(kimi-k3): router gate + latent down-projection on local rows in t  [union-resolved: atom/distributed/tp_row_comm.py atom/models/kimi_k3/model.py atom/utils/envs.py docs/environment_variables.md tests/distributed/test_tp_row_comm.py tests/models/test_kimi_k3_row_tail.py] code: atom/distributed/tp_row_comm.py atom/models/kimi_k3/model.py tests/distributed/test_tp_row_comm.py tests/models/test_kimi_k3_row_tail.py
+  py_compile of changed .py:
+      ERR   File "atom-main/atom/models/kimi_k3/model.py", line 802
+      ERR     Mirrors `split_moe_forward`'s contract (and its reasoning about which
+      ERR                                ^
+  files changed vs base: 6
+=== rowtail-commit1-only (onto f74a2976a)
+  OK       c24ffd8ca feat(kimi-k3): row-tail RS/AG on aiter's intranode collectives (ATOM_K
+  py_compile of changed .py:
+  files changed vs base: 9

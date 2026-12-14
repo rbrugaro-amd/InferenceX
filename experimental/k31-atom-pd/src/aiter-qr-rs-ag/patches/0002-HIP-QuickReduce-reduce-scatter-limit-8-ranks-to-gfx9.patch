@@ -1,0 +1,54 @@
+From b72405c84995f2e5d9b64cdfb6f442c551317d57 Mon Sep 17 00:00:00 2001
+From: "pei.zhang" <pei.zhang@amd.com>
+Date: Thu, 3 Dec 2026 20:09:59 +0000
+Subject: [PATCH 2/3] [HIP] QuickReduce reduce-scatter: limit 8 ranks to gfx950
+
+On 8x MI308X (gfx942), 8-rank reduce-scatter loses to RCCL from 4096
+tokens (hidden 7168). Reject 8 ranks on other architectures; 4 ranks are
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit ae4c20934d185eb8e2b2ba759db4508b20e81be2)
+Upstream: ROCm/aiter#8968 (open at 12-10), picked onto b1bf2baa8, the aiter of rocm/atom-dev:nightly_202612041506
+---
+ aiter/ops/quick_reduce_scatter.py    | 3 ++-
+ csrc/kernels/quick_reduce_scatter.cu | 6 +++++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/aiter/ops/quick_reduce_scatter.py b/aiter/ops/quick_reduce_scatter.py
+index a55cdf24..853fb368 100644
+--- a/aiter/ops/quick_reduce_scatter.py
++++ b/aiter/ops/quick_reduce_scatter.py
+@@ -16,7 +16,8 @@ def qr_reduce_scatter(
+ ) -> None:
+     """Write this rank's contiguous sum shard using the QuickReduce INT4 codec.
+ 
+-    ``handle`` is an initialized 4- or 8-rank QuickReduce communicator.
++    ``handle`` is an initialized 4-rank, or on gfx950 8-rank, QuickReduce
++    communicator.
+     ``input`` and ``output`` are contiguous FP16/BF16 tensors on the same GPU,
+     with 16-byte-aligned byte counts. ``input`` may be shorter than world_size
+     output shards; the tail reads as zero.
+diff --git a/csrc/kernels/quick_reduce_scatter.cu b/csrc/kernels/quick_reduce_scatter.cu
+index cbf23eb1..214f78d9 100644
+--- a/csrc/kernels/quick_reduce_scatter.cu
++++ b/csrc/kernels/quick_reduce_scatter.cu
+@@ -202,9 +202,13 @@ void qr_reduce_scatter(int64_t handle,
+        input.numel() * input.element_size() % 16 != 0 ||
+        full_numel * output.element_size() > static_cast<size_t>(comm->kMaxProblemSize))
+         throw std::invalid_argument("qr_reduce_scatter: invalid or unsupported shard size");
++    HipDeviceGuard guard(input.device_id);
++    // 8 ranks lose to RCCL on large inputs on 8x MI308X (gfx942).
++    static const bool is_gfx950 = get_gpu_arch() == "gfx950";
++    if(comm->world_size == 8 && !is_gfx950)
++        throw std::invalid_argument("qr_reduce_scatter: 8 ranks require gfx950");
+     if(output.numel() == 0)
+         return;
+-    HipDeviceGuard guard(input.device_id);
+     auto stream = getCurrentHIPStream();
+     if(input.dtype() == AITER_DTYPE_fp16)
+         dispatch_quick_rs<half, false>(comm, input, output, stream);
+-- 
+2.43.0
+
