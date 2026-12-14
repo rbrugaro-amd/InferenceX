@@ -1,0 +1,64 @@
+From cb28aa4736067622821ce03117983e3591212963 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 21:17:40 +0000
+Subject: [PATCH] feat(engine): [STEP-PROF] reports the batch's summed and
+ largest context length (ctx_sum, ctx_max)
+
+---
+ atom/model_engine/step_profile.py |  7 ++++++-
+ tests/test_step_profile.py        | 11 +++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/atom/model_engine/step_profile.py b/atom/model_engine/step_profile.py
+index c4b8aa3fc..1b97ef40b 100644
+--- a/atom/model_engine/step_profile.py
++++ b/atom/model_engine/step_profile.py
+@@ -9,7 +9,8 @@ profiler, so it can stay on for a whole serving run:
+ 
+ - ``EngineStepProfile`` (engine core): one ``[STEP-PROF]`` line per step with the
+   scheduler, connector-metadata, forward-RPC, KV-progress-poll and postprocess
+-  times, the idle time since the previous step ended, the batch size and how
++  times, the idle time since the previous step ended, the batch size, the
++  batch's summed and largest context length (``ctx_sum``, ``ctx_max``) and how
+   many of its requests ran their final chunk (``final``) or finished
+   (``fin``).
+ - ``RunnerStepProfile`` (model runner, TP rank 0 only): one ``[FWD-PROF]`` line
+@@ -72,11 +73,15 @@ class EngineStepProfile:
+             if finals is not None
+             else getattr(batch, "total_seqs_num", 0)
+         )
++        ctx = getattr(batch, "context_lens", None)
++        ctx_sum = int(ctx.sum()) if ctx is not None and len(ctx) else 0
++        ctx_max = int(ctx.max()) if ctx is not None and len(ctx) else 0
+         line = (
+             f"[STEP-PROF] t={time.time():.3f} step={self.step} "
+             f"reqs={getattr(batch, 'total_seqs_num', 0)} "
+             f"toks={getattr(batch, 'total_tokens_num', 0)} "
+             f"final={n_final} fin={self.finished} "
++            f"ctx_sum={ctx_sum} ctx_max={ctx_max} "
+             + " ".join(parts)
+             + f" step_ms={_ms(self._t0, now):.1f} gap_ms={gap:.1f}"
+         )
+diff --git a/tests/test_step_profile.py b/tests/test_step_profile.py
+index 41b2b034a..45e85107a 100644
+--- a/tests/test_step_profile.py
++++ b/tests/test_step_profile.py
+@@ -96,3 +96,14 @@ def test_runner_lines_wait_for_events_and_report_gpu_idle():
+     assert "gpu_ms=250.0 gpu_idle_before_ms=50.0" in lines[0]
+     assert " post_ms=" in lines[0]
+     assert not prof._pending
++
++
++def test_engine_step_line_reports_batch_context():
++    import numpy as np
++
++    prof = EngineStepProfile()
++    batch = _batch(2, 10, None)
++    batch.context_lens = np.asarray([1000, 250_000], dtype=np.int32)
++    prof.begin()
++    line = prof.end(batch)
++    assert " ctx_sum=251000 ctx_max=250000 " in line
+-- 
+2.43.0
+

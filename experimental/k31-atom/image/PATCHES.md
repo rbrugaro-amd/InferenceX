@@ -74,6 +74,7 @@ Dropped as dead experiments: stream priority, `DEFER_SYNC_SCHEDULE`, `ANCHOR_TIE
 | 0093 | launch options of the fused KDA verify kernel (Triton 3.8 in the ROCm 10 image spills it: 398 VGPRs; `num_warps=8` -> 218) | `ATOM_K3_KDA_FUSED_LAUNCH` | TP8 decode | local | yes |
 | 0094 | akr MoE folds the experts' slot sum into the latent tail at <= 64 rows (vLLM's choice) | `ATOM_K3_AKR_MOE_SLOT_FOLD` | TP8 decode | local | yes |
 | 0095 | DSpark Markov stage-1 row tile cap | `ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP` | decode | local | yes |
+| 0096 | `[STEP-PROF]` reports the batch's summed and largest context length | with `ATOM_STEP_PROFILE` | any | local | yes (instrumentation) |
 
 aiter 0007-0017 (PP8 / DP16-EP16): 0007 MegaMoEInternode stale-L1 fix (ROCm/aiter#9157, ours, open); 0008-0012
 MegaMoEInternode test options, skip empty experts, live-row rail, deferred reap (`AITER_MEGAMOE_INTERNODE_*`, local);
