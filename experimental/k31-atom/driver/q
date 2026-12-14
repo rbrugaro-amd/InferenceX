@@ -1,0 +1,6 @@
+#!/bin/bash
+# q <role> <name> < script: its log is $RUNNER_DIR/logs/<role>-<name>.log, ending in "EXIT n".
+source "$SITE_ENV"
+R=$1; N=$2; Q=$RUNNER_DIR/queue-$R
+[ -d $Q ] || { echo "no runner queue for $R"; exit 2; }
+{ echo '#!/bin/bash'; echo "export SITE_ENV=$SITE_ENV"; cat; } > $Q/$N.tmp && mv $Q/$N.tmp $Q/$N.sh && echo "queued $R/$N"

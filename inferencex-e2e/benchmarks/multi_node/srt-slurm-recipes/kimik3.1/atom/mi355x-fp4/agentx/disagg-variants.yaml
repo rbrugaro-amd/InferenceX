@@ -208,3 +208,98 @@ override_1p3d_tp8_c48:
         # 48 sessions over three decodes.
         max-num-seqs: 16
         cudagraph-capture-sizes: "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]"
+
+override_1p2d_tp8dcp8_c64:
+  name: kimik3.1-fp4-mi355x-atom-agentx-disagg-1p-tp8dcp8-2d-tp8dcp8-c64
+  roles:
+    prefill:
+      nodes: 1
+      env:
+        ATOM_PP_MAX_INFLIGHT: null
+        ATOM_PP_LAYER_PARTITION: null
+        ATOM_PP_MAILBOX: null
+        ATOM_PP_STATE_CHECKPOINT_SLOTS: null
+        ATOM_PD_PREBUILD_RAILS: null
+        ATOM_K3_STATE_SEGMENTS: null
+        ATOM_OFFLOAD_POOL_SCALE: null
+        LMCACHE_NUMA_MODE: null
+        OFFLOAD_STATE_SUPERSEDE: null
+        OFFLOAD_SKIP_DRAFT_PAGES: null
+        ATOM_K3_ROW_TAIL_COMM: fly
+        ATOM_K3_ROW_TAIL_FLY_LEVEL: int8
+        ATOM_K3_ROW_TAIL_FLY_AG_CA: "1"
+        ATOM_K3_ROW_TAIL_LOCAL_FRONT: "1"
+        ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES: "1"
+        ATOM_K3_ROW_TAIL_MOE_INPUT_FP8: "1"
+        ATOM_K3_ROW_TAIL_ROUTED_WIRE: "1"
+        ATOM_K3_ROW_TAIL_AG_GROUPED: "1"
+        ATOM_STEP_PROFILE: "1"
+        ATOM_PD_PRODUCER_DEFER_OUTPUT: "1"
+        ATOM_REPLAYSSM_HOST_PREFILL_PARK: "1"
+        ATOM_KDA_HOST_CU_SEQLENS: "1"
+        # The pinned CPU tier stalls 33 s per pin with userptr/SVM paging on.
+        HSA_USERPTR_FOR_PAGED_MEM: "0"
+        HSA_SVM_FOR_PAGED_MEM: "0"
+        LMCACHE_MAX_LOCAL_CPU_SIZE: "72"
+        OFFLOAD_STATE_CPU_SIZE: "48"
+        ATOM_SCHED_RETAIN_WAITING_PREFIX: "1"
+        ATOM_SCHED_DROP_SUPERSEDED_CKPT: "1"
+        ATOM_SCHED_SHORTEST_FIRST_AGE_S: "120"
+        ATOM_SCHED_PARTIAL_RESERVE_TOKENS: "8192"
+        HSA_NO_SCRATCH_RECLAIM: "1"
+        ATOM_OFFLOAD_STREAM_PRIORITY: default
+        # Collectives issued on a second stream deadlock across ranks under P/D load; keep them on the main stream.
+        ATOM_DCP_INDEX_EXCHANGE_STREAM: "0"
+        ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD: "0"
+      args:
+        pipeline-parallel-size: null
+        decode-context-parallel-size: 8
+        max-num-batched-tokens: 16384
+    decode:
+      nodes: 2
+      env:
+        ATOM_DP_LM_HEAD_MODE: null
+        ATOM_DP_SESSION_AFFINITY: null
+        ATOM_K3_ROUTED_MXFP4: null
+        ATOM_OPUS_MLA: null
+        OPUS_MLA_DCP1: null
+        OPUS_MLA_ACTIVE: null
+        AITER_MLA_USE_OPUS: null
+        ATOM_MEGA_INTERNODE_COMM_QUANT: null
+        MORI_ENABLE_HOST_PROXY: null
+        MORI_EP_DISABLE_RDMA_ATOMICS: null
+        MORI_ENABLE_SDMA: null
+        MORI_NUM_QP_PER_PE: null
+        MORI_EP_LAUNCH_CONFIG_MODE: null
+        MORI_DEVICE_NIC: null
+        MORI_RDMA_DEVICES: null
+        MORI_IB_GID_INDEX: null
+        NCCL_IB_HCA: null
+        NCCL_IB_GID_INDEX: null
+        ATOM_KV_HOST_TIER_BLOCKS: null
+        ATOM_K3_MONO_DCP_PD_DECODE: "0"
+        AITER_TOPK_DECODE_LONG_ROW_SPLIT: "1"
+        ATOM_K3_AKR_MOE: "1"
+        ATOM_K3_DSA_INDEXER_STREAM: "1"
+        ATOM_K3_DSA_FUSED_COMBINE: "1"
+        ATOM_K3_DSPARK_FC_TP: "1"
+        ATOM_K3_DSPARK_CTX_KV_FUSED: "1"
+        ATOM_K3_DSPARK_QK_FUSED: "1"
+        ATOM_K3_AKR_ATTNRES_AR: "1"
+        ATOM_K3_AKR_ATTNRES_INPUT: "1"
+        ATOM_HIGH_PRIORITY_COMPUTE_STREAM: "1"
+        # With the high-priority compute stream, 3+ HW queues run the B = 2 mod 4 verify graphs ~3x slow.
+        GPU_MAX_HW_QUEUES: "2"
+      args:
+        enable-dp-attention: null
+        enable-expert-parallel: null
+        data-parallel-size: null
+        data-parallel-size-local: null
+        all2all-backend: null
+        moe-backend: null
+        dp-decode-ctx-tokens-per-request: null
+        api-server-count: null
+        decode-context-parallel-size: 8
+        gpu-memory-utilization: 0.90
+        max-num-seqs: 18
+        cudagraph-capture-sizes: "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]"

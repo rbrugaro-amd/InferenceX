@@ -8,10 +8,11 @@ set -a; source "$HERE/build.env"; set +a
 check_env_vars PUSH BASE_IMAGE BASE_TAG ATOM_BASE_COMMIT AITER_BASE_COMMIT AMD_KERNELS_REPO AMD_KERNELS_COMMIT \
   MOONCAKE_REF MOONCAKE_GO_VERSION MOONCAKE_GO_SHA256 REPO
 
-# Patches and tables must be committed so the tag's commit fully describes the image.
+# Everything the image is built from must be committed; the tag names the last commit that changed any of it.
 CTX=$(cd "$HERE/.." && pwd)
-if [ -n "$(git -C "$CTX" status --porcelain -- .)" ]; then echo "uncommitted changes under $CTX" >&2; exit 1; fi
-REV=$(git -C "$CTX" rev-parse --short=9 HEAD)
+INPUTS="image/Dockerfile image/build.env image/patches image/scripts tuned"
+if [ -n "$(git -C "$CTX" status --porcelain -- $INPUTS)" ]; then echo "uncommitted changes in $INPUTS" >&2; exit 1; fi
+REV=$(git -C "$CTX" log -1 --format=%h --abbrev=9 -- $INPUTS)
 TAG="$REPO:infx-k31-atom-$BASE_TAG-$REV"
 
 docker build -f "$HERE/Dockerfile" -t "$TAG" \
@@ -21,7 +22,7 @@ docker build -f "$HERE/Dockerfile" -t "$TAG" \
   --label org.opencontainers.image.title="Kimi-K3.1-Pro FP4 ATOM P/D (InferenceX)" \
   --label org.opencontainers.image.base.name="$BASE_IMAGE" \
   --label org.opencontainers.image.source=https://github.com/rbrugaro-amd/InferenceX \
-  --label org.opencontainers.image.revision="$(git -C "$CTX" rev-parse HEAD)" \
+  --label org.opencontainers.image.revision="$(git -C "$CTX" rev-parse "$REV")" \
   --label infx.atom.base="$ATOM_BASE_COMMIT" --label infx.aiter.base="$AITER_BASE_COMMIT" \
   --label infx.amd_kernels.commit="$AMD_KERNELS_COMMIT" --label infx.mooncake="$MOONCAKE_REF" \
   "$CTX"
