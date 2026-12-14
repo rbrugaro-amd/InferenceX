@@ -144,15 +144,31 @@ run_arm() {  # <n> <name> <atom_src> <env> <bs> <prof_bs>
   say "$NAME: $(tail -1 $AD/bench_pwarm.log | cut -c1-200)"
   $D decode "${COMMON[@]}" "${DEC[@]}" --b $maxb --win 5 --out $AD/bench/dwarm.json > $AD/bench_dwarm.log 2>&1 \
     || say "$NAME: warm decode failed: $(tail -1 $AD/bench_dwarm.log)"
+  # TEMPS="none 0" (optional): every B once per temperature (tags b<B>_t<temp>); unset = TEMP only, tags b<B>.
+  local temps=${TEMPS:-$TEMP} tmp
   for rep in $(seq $REPS); do
+    for tmp in $temps; do
     for b in $ABS; do
       sleep $COOL
       local tag=b$b; [ $REPS = 1 ] || tag=r${rep}_b$b
-      $D decode "${COMMON[@]}" "${DEC[@]}" --b $b --win $WIN --out $AD/bench/$tag.json > $AD/bench_$tag.log 2>&1 \
+      [ -z "$TEMPS" ] || tag=${tag}_t$tmp
+      $D decode "${COMMON[@]}" "${DEC[@]}" --temp $tmp --b $b --win $WIN --out $AD/bench/$tag.json > $AD/bench_$tag.log 2>&1 \
         || say "$NAME: B=$b failed: $(tail -1 $AD/bench_$tag.log | cut -c1-200)"
-      say "$NAME: $(grep -a '^B=' $AD/bench_$tag.log | tail -1 | cut -c1-260)"
+      say "$NAME: T=$tmp $(grep -a '^B=' $AD/bench_$tag.log | tail -1 | cut -c1-260)"
+    done
     done
   done
+  # COLD_B (optional): B requests on prompts the pwarm did not prefill (offset = max B), so they prefill
+  # from scratch (no prefix-cache / state-image hit) and then decode; tag cold_b<B>_t<temp>.
+  if [ -n "${COLD_B:-}" ]; then
+    for tmp in ${COLD_TEMPS:-none}; do
+      sleep $COOL
+      $D decode "${COMMON[@]}" "${DEC[@]}" --temp $tmp --b $COLD_B --win $WIN --prompt-offset $maxb \
+        --out $AD/bench/cold_b${COLD_B}_t$tmp.json > $AD/bench_cold_t$tmp.log 2>&1 || say "$NAME: cold B=$COLD_B failed"
+      say "$NAME: COLD T=$tmp $(grep -a '^B=' $AD/bench_cold_t$tmp.log | tail -1 | cut -c1-260)"
+      maxb=$((maxb + COLD_B))  # the next cold pass takes fresh prompts again
+    done
+  fi
   for b in $APROF; do
     sleep $COOL
     $D decode "${COMMON[@]}" "${DEC[@]}" --b $b --prof-win $PROF_WIN --out $AD/bench/prof_b$b.json > $AD/bench_prof_b$b.log 2>&1 \

@@ -124,10 +124,13 @@ $D pwarm "${COMMON[@]}" --n $maxb --conc 4 --out $RUN/pwarm.json > $RUN/bench_pw
 say "$(tail -1 $RUN/bench_pwarm.log | cut -c1-220)"
 $D decode "${COMMON[@]}" "${DEC[@]}" --b $maxb --win 8 --out $RUN/dwarm.json > $RUN/bench_dwarm.log 2>&1 || say "warm decode: $(tail -1 $RUN/bench_dwarm.log)"
 if [ "$PROF" != 1 ]; then
+  for tmp in ${TEMPS:-none}; do
   for b in $BS; do
     sleep $COOL
-    $D decode "${COMMON[@]}" "${DEC[@]}" --b $b --win $WIN --out $RUN/b$b.json > $RUN/bench_b$b.log 2>&1 || say "B=$b failed: $(tail -1 $RUN/bench_b$b.log | cut -c1-200)"
-    say "$(grep -a '^B=' $RUN/bench_b$b.log | tail -1 | cut -c1-300)"
+    tag=b$b; [ -z "$TEMPS" ] || tag=b${b}_t$tmp
+    $D decode "${COMMON[@]}" "${DEC[@]}" --temp $tmp --b $b --win $WIN --out $RUN/$tag.json > $RUN/bench_$tag.log 2>&1 || say "B=$b failed: $(tail -1 $RUN/bench_$tag.log | cut -c1-200)"
+    say "T=$tmp $(grep -a '^B=' $RUN/bench_$tag.log | tail -1 | cut -c1-330)"
+  done
   done
 else
   for b in $PROF_BS; do

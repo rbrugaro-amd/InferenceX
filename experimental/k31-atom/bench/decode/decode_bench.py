@@ -41,7 +41,9 @@ HMS_RX = re.compile(r"\[atom (\d\d):(\d\d):(\d\d)\]")
 # vLLM: "INFO 12-11 02:32:41 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.19, ... Accepted: 70
 # tokens, Drafted: 128 tokens, ..." (container clock = UTC), every ~10 s.
 VLLM_SD_RX = re.compile(r"INFO \d\d-\d\d (\d\d):(\d\d):(\d\d) \[metrics.py:\d+\] SpecDecoding metrics: Mean acceptance "
-                        r"length: ([\d.]+).*Accepted: (\d+) tokens, Drafted: (\d+) tokens")
+                        r"length: ([\d.]+).*Accepted: (\d+) tokens, Drafted: (\d+) tokens"
+                        r"(?:, Per-position acceptance rate: ([\d., ]+?), Avg)?")
+ATOM_DIST_RX = re.compile(r"Accepted tokens distribution: (\{.*\})")
 MTP_RX = re.compile(r"\[MTP Stats Interval\] Average toks/fwd: ([\d.]+), Accepted/Total Draft tokens: (\d+)/(\d+)")
 
 
@@ -158,6 +160,8 @@ def server_side(log, offset, w0, w1, B, K):
     tz = tz_offset(lines)
     acc = drafted = n_mtp = 0
     al_lines = []
+    hist = {}  # ATOM: accepted-count histogram (steps)
+    pos_w = []  # vLLM: (drafted, per-position rates)
     day0 = w0 - (w0 % 86400)
     for line in lines:
         m = MTP_RX.search(line)
@@ -173,6 +177,13 @@ def server_side(log, offset, w0, w1, B, K):
             drafted += int(m.group(3))
             n_mtp += 1
             al_lines.append(float(m.group(1)))
+            dm = ATOM_DIST_RX.search(line)
+            if dm and K:
+                import ast
+                dist = ast.literal_eval(dm.group(1))
+                steps = int(m.group(3)) / K
+                for kk, v in dist.items():
+                    hist[int(kk)] = hist.get(int(kk), 0.0) + steps * float(str(v).strip("%")) / 100
     if not n_mtp:  # vLLM's SpecDecoding lines (UTC time of day), interval ending inside the window
         for line in lines:
             m = VLLM_SD_RX.search(line)
@@ -186,9 +197,20 @@ def server_side(log, offset, w0, w1, B, K):
                 drafted += int(m.group(6))
                 n_mtp += 1
                 al_lines.append(float(m.group(4)))
+                if m.group(7):
+                    pos_w.append((int(m.group(6)), [float(x) for x in m.group(7).split(",")]))
     al = round(1 + acc / (drafted / K), 3) if drafted and K else None
+    pos = None  # P(at least i drafts accepted), i = 1..K
+    if hist:
+        tot = sum(hist.values())
+        pos = [round(sum(v for k2, v in hist.items() if k2 >= i) / tot, 4) for i in range(1, K + 1)]
+    elif pos_w:
+        tot = sum(w for w, _ in pos_w)
+        pos = [round(sum(w * r[i] for w, r in pos_w if len(r) > i) / tot, 4) for i in range(K)]
+    cond = [round(pos[i] / (pos[i - 1] if i else 1.0), 4) for i in range(len(pos))] if pos else None
     return {"period_ms": stats(periods), "phase_p50_ms": phases, "fwd": fwd, "toks_hist": toks,
-            "steps_other_batch": other_reqs, "al": al, "al_lines": n_mtp, "al_line_values": al_lines,
+            "steps_other_batch": other_reqs, "al": al, "al_lines": n_mtp, "accept_ge_i": pos, "accept_cond_i": cond,
+            "accept_hist_steps": {str(k2): round(v, 1) for k2, v in sorted(hist.items())}, "al_line_values": al_lines,
             "tz_offset_s": tz, "lines_parsed": len(lines)}
 
 
@@ -218,7 +240,7 @@ def client_side(ts, w0, w1, B, gap_ms):
 
 
 def decode(a):
-    P = load_prompts(a.prompts)
+    P = load_prompts(a.prompts)[a.prompt_offset:]
     B = a.b
     if B > len(P):
         sys.exit(f"decode_bench.py: B={B} > {len(P)} prompts")
@@ -313,7 +335,7 @@ def decode(a):
     s, c = sv.get("period_ms", {}), cl.get("period_ms", {})
     print(f"B={B}: server step p50 {s.get('p50')} ms (IQR {s.get('iqr')}, n {s.get('n')}), gpu p50 "
           f"{sv.get('fwd', {}).get('gpu_ms', {}).get('p50')} ms; client cluster p50 {c.get('p50')} ms (IQR {c.get('iqr')}, "
-          f"n {c.get('n')}), rate {cl.get('rate_step_ms')} ms; AL {sv.get('al')} ({sv.get('al_lines')} lines); "
+          f"n {c.get('n')}), rate {cl.get('rate_step_ms')} ms; AL {sv.get('al')} ({sv.get('al_lines')} lines) cond {sv.get('accept_cond_i')}; "
           f"ttft max {max(t for t in ttft if t is not None) if any(t is not None for t in ttft) else None} s; flags {flags}")
 
 
@@ -339,6 +361,8 @@ def main():
     d.add_argument("--temp", default="none")
     d.add_argument("--gap-ms", type=float, default=6.0)
     d.add_argument("--prof-win", type=float, default=0.0)
+    d.add_argument("--prompt-offset", type=int, default=0,
+                   help="request i takes prompt offset + i (prompts past the warmed ones prefill cold)")
     d.add_argument("--flush", type=float, default=2.0, help="seconds for the server log to catch up after the window")
     d.add_argument("--ttft-timeout", type=float, default=900.0)
     d.add_argument("--timeout", type=float, default=900.0, help="per-read socket timeout")
