@@ -20,6 +20,6 @@ benchmark:
     KV_OFFLOAD_DRAM_SIZE: 1216GiB
 frontend:
   args:
-    decode-policy: power_of_two
-duration: 1800
+    decode-policy: dp_sticky
+duration: 600
 conc: 32
