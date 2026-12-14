@@ -23,7 +23,7 @@ Deferred upgrades and candidate items. Each one names what would close it.
 | item | expected | evidence |
 |---|---|---|
 | Decode step time is the x-axis gap: vLLM 3.5-4.5 ms/step faster at matched B; ROCm 10 image another 2-3% | x gap -14% | RUNS.md bundle1/bundle3; notes/sysgap/BUNDLE1_GAP.md, notes/DECODE_GAP_V2.md |
-| Retune decode FP8 overlay + bf16 896x35840 / 1280x7168 on ROCm 10 | part of the 2-3% | notes/ROCM10_KERNEL_SHAPES.md, notes/ROCM10_GEMM_RETUNE.md |
+| Decode GEMM retune on ROCm 10 does not explain the 2-3%: FP8 decode table updated (M=85/90 rows added, 8 replaced; ~0.17 ms/step at B=18); bf16 decode M 5-40/80/85 still untuned; FlyDSL split-K 1280x7168 1.3-2.2x faster but fails accuracy | ~0.01-0.17 ms/step | notes/ROCM10_GEMM_RETUNE.md, tuned-v2/ |
 | Decode MoE config lookup always at token=256 (decode M is 5-90): check `_config_shape` | small, both stacks | notes/ROCM10_KERNEL_SHAPES.md |
 | FlyDSL sparse MLA (`ATOM_K3_DSA_FLYDSL_MLA`) and FP8 AttnRes input: neutral at real AL in a 20-min A/B; re-measure under golden AL | ±0.5 ms/step | RUNS.md bundle2 check |
 | FP4 indexer logits, async scheduling (host gap), KDA verify core (not ported) | -0.5/-0.4/-0.3 ms/step (estimates) | notes/DECODE_GAP_V2.md |
