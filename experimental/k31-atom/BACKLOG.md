@@ -17,3 +17,15 @@ Deferred upgrades and candidate items. Each one names what would close it.
 | item | where | note |
 |---|---|---|
 | TP8/DCP8 tuned GEMM rows (fp8 N,K = 4096,1536 and 18432,1536; bf16 256,7168) | aiter `model_configs` kimik3 tables | upstream has none of these shapes; same form as aiter #9177 (TP1 rows) |
+
+## Next experiments (from 2026-12-14 runs)
+
+| item | expected | evidence |
+|---|---|---|
+| Decode step time is the x-axis gap: vLLM 3.5-4.5 ms/step faster at matched B; ROCm 10 image another 2-3% | x gap -14% | RUNS.md bundle1/bundle3; notes/sysgap/BUNDLE1_GAP.md, notes/DECODE_GAP_V2.md |
+| Retune decode FP8 overlay + bf16 896x35840 / 1280x7168 on ROCm 10 | part of the 2-3% | notes/ROCM10_KERNEL_SHAPES.md, notes/ROCM10_GEMM_RETUNE.md |
+| Decode MoE config lookup always at token=256 (decode M is 5-90): check `_config_shape` | small, both stacks | notes/ROCM10_KERNEL_SHAPES.md |
+| FlyDSL sparse MLA (`ATOM_K3_DSA_FLYDSL_MLA`) and FP8 AttnRes input: neutral at real AL in a 20-min A/B; re-measure under golden AL | ±0.5 ms/step | RUNS.md bundle2 check |
+| FP4 indexer logits, async scheduling (host gap), KDA verify core (not ported) | -0.5/-0.4/-0.3 ms/step (estimates) | notes/DECODE_GAP_V2.md |
+| Sibling first turns arriving in one burst miss the in-flight state image (hold admission briefly) | part of 4.9M excess tokens | notes/TIER_STATE_ALIGNMENT_FIX.md §11 |
+| Scored 1P2D hour of the promoted recipe point (bundle3 + 0.95 / 2 GiB reserve) | +KV vs bundle3 | memory check passed only on 1P1D |
