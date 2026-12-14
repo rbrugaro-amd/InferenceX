@@ -1440,7 +1440,7 @@ kimik3.1-fp4-mi355x-sglang-agentic-dflash-disagg:
         decode: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 1, dp-attn: false, dcp-size: 8 }
 
 kimik3.1-fp4-mi355x-atom-agentic-dspark-disagg:
-  image: rocm/mlperf-inference:infx-k31-atom-nightly_202612131458-rocm10.0-24ef11d78
+  image: rocm/mlperf-inference:infx-k31-atom-nightly_202612131458-rocm10.0-34e2791c3
   model: moonshotai/Kimi-K3.1-Pro
   model-prefix: kimik3.1
   runner: cluster:mi355x-amds
