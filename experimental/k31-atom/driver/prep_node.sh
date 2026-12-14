@@ -9,7 +9,12 @@ echo "prep_node: $(hostname) $(date -u +%FT%TZ)"
 
 busy=$(docker ps --format '{{.Names}}' | grep -v "^$CPREFIX-" | grep -vxF -f <(tr ' ' '\n' <<< "$IGNORED_CONTAINERS") || true)
 [ -z "$busy" ] || { echo "REFUSING: foreign containers running: $busy"; exit 2; }
-used=$(timeout 60 rocm-smi --showmeminfo vram | awk '/Used/{s+=$NF} END{printf "%d", s/2^30}')
+# A container that was just removed can hold its VRAM for a few minutes while the driver tears it down.
+for i in $(seq 30); do
+  used=$(timeout 60 rocm-smi --showmeminfo vram | awk '/Used/{s+=$NF} END{printf "%d", s/2^30}')
+  [ "$used" -le 16 ] && break
+  sleep 10
+done
 echo "vram used: $used GiB over 8 GPUs"
 [ "$used" -le 16 ] || { echo "REFUSING: GPUs hold $used GiB"; exit 2; }
 
