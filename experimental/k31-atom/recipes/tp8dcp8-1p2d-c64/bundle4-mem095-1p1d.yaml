@@ -1,0 +1,25 @@
+name_suffix: -bundle4-mem095-1p1d
+roles:
+  prefill:
+    env:
+      ATOM_PD_EARLY_T0_HANDOFF: '1'
+      ATOM_PD_EARLY_T0_REGISTER: '1'
+      OFFLOAD_STATE_SUPERSEDE: '1'
+      OFFLOAD_STATE_CPU_SIZE: '40'
+      ATOM_STATE_TIER_DEMAND: '1'
+      ATOM_TIER_LOOKUP_LOG: '1'
+      LMCACHE_MAX_LOCAL_CPU_SIZE: '112'
+      OFFLOAD_STATE_SUPERSEDE_LAG: '1'
+      ATOM_KV_EXTRA_RESERVE_GB: '2'
+    args:
+      gpu-memory-utilization: 0.95
+  decode:
+    nodes: 1
+benchmark:
+  env:
+    KV_OFFLOAD_DRAM_SIZE: 1216GiB
+frontend:
+  args:
+    decode-policy: power_of_two
+duration: 1800
+conc: 32
