@@ -1,0 +1,6 @@
+name_suffix: -flydsl-mla
+roles:
+  decode:
+    env:
+      # vLLM's FlyDSL many-head sparse MLA with fp16 PV: 0.36/0.47 ms/step for 24 layers at B=12/18 vs 0.68/0.71 asm.
+      ATOM_K3_DSA_FLYDSL_MLA: "1"
