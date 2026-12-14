@@ -8,3 +8,5 @@ roles:
       ATOM_K3_KDA_FUSED_LAUNCH: num_warps=8
       ATOM_K3_AKR_MOE_SLOT_FOLD: "1"
       ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP: "16"
+      # Per-step [STEP-PROF] lines, the same measurement as the single-node decode bench, to compare P/D step times directly.
+      ATOM_STEP_PROFILE: "1"
