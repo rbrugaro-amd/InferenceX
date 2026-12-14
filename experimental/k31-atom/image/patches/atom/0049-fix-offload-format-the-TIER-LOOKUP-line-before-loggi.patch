@@ -2,7 +2,7 @@ From 66cd95667a1c8f408d912edcfc5848d50faeef20 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:55:18 +0000
-Subject: [PATCH 49/57] fix(offload): format the [TIER-LOOKUP] line before
+Subject: [PATCH 49/60] fix(offload): format the [TIER-LOOKUP] line before
  logging it
 
 A handler or test double that takes the record's message alone (the admission

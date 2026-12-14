@@ -2,7 +2,7 @@ From 3d4117dec631770c93eb322e54b28874dc789291 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 09:21:37 +0000
-Subject: [PATCH 18/57] feat(kimi-k3 attn-res): run a site on some rows of a
+Subject: [PATCH 18/60] feat(kimi-k3 attn-res): run a site on some rows of a
  step with the step's launch config (AttnRes.mix_rows)
 
 The attention-residual kernel is one program per token, but its launch config

@@ -45,9 +45,11 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN git config --system --add safe.directory '*' && mkdir -p ${INFX_ROOT}
 
 # --no-deps keeps pip away from the base's torch, aiter and FlyDSL.
-RUN set -eux; \
+RUN --mount=type=bind,source=image/patches/amd_kernels,target=/tmp/patches \
+    set -eux; \
     git clone --filter=blob:none "${AMD_KERNELS_REPO}" /opt/amd-kernels; \
     git -C /opt/amd-kernels checkout --detach "${AMD_KERNELS_COMMIT}"; \
+    git -C /opt/amd-kernels -c user.name=infx-build -c user.email=infx-build@localhost am --3way /tmp/patches/*.patch; \
     SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+g${AMD_KERNELS_COMMIT:0:12}" \
       pip install --no-deps --no-build-isolation /opt/amd-kernels; \
     python3 -c "import amd_kernels.attention.mla_decode_common, amd_kernels.norm.attnres_rmsnorm_common, \

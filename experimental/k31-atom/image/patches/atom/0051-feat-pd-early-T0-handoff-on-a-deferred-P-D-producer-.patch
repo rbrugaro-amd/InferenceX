@@ -2,7 +2,7 @@ From 7ff0fdbb12905fa34bd623e4612d3f0924ac9562 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:45:53 +0000
-Subject: [PATCH 51/57] feat(pd): early T0 handoff on a deferred P/D producer
+Subject: [PATCH 51/60] feat(pd): early T0 handoff on a deferred P/D producer
  (ATOM_PD_EARLY_T0_HANDOFF)
 
 With deferred output (ATOM_PD_PRODUCER_DEFER_OUTPUT=1 on Kimi-K3, or any

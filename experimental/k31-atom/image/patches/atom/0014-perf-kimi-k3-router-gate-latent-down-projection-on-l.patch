@@ -2,7 +2,7 @@ From 2edae59ae693c842ad6e2a1c6f27725b7172fd2e Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 09:17:41 +0000
-Subject: [PATCH 14/57] perf(kimi-k3): router gate + latent down-projection on
+Subject: [PATCH 14/60] perf(kimi-k3): router gate + latent down-projection on
  local rows in the row tail (ATOM_K3_ROW_TAIL_LOCAL_FRONT, default off)
 
 In the TP8 row-sharded prefill tail the MoE router gate (7168 -> 896) and the

@@ -2,7 +2,7 @@ From e064f029b38a201536e1fea35d9c4d739f94db77 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Sat, 12 Dec 2026 05:34:58 +0000
-Subject: [PATCH 30/57] feat(sched): ATOM_SCHED_RETAIN_WAITING_PREFIX
+Subject: [PATCH 30/60] feat(sched): ATOM_SCHED_RETAIN_WAITING_PREFIX
  queue-aware eviction (port of ROCm/ATOM #4372, default off)
 
 The scheduler names the prompt-block hashes of the first 64 waiting requests,

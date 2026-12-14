@@ -1,0 +1,81 @@
+From 104344beb6598491244080c0b08126fb416325bc Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 08:08:36 +0000
+Subject: [PATCH 60/60] fix(kimi-k3): ATOM_K3_AKR_ATTNRES_INPUT_FP8 falls back
+ to bf16 + quant when the FP8 kernel does not build
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/models/kimi_k3/akr_attnres.py       | 18 ++++++++++++---
+ tests/models/test_kimi_k3_akr_attnres.py | 28 ++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/atom/models/kimi_k3/akr_attnres.py b/atom/models/kimi_k3/akr_attnres.py
+index 96c7406a8..3c902ca87 100644
+--- a/atom/models/kimi_k3/akr_attnres.py
++++ b/atom/models/kimi_k3/akr_attnres.py
+@@ -328,9 +328,21 @@ class InputSite:
+                 self.comm, *args, quant_out=True
+             )
+             if why is None:
+-                (codes, scale), pout = self.comm.allreduce_attnres_rmsnorm(
+-                    *args, quant_out=True
+-                )
++                try:
++                    (codes, scale), pout = self.comm.allreduce_attnres_rmsnorm(
++                        *args, quant_out=True
++                    )
++                except Exception as e:  # noqa: BLE001 - the kernel did not build
++                    # Deterministic (the same JIT on every rank), so every rank
++                    # drops to the bf16 call below together; nothing launched.
++                    self.quant_out = False
++                    _log_once(
++                        "attnres-in-fp8-fail",
++                        "Kimi-K3 fused AttnRes FP8 output off: %s: %s",
++                        type(e).__name__,
++                        e,
++                    )
++                    return self(partial, prefix, block_residual)
+                 _log_once(
+                     "attnres-in-fp8:on",
+                     "Kimi-K3 fused AttnRes writes the KDA in_proj's FP8 input "
+diff --git a/tests/models/test_kimi_k3_akr_attnres.py b/tests/models/test_kimi_k3_akr_attnres.py
+index 4e2d263e3..102853b6f 100644
+--- a/tests/models/test_kimi_k3_akr_attnres.py
++++ b/tests/models/test_kimi_k3_akr_attnres.py
+@@ -340,3 +340,31 @@ def test_fp8_input_needs_e4m3fn(monkeypatch, lib):
+     site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fnuz)
+     assert site.defers(16)
+     assert site.quant_out is False
++
++
++def test_fp8_input_build_failure_falls_back_once(monkeypatch, lib):
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
++    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: True)
++    import aiter
++
++    monkeypatch.setattr(
++        aiter,
++        "get_hip_quant",
++        lambda qt: (lambda x, quant_dtype: ("hipq", x, quant_dtype)),
++        raising=False,
++    )
++    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fn)
++    assert site.defers(16)
++    calls = site.comm.calls
++    real = site.comm.allreduce_attnres_rmsnorm
++
++    def boom(*args, **kw):
++        if kw.get("quant_out"):
++            raise RuntimeError("flydsl compile")
++        return real(*args, **kw)
++
++    site.comm.allreduce_attnres_rmsnorm = boom
++    out, _ = site(*_rows())
++    assert out[0] == "hipq" and site.quant_out is False and len(calls) == 1
++    out, _ = site(*_rows())
++    assert out[0] == "hipq" and len(calls) == 2
+-- 
+2.43.0
+

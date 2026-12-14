@@ -2,7 +2,7 @@ From 42448eded17d1dffe752eb679ae6ee3e9d6d4c6a Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 05:39:41 +0000
-Subject: [PATCH 33/57] feat(kimi-k3): amd_kernels latent-MoE decode chain
+Subject: [PATCH 33/60] feat(kimi-k3): amd_kernels latent-MoE decode chain
  module (ATOM_K3_AKR_MOE)
 
 atom/models/kimi_k3/akr_moe.py binds one KimiSparseMoeBlock to vLLM's

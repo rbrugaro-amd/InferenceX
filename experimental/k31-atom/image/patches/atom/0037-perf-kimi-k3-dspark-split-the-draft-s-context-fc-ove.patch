@@ -2,7 +2,7 @@ From 2cd1f5c61247e9af35c9a7c2a7fef21d0e5dbf9e Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 07:17:27 +0000
-Subject: [PATCH 37/57] perf(kimi-k3 dspark): split the draft's context fc over
+Subject: [PATCH 37/60] perf(kimi-k3 dspark): split the draft's context fc over
  TP (ATOM_K3_DSPARK_FC_TP)
 
 The Kimi-K3 DSpark GQA draft (and the released K3.1 SWA draft) builds its

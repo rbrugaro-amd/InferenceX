@@ -2,7 +2,7 @@ From 9666d80ae609a278c914f2cdc399c7c4f340b3e8 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 05:24:14 +0000
-Subject: [PATCH 11/57] style(tests): black and ruff on the offload
+Subject: [PATCH 11/60] style(tests): black and ruff on the offload
  stream-priority and transfer-timing tests
 
 black (stable) joins two lines; ruff B018 (bare attribute read inside pytest.raises, now `_ = ...`)

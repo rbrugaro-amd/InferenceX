@@ -2,7 +2,7 @@ From 03e98cb54812696f87505f2b56bcfe4088fc07e8 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 08:04:08 +0000
-Subject: [PATCH 57/57] test(pd): CPU tests for the early source registration
+Subject: [PATCH 57/60] test(pd): CPU tests for the early source registration
  (ATOM_PD_EARLY_T0_REGISTER)
 
 Mooncake: a finished source is taken once, keeps its claim and is left out

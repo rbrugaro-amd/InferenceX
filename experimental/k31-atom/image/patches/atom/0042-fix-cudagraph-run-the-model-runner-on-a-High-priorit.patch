@@ -2,7 +2,7 @@ From 1194bcb6b6c990271e85c0f2062cd81107723f6f Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 20:09:15 +0000
-Subject: [PATCH 42/57] fix(cudagraph): run the model runner on a High-priority
+Subject: [PATCH 42/60] fix(cudagraph): run the model runner on a High-priority
  stream (ATOM_HIGH_PRIORITY_COMPUTE_STREAM, port of ROCm/ATOM#2604)
 
 HIP gives every instantiated graph Normal-priority parallel streams and

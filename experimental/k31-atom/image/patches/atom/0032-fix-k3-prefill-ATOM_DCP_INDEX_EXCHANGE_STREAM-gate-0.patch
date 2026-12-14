@@ -2,7 +2,7 @@ From 43f49444331bee47866a791eced7a6c1465530f8 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Sun, 13 Dec 2026 00:11:53 +0000
-Subject: [PATCH 32/57] fix(k3 prefill): ATOM_DCP_INDEX_EXCHANGE_STREAM gate (0
+Subject: [PATCH 32/60] fix(k3 prefill): ATOM_DCP_INDEX_EXCHANGE_STREAM gate (0
  = top-k exchange all-gather on the current stream)
 
 Prefill hang (R13-g1c stall dump): ranks stuck in different collectives on

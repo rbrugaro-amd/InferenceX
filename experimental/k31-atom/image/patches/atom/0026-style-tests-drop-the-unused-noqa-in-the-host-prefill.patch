@@ -2,7 +2,7 @@ From 502d4be0077f2a12ca4e62e9dac5a3d986618f98 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 12:58:18 +0000
-Subject: [PATCH 26/57] style(tests): drop the unused noqa in the host prefill
+Subject: [PATCH 26/60] style(tests): drop the unused noqa in the host prefill
  park test
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

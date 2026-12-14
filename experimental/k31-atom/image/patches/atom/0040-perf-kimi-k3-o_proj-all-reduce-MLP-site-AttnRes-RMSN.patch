@@ -2,7 +2,7 @@ From d118f42e5930b5a2d2255a2b49c0f80d7b2d4994 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 18:50:39 +0000
-Subject: [PATCH 40/57] perf(kimi-k3): o_proj all-reduce + MLP-site AttnRes +
+Subject: [PATCH 40/60] perf(kimi-k3): o_proj all-reduce + MLP-site AttnRes +
  RMSNorm in one launch (ATOM_K3_AKR_ATTNRES_AR)
 
 Each MoE layer's post-attention op all-reduced o_proj's TP partial with the

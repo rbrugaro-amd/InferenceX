@@ -1,0 +1,468 @@
+From ef1bbe3284310aaebea6abc15e5a7c686c4ca0de Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 08:07:37 +0000
+Subject: [PATCH] norm/allreduce_attnres_rmsnorm_h7168_ranks8: per-token FP8
+ output (quant_out)
+
+Kimi-K3.1 decode on ATOM feeds the layer-input AttnRes output to an FP8
+in_proj (KDA layers) and pays a separate per-token quant launch for it
+(4-5 us, 67 a step). quant_out=True makes the kernel store per-token
+e4m3fn codes of the bf16-rounded output and one fp32 scale a row
+(max|y| / 448, saturating conversions), the quant AITER's
+dynamic_per_token_scaled_quant applies to the bf16 output, in the same
+launch: one more wave-max + LDS exchange + barrier in the epilogue (the
+eighth wave joins the barrier). Needs the output norm; no tile-packed form.
+Every other variant is unchanged (a new compile key, an unused arg_scale).
+
+The package exports QUANT_OUT = True for callers to feature-detect it;
+the routed blocker takes quant_out.
+
+UNTESTED on GPU (written on a login node): run
+tests/norm/allreduce_attnres_rmsnorm_h7168_ranks8/test_quant_out.py and
+test_allreduce.py / test_compile.py on 8 GPUs before use.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../host.py                                   |  47 +++++---
+ .../kernel.py                                 | 111 ++++++++++++++----
+ .../norm_math.py                              |  12 ++
+ .../norm/attnres_rmsnorm_common/host.py       |   7 +-
+ .../test_quant_out.py                         |  75 ++++++++++++
+ 5 files changed, 213 insertions(+), 39 deletions(-)
+ create mode 100644 tests/norm/allreduce_attnres_rmsnorm_h7168_ranks8/test_quant_out.py
+
+diff --git a/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/host.py b/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/host.py
+index 3ecae7b..407a294 100644
+--- a/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/host.py
++++ b/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/host.py
+@@ -13,6 +13,9 @@ from . import kernel as K
+ from .ipc import _f32_bits, _run_compiled, exchange
+ from .kernel import BANK_ROWS, BUF_BYTES, H, MAX_ROWS, WORLD
+ 
++# This package serves quant_out (the per-token FP8 output): callers feature-detect it.
++QUANT_OUT = True
++
+ NAME = "norm/allreduce_attnres_rmsnorm_h7168_ranks8"
+ 
+ 
+@@ -31,14 +34,15 @@ def _release(ptr, peer):
+     assert rc == 0, f"HIP buffer release failed: {rc}"
+ 
+ 
+-def _kernel(has_prefix, out_norm, has_bank=True, reduce=True, packed_out=False):
+-    return K.compile_allreduce_attnres_rmsnorm(has_prefix, out_norm, has_bank, reduce, packed_out)
++def _kernel(has_prefix, out_norm, has_bank=True, reduce=True, packed_out=False, quant_out=False):
++    return K.compile_allreduce_attnres_rmsnorm(has_prefix, out_norm, has_bank, reduce, packed_out, quant_out)
+ 
+ 
+ def _mode(comm, partial, prefix, bank, norm_weight, qk_weight, num_blocks, block_write_idx=-1, out_norm_weight=None,
+-          eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False):
++          eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False, quant_out=False):
+     """What a call fixes about its kernel besides the row count (``amd_kernels.warm_up``)."""
+-    return prefix is not None, out_norm_weight is not None, bank is not None, bool(reduce), bool(out_packed)
++    return (prefix is not None, out_norm_weight is not None, bank is not None, bool(reduce), bool(out_packed),
++            bool(quant_out))
+ 
+ 
+ def _sizes(mode):
+@@ -46,16 +50,18 @@ def _sizes(mode):
+ 
+ 
+ def _inputs(mode, n, comm, partial, prefix, bank, norm_weight, qk_weight, num_blocks, block_write_idx=-1,
+-            out_norm_weight=None, eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False):
++            out_norm_weight=None, eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False, quant_out=False):
+     dev = partial.device
+     z = lambda *s: torch.zeros(*s, dtype=torch.bfloat16, device=dev)  # noqa: E731
+     return (comm, z(n, H), None if prefix is None else z(n, H), None if bank is None else z(n, BANK_ROWS, H),
+-            norm_weight, qk_weight, num_blocks, block_write_idx, out_norm_weight, eps, out_norm_eps, reduce, out_packed), {}
++            norm_weight, qk_weight, num_blocks, block_write_idx, out_norm_weight, eps, out_norm_eps, reduce, out_packed,
++            quant_out), {}
+ 
+ 
+ @warm_up.entry(NAME, mode=_mode, sizes=_sizes, inputs=_inputs)
+ def allreduce_attnres_rmsnorm(comm, partial, prefix, bank, norm_weight, qk_weight, num_blocks, block_write_idx=-1,
+-                              out_norm_weight=None, eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False):
++                              out_norm_weight=None, eps=1e-6, out_norm_eps=1e-6, reduce=True, out_packed=False,
++                              quant_out=False):
+     """Reduce ``partial`` over the eight ranks, add ``prefix`` and mix the bank rows (see reference.py).
+ 
+     Returns (out, prefix_out): ``prefix_out`` is ``prefix`` updated in place, or a new tensor when ``prefix`` is None.
+@@ -63,9 +69,12 @@ def allreduce_attnres_rmsnorm(comm, partial, prefix, bank, norm_weight, qk_weigh
+     on every rank and the call communicates nothing. ``out_packed``: ``out`` is [ceil(M / 16) * 16, 7168] in the
+     (16 rows x 32 columns) tile-packed layout of the MFMA GEMMs: the 16 B pack of row r, columns 8j .. 8j + 7 is at
+     byte ((r // 16 * 224 + j // 4) * 64 + j % 4 * 16 + r % 16) * 16; padding rows are not written.
++    ``quant_out``: ``out`` is ``(codes [M, 7168] float8_e4m3fn, scale [M, 1] fp32)``, the per-token FP8 of the bf16
++    output (``codes * scale`` ~ out; AITER's dynamic per-token quant of it, in the same launch). Needs the output norm
++    and no ``out_packed``.
+     """
+     return comm._launch(partial, prefix, bank, norm_weight, qk_weight, num_blocks, block_write_idx, out_norm_weight,
+-                        eps, out_norm_eps, reduce, out_packed)
++                        eps, out_norm_eps, reduce, out_packed, quant_out)
+ 
+ 
+ class AttnResComm:
+@@ -94,7 +103,7 @@ class AttnResComm:
+         dist.barrier(group=group)
+ 
+     def _launch(self, x, prefix, bank, norm_weight, qk_weight, num_blocks, block_write_idx, out_norm_weight, eps,
+-                out_norm_eps, reduce, out_packed):
++                out_norm_eps, reduce, out_packed, quant_out=False):
+         if not self.bufs:
+             raise RuntimeError("communicator is closed")
+         m = x.shape[0]
+@@ -120,11 +129,19 @@ class AttnResComm:
+         elif not 0 <= num_blocks <= bank.shape[1] or not (block_write_idx < 0 or num_blocks <= block_write_idx
+                                                          < bank.shape[1]):
+             raise ValueError("num_blocks <= block_write_idx < bank rows, or block_write_idx < 0")
+-        out = torch.empty(((m + 15) // 16 * 16, H) if out_packed else x.shape, dtype=x.dtype, device=dev)
++        if quant_out and (out_packed or out_norm_weight is None):
++            raise ValueError("quant_out needs the output norm and no out_packed")
++        scale = None
++        if quant_out:
++            out = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev)
++            scale = torch.empty((m, 1), dtype=torch.float32, device=dev)
++        else:
++            out = torch.empty(((m + 15) // 16 * 16, H) if out_packed else x.shape, dtype=x.dtype, device=dev)
+         pout = prefix if prefix is not None else torch.empty_like(x)
+         has_prefix = prefix is not None
+         _run_compiled(
+-            _kernel(has_prefix, out_norm_weight is not None, bank is not None, reduce, bool(out_packed)),
++            _kernel(has_prefix, out_norm_weight is not None, bank is not None, reduce, bool(out_packed),
++                    bool(quant_out)),
+             m, self.rank, x.data_ptr(), self.buf_table.data_ptr(), self.counts.data_ptr(),
+             prefix.data_ptr() if has_prefix else 0, prefix.stride(0) if has_prefix else 0,
+             pout.data_ptr(), pout.stride(0), bank.data_ptr() if bank is not None else 0,
+@@ -132,15 +149,17 @@ class AttnResComm:
+             block_write_idx, norm_weight.data_ptr() if norm_weight is not None else 0,
+             qk_weight.data_ptr() if qk_weight is not None else 0,
+             out_norm_weight.data_ptr() if out_norm_weight is not None else 0, out.data_ptr(),
++            scale.data_ptr() if scale is not None else 0,
+             _f32_bits(eps), _f32_bits(out_norm_eps), torch.cuda.current_stream())
+-        return out, pout
++        return ((out, scale) if quant_out else out), pout
+ 
+     def allreduce_attnres_rmsnorm(self, partial, prefix, bank, norm_weight, qk_weight, num_blocks,
+                                   block_write_idx=-1, out_norm_weight=None, eps=1e-6, out_norm_eps=1e-6, reduce=True,
+-                                  out_packed=False):
++                                  out_packed=False, quant_out=False):
+         """The entry of this package on this communicator."""
+         return allreduce_attnres_rmsnorm(self, partial, prefix, bank, norm_weight, qk_weight, num_blocks,
+-                                         block_write_idx, out_norm_weight, eps, out_norm_eps, reduce, out_packed)
++                                         block_write_idx, out_norm_weight, eps, out_norm_eps, reduce, out_packed,
++                                         quant_out)
+ 
+     def close(self):
+         if not self.bufs:
+diff --git a/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/kernel.py b/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/kernel.py
+index f13567e..9585bd4 100644
+--- a/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/kernel.py
++++ b/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/kernel.py
+@@ -33,9 +33,11 @@ from flydsl._mlir.dialects import arith as _arith
+ from flydsl.expr.typing import T, as_ir_value
+ from flydsl.expr.typing import Vector as Vec
+ 
++from amd_kernels.norm.gemma_rmsnorm_bf16_mxfp8_h6144.quant_math import _cvt_pk_fp8, _set_fp16_ovfl
++
+ from .norm_math import (
+     H, PRELOAD_HINTS, SYS, WORLD, compiler_barrier, exp2, lds_arrive, lds_load16, lds_store16, lds_wait, load_ptrs,
+-    pk_bf16, rsq, sel8, vstore, wave_sum_lane63,
++    pk_bf16, rsq, sel8, vstore, wave_max_lane63, wave_sum_lane63,
+ )
+ 
+ NC = H // 16  # compute threads: thread t owns the 16 B packs of columns 8t and 8(t + NC)
+@@ -56,7 +58,10 @@ PACKED_TILES = 224  # 16 B pack columns of a row / 4: the tile-packed output lay
+ 
+ PART_PRE = 0  # 16 values x 8 wave slots: bank squared norms, bank dots
+ PART_POST = 16  # |u|^2, u . w1, u . mixB, |mixB|^2 (value indices)
+-PART_N = 20 * 8
++PART_AMAX = 20  # the FP8 output's per-wave |y| maximum (quant_out)
++PART_N = 21 * 8
++FP8_MAX = 448.0  # e4m3fn
++AMAX_FLOOR = 1e-10  # an all-zero row quantizes to zeros with a finite scale
+ 
+ 
+ def _unpack(pk):
+@@ -95,6 +100,16 @@ def _any_empty(big, n):
+     return fx.Int32(m) == EMPTY
+ 
+ 
++def _wave_max(l_part, value):
++    """Maximum of the seven wave slots of ``value`` (two 16 B LDS reads)."""
++    a = lds_load16(l_part + value * 32).bitcast(fx.Float32)
++    b = lds_load16(l_part + value * 32 + 16).bitcast(fx.Float32)
++    m = a[0]
++    for v in (a[1], a[2], a[3], b[0], b[1], b[2]):
++        m = (v > m).select(v, m)
++    return m
++
++
+ def _sendable(v):
+     """The pack with a 0xFFFFFFFF dword changed (such a dword is two bf16 NaNs)."""
+     return Vec.from_elements(
+@@ -104,13 +119,19 @@ def _sendable(v):
+ @functools.cache
+ @launcher
+ def compile_allreduce_attnres_rmsnorm(has_prefix: bool, out_norm: bool, has_bank: bool, reduce: bool,
+-                                      packed_out: bool):
++                                      packed_out: bool, quant_out: bool = False):
+     """``reduce``: all-reduce the partials of the eight ranks; otherwise ``arg_x`` is the address of an already
+     reduced bf16 [rows, 7168] delta and no rank communicates. ``has_bank``: mix the bank rows; otherwise the output is
+     the prefix (an add + RMSNorm). ``packed_out``: the output rows are stored in the (16 rows x 32 columns) tile-packed
+-    layout of the MFMA GEMMs, rows padded to a multiple of 16."""
++    layout of the MFMA GEMMs, rows padded to a multiple of 16. ``quant_out``: the output is per-token FP8 e4m3fn
++    instead, codes ``[rows, 7168]`` at ``arg_out`` and one fp32 scale a row at ``arg_scale``: the bf16-rounded output
++    ``y`` (what the bf16 variant stores) over ``max|y| / 448``, saturating -- AITER's per-token dynamic quant of the
++    bf16 output, in the same launch."""
++    if quant_out and packed_out:
++        raise ValueError("quant_out has no tile-packed layout")
+     name = ("allreduce_attnres_rmsnorm_h7168_ranks8" + ("_prefix" if has_prefix else "") + ("_norm" if out_norm else "")
+-            + ("" if has_bank else "_nobank") + ("" if reduce else "_local") + ("_packed" if packed_out else ""))
++            + ("" if has_bank else "_nobank") + ("" if reduce else "_local") + ("_packed" if packed_out else "")
++            + ("_fp8" if quant_out else ""))
+     block = NC + 64 * reduce
+ 
+     @fx.struct
+@@ -138,6 +159,7 @@ def compile_allreduce_attnres_rmsnorm(has_prefix: bool, out_norm: bool, has_bank
+         arg_qk: fx.Int64,
+         arg_ow: fx.Int64,
+         arg_out: fx.Int64,
++        arg_scale: fx.Int64,
+         i32_eps: fx.Int32,
+         i32_oeps: fx.Int32,
+     ):
+@@ -380,25 +402,64 @@ def compile_allreduce_attnres_rmsnorm(has_prefix: bool, out_norm: bool, has_bank
+             if const_expr(out_norm):
+                 rstd = rsq(ssm * inv_h + i32_oeps.bitcast(fx.Float32))
+                 ca, cs = ca * rstd, cs * rstd
+-            if const_expr(packed_out):
+-                orow = at(arg_out, MAX_ROWS * ROW_B)
++            if const_expr(quant_out):
++                _set_fp16_ovfl()  # saturate the e4m3 conversions, as AITER's quant does
++                yb = []
++                amax = fx.Float32(0.0)
++                for p in range_constexpr(PACKS):
++                    if const_expr(has_bank):
++                        lo = mix_b[p][0] * ca + u[p][0] * cs
++                        hi = mix_b[p][1] * ca + u[p][1] * cs
++                    else:
++                        lo, hi = u[p][0] * cs, u[p][1] * cs
++                    if const_expr(out_norm):
++                        lo, hi = lo * w_out[p][0], hi * w_out[p][1]
++                    # the quant reads the bf16-rounded output, as the unfused chain does
++                    ev, od = _unpack(Vec.from_elements([pk_bf16(lo[i], hi[i]) for i in range_constexpr(4)], fx.Int32))
++                    yb.append((ev, od))
++                    for i in range_constexpr(4):
++                        for v in (fx.math.absf(ev[i]), fx.math.absf(od[i])):
++                            amax = (v > amax).select(v, amax)
++                amax = wave_max_lane63(amax)
++                if lane == 63:
++                    part[PART_AMAX * 8 + wave] = amax
++                fx.gpu.barrier()
++                amax = _wave_max(l_part, PART_AMAX)
++                amax = (amax > fx.Float32(AMAX_FLOOR)).select(amax, fx.Float32(AMAX_FLOOR))
++                scale = amax / fx.Float32(FP8_MAX)
++                inv = fx.Float32(FP8_MAX) / amax
++                qrow = at(arg_out + fx.Int64(row) * H, H)
++                for p in range_constexpr(PACKS):
++                    ev, od = yb[p]
++                    q = []
++                    for i in range_constexpr(4):
++                        q += [ev[i] * inv, od[i] * inv]  # column order 8t .. 8t + 7
++                    lo_w = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), q[0], q[1], False), q[2], q[3], True)
++                    hi_w = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), q[4], q[5], False), q[6], q[7], True)
++                    buffer_ops.buffer_store(Vec.from_elements([lo_w, hi_w], fx.Int32), qrow, (tx + p * NC) * 2)
++                if tx == 0:
++                    srow = at(arg_scale, MAX_ROWS * 4)
++                    buffer_ops.buffer_store(scale, srow, row)
+             else:
+-                orow = at(arg_out + fx.Int64(row) * ROW_B, ROW_B)
+-            for p in range_constexpr(PACKS):
+-                if const_expr(has_bank):
+-                    lo = mix_b[p][0] * ca + u[p][0] * cs
+-                    hi = mix_b[p][1] * ca + u[p][1] * cs
+-                else:
+-                    lo, hi = u[p][0] * cs, u[p][1] * cs
+-                if const_expr(out_norm):
+-                    lo, hi = lo * w_out[p][0], hi * w_out[p][1]
+-                opk = Vec.from_elements([pk_bf16(lo[i], hi[i]) for i in range_constexpr(4)], fx.Int32)
+                 if const_expr(packed_out):
+-                    tile_pack = (((row >> 4) * PACKED_TILES + (tx >> 2) + SLICE_T * p) * 64 + (tx & 3) * 16
+-                                 + (row & 15))
+-                    buffer_ops.buffer_store(opk, orow, tile_pack * 4)
++                    orow = at(arg_out, MAX_ROWS * ROW_B)
+                 else:
+-                    buffer_ops.buffer_store(opk, orow, off[p])
++                    orow = at(arg_out + fx.Int64(row) * ROW_B, ROW_B)
++                for p in range_constexpr(PACKS):
++                    if const_expr(has_bank):
++                        lo = mix_b[p][0] * ca + u[p][0] * cs
++                        hi = mix_b[p][1] * ca + u[p][1] * cs
++                    else:
++                        lo, hi = u[p][0] * cs, u[p][1] * cs
++                    if const_expr(out_norm):
++                        lo, hi = lo * w_out[p][0], hi * w_out[p][1]
++                    opk = Vec.from_elements([pk_bf16(lo[i], hi[i]) for i in range_constexpr(4)], fx.Int32)
++                    if const_expr(packed_out):
++                        tile_pack = (((row >> 4) * PACKED_TILES + (tx >> 2) + SLICE_T * p) * 64 + (tx & 3) * 16
++                                     + (row & 15))
++                        buffer_ops.buffer_store(opk, orow, tile_pack * 4)
++                    else:
++                        buffer_ops.buffer_store(opk, orow, off[p])
+ 
+         if const_expr(reduce):
+             if tx >= NC:
+@@ -406,6 +467,8 @@ def compile_allreduce_attnres_rmsnorm(has_prefix: bool, out_norm: bool, has_bank
+                 fx.gpu.barrier()
+                 if const_expr(has_bank or out_norm):
+                     fx.gpu.barrier()
++                if const_expr(quant_out):
++                    fx.gpu.barrier()  # the compute waves' FP8 amax exchange
+             else:
+                 compute()
+         else:
+@@ -416,11 +479,11 @@ def compile_allreduce_attnres_rmsnorm(has_prefix: bool, out_norm: bool, has_bank
+         i32_m: fx.Int32, i32_me: fx.Int32, arg_x: fx.Int64, arg_bufs: fx.Int64, arg_cnt: fx.Int64,
+         arg_pre: fx.Int64, i32_spre: fx.Int32, arg_pout: fx.Int64, i32_spout: fx.Int32, arg_bank: fx.Int64,
+         i32_sbm: fx.Int32, i32_sbr: fx.Int32, i32_nb: fx.Int32, i32_widx: fx.Int32, arg_nw: fx.Int64,
+-        arg_qk: fx.Int64, arg_ow: fx.Int64, arg_out: fx.Int64, i32_eps: fx.Int32, i32_oeps: fx.Int32,
+-        stream: fx.Stream,
++        arg_qk: fx.Int64, arg_ow: fx.Int64, arg_out: fx.Int64, arg_scale: fx.Int64, i32_eps: fx.Int32,
++        i32_oeps: fx.Int32, stream: fx.Stream,
+     ):
+         kernel(i32_me, arg_x, arg_bufs, arg_cnt, arg_pre, i32_spre, arg_pout, i32_spout, arg_bank, i32_sbm,
+-               i32_sbr, i32_nb, i32_widx, arg_nw, arg_qk, arg_ow, arg_out, i32_eps, i32_oeps).launch(
++               i32_sbr, i32_nb, i32_widx, arg_nw, arg_qk, arg_ow, arg_out, arg_scale, i32_eps, i32_oeps).launch(
+             grid=(fx.Int64(i32_m), 1, 1), block=(block, 1, 1), stream=stream)
+ 
+     launch.kernel_name = name
+diff --git a/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/norm_math.py b/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/norm_math.py
+index 3237d88..fdbec80 100644
+--- a/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/norm_math.py
++++ b/amd_kernels/norm/allreduce_attnres_rmsnorm_h7168_ranks8/norm_math.py
+@@ -52,6 +52,18 @@ def wave_sum_lane63(acc):
+     return acc + _dpp_f(acc, 0x143)
+ 
+ 
++def wave_max_lane63(acc):
++    """Maximum of the 64 lanes of a non-negative value, valid in lane 63 (``wave_sum_lane63``'s DPP pattern; the
++    out-of-row sources read 0, which a maximum of non-negative values ignores)."""
++    for sh in (8, 4, 2, 1):
++        v = _dpp_f(acc, 0x110 + sh)
++        acc = (v > acc).select(v, acc)
++    v = _dpp_f(acc, 0x142, row_mask=0xA, old=acc)
++    acc = (v > acc).select(v, acc)
++    v = _dpp_f(acc, 0x143)
++    return (v > acc).select(v, acc)
++
++
+ def rsq(x):
+     return fx.Float32(_rocdl_ops.rsq(T.f32, as_ir_value(x)))
+ 
+diff --git a/amd_kernels/norm/attnres_rmsnorm_common/host.py b/amd_kernels/norm/attnres_rmsnorm_common/host.py
+index 13df67d..60c1a1a 100644
+--- a/amd_kernels/norm/attnres_rmsnorm_common/host.py
++++ b/amd_kernels/norm/attnres_rmsnorm_common/host.py
+@@ -39,7 +39,7 @@ def allreduce_attnres_rmsnorm_shapes() -> frozenset:
+ 
+ def allreduce_attnres_rmsnorm_blocker(comm, partial, prefix, bank, norm_weight, qk_weight, num_blocks,
+                                       block_write_idx=-1, out_norm_weight=None, eps=1e-6, out_norm_eps=1e-6,
+-                                      reduce=True, out_packed=False) -> str | None:
++                                      reduce=True, out_packed=False, quant_out=False) -> str | None:
+     """None when ``comm.allreduce_attnres_rmsnorm`` serves these arguments, else why not."""
+     if not routes.available():
+         return f"{_OP}: needs gfx950 with FlyDSL"
+@@ -73,4 +73,9 @@ def allreduce_attnres_rmsnorm_blocker(comm, partial, prefix, bank, norm_weight,
+     for w in (norm_weight, qk_weight, out_norm_weight):
+         if w is not None and (w.numel() != h or w.dtype != partial.dtype or w.stride(-1) != 1 or w.device != dev):
+             return f"{_OP}: weights must be contiguous bf16 [{h}]"
++    if quant_out:
++        if not getattr(host, "QUANT_OUT", False):
++            return f"{_OP}: this kernel has no FP8 output"
++        if out_packed or out_norm_weight is None:
++            return f"{_OP}: the FP8 output needs the output norm and no out_packed"
+     return None
+diff --git a/tests/norm/allreduce_attnres_rmsnorm_h7168_ranks8/test_quant_out.py b/tests/norm/allreduce_attnres_rmsnorm_h7168_ranks8/test_quant_out.py
+new file mode 100644
+index 0000000..3d607d8
+--- /dev/null
++++ b/tests/norm/allreduce_attnres_rmsnorm_h7168_ranks8/test_quant_out.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""quant_out on eight ranks: the per-token FP8 output is the per-token quant of the bf16 output the same call makes
++without it (codes within one e4m3 step, scale = max|out| / 448 bit for bit), eager and replayed in a graph; prefix
++out and bank write unchanged."""
++import torch
++import torch.distributed as dist
++from amd_kernels.norm.allreduce_attnres_rmsnorm_h7168_ranks8 import AttnResComm
++
++from tests.multi_gpu8 import run_on_8_gpus
++from tests.norm.allreduce_attnres_rmsnorm_h7168_ranks8.workload import CASES, SERVED_ROWS, make
++
++
++def bits(t):
++    return t.contiguous().view(torch.uint8)
++
++
++def quant_reference(out_bf16):
++    """(codes, scale) of AITER's dynamic per-token FP8 quant of a bf16 [M, H]."""
++    y = out_bf16.float()
++    amax = y.abs().amax(-1, keepdim=True).clamp_min(1e-10)
++    scale = amax / 448.0
++    codes = (y * (448.0 / amax)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
++    return codes, scale
++
++
++def check(q, s, out_bf16, tag):
++    codes_ref, scale_ref = quant_reference(out_bf16)
++    assert torch.equal(s, scale_ref), ("scale", tag, float((s - scale_ref).abs().max()))
++    deq, ref = q.float() * s, codes_ref.float() * scale_ref
++    # one e4m3 step (3 mantissa bits) of the row's largest magnitude at most, from x / scale vs x * (1 / scale)
++    tol = 2.0**-3 * ref.abs() + 1e-6 * s
++    assert bool(((deq - ref).abs() <= tol).all()), ("codes", tag)
++    agree = float((bits(q) == bits(codes_ref)).float().mean())
++    assert agree >= 0.999, ("code agreement", tag, agree)
++
++
++def worker(rank, errors):
++    dev = torch.device("cuda", rank)
++    c = AttnResComm(rank, dist.group.WORLD, dev)
++    for m in SERVED_ROWS:
++        for ci, (hp, nb, widx, on) in enumerate(CASES):
++            if not on:
++                continue  # the FP8 output needs the output norm
++            parts, prefix0, bank0, nw, qk, ow = make(m, m * 10 + ci, dev)
++
++            def call(prefix, bank, quant):
++                return c.allreduce_attnres_rmsnorm(parts[rank], prefix if hp else None, bank, nw, qk, nb, widx, ow,
++                                                   quant_out=quant)
++
++            ref_out, ref_pout = call(prefix0.clone(), bank0.clone(), False)
++            prefix, bank = prefix0.clone(), bank0.clone()
++            (q, s), pout = call(prefix, bank, True)
++            torch.cuda.synchronize()
++            tag = (m, hp, nb, widx)
++            assert q.dtype == torch.float8_e4m3fn and q.shape == (m, 7168) and s.shape == (m, 1), tag
++            assert torch.equal(bits(pout), bits(ref_pout)), ("prefix out", tag)
++            check(q, s, ref_out, ("eager",) + tag)
++            g = torch.cuda.CUDAGraph()
++            prefix, bank = prefix0.clone(), bank0.clone()
++            with torch.cuda.graph(g):
++                (gq, gs), _ = call(prefix, bank, True)
++            for it in range(2):
++                prefix.copy_(prefix0)
++                bank.copy_(bank0)
++                g.replay()
++                torch.cuda.synchronize()
++                assert torch.equal(bits(gq), bits(q)) and torch.equal(gs, s), ("replay", it) + tag
++        if rank == 0:
++            print("quant_out PASS rows", m, flush=True)
++    c.close()
++
++
++def test_quant_out_contract():
++    run_on_8_gpus(worker, timeout=600)
+-- 
+2.43.0
+

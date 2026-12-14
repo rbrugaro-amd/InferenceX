@@ -1,0 +1,230 @@
+From 1552165004aa5f6f383973e6b5bf53bef4f75beb Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 08:07:28 +0000
+Subject: [PATCH 59/60] perf(kimi-k3): the input AttnRes writes the KDA
+ in_proj's FP8 input (ATOM_K3_AKR_ATTNRES_INPUT_FP8, default off)
+
+With ATOM_K3_AKR_ATTNRES_INPUT the fused all-reduce + AttnRes + RMSNorm
+at a KDA layer's input returns bf16, and a separate
+dynamic_per_token_scaled_quant (4.2-4.9 us + a launch gap) makes the FP8
+input of the FP8 in_proj: 67 launches a step on the critical path.
+
+The flag asks the kernel for its FP8 output instead (amd_kernels
+quant_out: per-token e4m3fn codes of the bf16-rounded output, scale =
+max|y| / 448, in the same launch). It needs an amd_kernels with
+quant_out (branch infx/v2/akr-decode, mounted over the image's package);
+without one, with a non-e4m3fn quant dtype or for a declined call, the
+site keeps bf16 + the separate quant.
+
+Expected -0.25 to -0.35 ms a decode step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/models/kimi_k3/akr_attnres.py       | 47 +++++++++++++
+ tests/models/test_kimi_k3_akr_attnres.py | 86 ++++++++++++++++++++++--
+ 2 files changed, 126 insertions(+), 7 deletions(-)
+
+diff --git a/atom/models/kimi_k3/akr_attnres.py b/atom/models/kimi_k3/akr_attnres.py
+index 2eb33e848..96c7406a8 100644
+--- a/atom/models/kimi_k3/akr_attnres.py
++++ b/atom/models/kimi_k3/akr_attnres.py
+@@ -191,6 +191,24 @@ def input_enabled() -> bool:
+     return os.environ.get("ATOM_K3_AKR_ATTNRES_INPUT", "0") == "1"
+ 
+ 
++def input_fp8_enabled() -> bool:
++    """``ATOM_K3_AKR_ATTNRES_INPUT_FP8`` (default off): where the input site
++    folds a per-token FP8 quant for its consumer (the KDA in_proj), the fused
++    kernel writes the FP8 codes + per-row scale itself (amd_kernels
++    ``quant_out``, an overlay of the norm package) instead of a bf16 output
++    and a separate ``dynamic_per_token_scaled_quant`` launch (4-5 us at every
++    KDA layer)."""
++    return os.environ.get("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "0") == "1"
++
++
++def _kernel_quant_out() -> bool:
++    try:
++        from amd_kernels.norm.allreduce_attnres_rmsnorm_h7168_ranks8 import host
++    except Exception:  # noqa: BLE001
++        return False
++    return bool(getattr(host, "QUANT_OUT", False))
++
++
+ class InputSite:
+     """Layer ``layer``'s self-attention site fed by ``prev``'s deferred MoE
+     partial. Bound on first use (collective); ``reason`` when it cannot."""
+@@ -219,6 +237,20 @@ class InputSite:
+             self.chain = chain
+             self.site = site
+             self.quant = site.out_quant_dtype
++            # The kernel's FP8 output is e4m3fn with a per-row fp32 scale.
++            self.quant_out = (
++                self.quant is not None
++                and input_fp8_enabled()
++                and self.quant == torch.float8_e4m3fn
++                and _kernel_quant_out()
++            )
++            if self.quant is not None and input_fp8_enabled() and not self.quant_out:
++                _log_once(
++                    "attnres-in-fp8-off",
++                    "Kimi-K3 fused AttnRes FP8 output off: needs e4m3fn and an "
++                    "amd_kernels with quant_out (quant dtype %s)",
++                    self.quant,
++                )
+             closes = site.block_size is not None and (
+                 site.layer_idx % site.block_size == 0
+             )
+@@ -290,6 +322,21 @@ class InputSite:
+             self.eps,
+             self.out_eps,
+         )
++        quant_out = getattr(self, "quant_out", False)
++        if quant_out:
++            why = _lib().allreduce_attnres_rmsnorm_blocker(
++                self.comm, *args, quant_out=True
++            )
++            if why is None:
++                (codes, scale), pout = self.comm.allreduce_attnres_rmsnorm(
++                    *args, quant_out=True
++                )
++                _log_once(
++                    "attnres-in-fp8:on",
++                    "Kimi-K3 fused AttnRes writes the KDA in_proj's FP8 input "
++                    "(per-token quant in the same launch)",
++                )
++                return (codes, scale), (None if self.write_idx >= 0 else pout)
+         why = _lib().allreduce_attnres_rmsnorm_blocker(self.comm, *args)
+         if why is not None:
+             # the partial still needs its all-reduce: the stock site on the sum
+diff --git a/tests/models/test_kimi_k3_akr_attnres.py b/tests/models/test_kimi_k3_akr_attnres.py
+index 214395a05..4e2d263e3 100644
+--- a/tests/models/test_kimi_k3_akr_attnres.py
++++ b/tests/models/test_kimi_k3_akr_attnres.py
+@@ -40,6 +40,7 @@ class Site:
+ class Lib:
+     def __init__(self, available=True, why=None):
+         self._available, self.why, self.blocked = available, why, []
++        self.why_fp8 = None
+ 
+     def available(self):
+         return self._available
+@@ -48,17 +49,19 @@ class Lib:
+         assert hidden == H
+         return Comm()
+ 
+-    def allreduce_attnres_rmsnorm_blocker(self, comm, *args):
+-        self.blocked.append(args)
+-        return self.why
++    def allreduce_attnres_rmsnorm_blocker(self, comm, *args, **kw):
++        self.blocked.append((args, kw) if kw else args)
++        return self.why_fp8 if kw.get("quant_out") else self.why
+ 
+ 
+ class Comm:
+     def __init__(self):
+         self.calls = []
+ 
+-    def allreduce_attnres_rmsnorm(self, *args):
+-        self.calls.append(args)
++    def allreduce_attnres_rmsnorm(self, *args, **kw):
++        self.calls.append((args, kw) if kw else args)
++        if kw.get("quant_out"):
++            return ("codes", "scale"), "prefix"
+         return "out", "prefix"
+ 
+ 
+@@ -143,7 +146,9 @@ class InSite(Site):
+         return "stock", "stock-prefix"
+ 
+ 
+-def pair(monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True):
++def pair(
++    monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True, quant=None
++):
+     from atom.models.kimi_k3 import akr_moe
+ 
+     monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT", "1")
+@@ -158,7 +163,7 @@ def pair(monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True
+         _forward_pre_hooks={},
+     )
+     cur = NS(
+-        self_attention_attn_res=InSite(layer_idx),
++        self_attention_attn_res=InSite(layer_idx, quant=quant),
+         hidden_size=H,
+         layer_idx=layer_idx,
+     )
+@@ -268,3 +273,70 @@ def test_pairing_leaves_the_module_tree_alone(monkeypatch):
+     assert layers[0]._akr_next is layers[1] and layers[1]._akr_next is layers[2]
+     assert layers[0]._akr_input is None and layers[2]._akr_input.prev is layers[1]
+     assert not layers[0]._modules and set(ctx) == {"model.layers.1", "model.layers.2"}
++
++
++# ---- ATOM_K3_AKR_ATTNRES_INPUT_FP8 -------------------------------------------
++
++
++def test_input_fp8_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", raising=False)
++    assert not akr_attnres.input_fp8_enabled()
++
++
++def _rows():
++    return torch.zeros(16, H), torch.zeros(16, H), torch.zeros(16, 8, H)
++
++
++@pytest.mark.parametrize("kernel_has_it", [True, False])
++def test_fp8_input_comes_from_the_fused_kernel(monkeypatch, lib, kernel_has_it):
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
++    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: kernel_has_it)
++    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fn)
++    assert site.defers(16)
++    if not kernel_has_it:
++        # an amd_kernels without quant_out: the bf16 call + the separate quant
++        import aiter
++
++        monkeypatch.setattr(
++            aiter,
++            "get_hip_quant",
++            lambda qt: (lambda x, quant_dtype: ("hipq", x, quant_dtype)),
++            raising=False,
++        )
++        out, _ = site(*_rows())
++        assert out[0] == "hipq" and out[1] == "out"
++        ((args),) = site.comm.calls
++        assert not isinstance(args[-1], dict)
++        return
++    out, prefix_out = site(*_rows())
++    assert out == ("codes", "scale") and prefix_out == "prefix"
++    ((args, kw),) = site.comm.calls
++    assert kw == {"quant_out": True}
++
++
++def test_fp8_input_declined_falls_back_to_bf16_and_quant(monkeypatch, lib):
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
++    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: True)
++    import aiter
++
++    monkeypatch.setattr(
++        aiter,
++        "get_hip_quant",
++        lambda qt: (lambda x, quant_dtype: ("hipq", x, quant_dtype)),
++        raising=False,
++    )
++    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fn)
++    assert site.defers(16)
++    lib.why_fp8 = "allreduce_attnres_rmsnorm: this kernel has no FP8 output"
++    out, _ = site(*_rows())
++    assert out[0] == "hipq" and out[1] == "out"
++    (args,) = site.comm.calls
++    assert not isinstance(args[-1], dict)
++
++
++def test_fp8_input_needs_e4m3fn(monkeypatch, lib):
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT_FP8", "1")
++    monkeypatch.setattr(akr_attnres, "_kernel_quant_out", lambda: True)
++    site, _ = pair(monkeypatch, lib, quant=torch.float8_e4m3fnuz)
++    assert site.defers(16)
++    assert site.quant_out is False
+-- 
+2.43.0
+

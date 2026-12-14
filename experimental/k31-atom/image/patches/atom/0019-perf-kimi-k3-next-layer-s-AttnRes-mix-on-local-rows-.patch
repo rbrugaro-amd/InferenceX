@@ -2,7 +2,7 @@ From 98152969e4a58f6a16cbc24161a88f31b8aa32ae Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 09:21:52 +0000
-Subject: [PATCH 19/57] perf(kimi-k3): next layer's AttnRes mix on local rows
+Subject: [PATCH 19/60] perf(kimi-k3): next layer's AttnRes mix on local rows
  in the TP8 row tail (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES, default off)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

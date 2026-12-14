@@ -2,7 +2,7 @@ From 400d5ad2b3e209b686a09da83b0293f394cf50db Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:45:53 +0000
-Subject: [PATCH 50/57] feat(scheduler): finish a held P/D handoff from an
+Subject: [PATCH 50/60] feat(scheduler): finish a held P/D handoff from an
  early copy of its T0
 
 Under deferred output a P/D producer's handoff request (max_tokens 1) is held

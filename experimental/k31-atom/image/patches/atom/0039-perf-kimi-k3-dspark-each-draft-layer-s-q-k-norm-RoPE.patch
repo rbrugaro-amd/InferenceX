@@ -2,7 +2,7 @@ From 14f5fa429443094cf9cceb70c0029391d1f765e3 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 07:28:04 +0000
-Subject: [PATCH 39/57] perf(kimi-k3 dspark): each draft layer's q/k norm +
+Subject: [PATCH 39/60] perf(kimi-k3 dspark): each draft layer's q/k norm +
  RoPE + K/V write in one launch (ATOM_K3_DSPARK_QK_FUSED)
 
 Each of the DSpark GQA draft's 5 layers runs, between its qkv GEMM and its

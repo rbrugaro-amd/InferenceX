@@ -2,7 +2,7 @@ From ee5b5ff389c1af407f57832c180ee9b5f1cddf76 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:43:11 +0000
-Subject: [PATCH 47/57] feat(state-ckpt): ATOM_STATE_TIER_DEMAND checkpoints
+Subject: [PATCH 47/60] feat(state-ckpt): ATOM_STATE_TIER_DEMAND checkpoints
  the state where the tier's KV ends (default off)
 
 R13h (Kimi-K3.1 P/D C64, lmcache_offload under `multi`): 33 of the 73 whole-context
