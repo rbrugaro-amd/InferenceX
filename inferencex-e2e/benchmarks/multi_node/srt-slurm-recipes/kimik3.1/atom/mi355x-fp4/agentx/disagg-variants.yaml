@@ -303,3 +303,7 @@ override_1p2d_tp8dcp8_c64:
         gpu-memory-utilization: 0.90
         max-num-seqs: 18
         cudagraph-capture-sizes: "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24]"
+  benchmark:
+    env:
+      # Prefill only: LMCACHE_MAX_LOCAL_CPU_SIZE 72 + OFFLOAD_STATE_CPU_SIZE 48 GiB per rank, 8 ranks.
+      KV_OFFLOAD_DRAM_SIZE: '960GiB'

@@ -28,7 +28,7 @@ docker rm -f $NAME >/dev/null 2>&1 || true
 echo "serve.sh: $NODE ($ROLE) on $MYIP image $IMAGE $(date -u +%FT%TZ)"
 echo "argv: ${ARGV[*]}" > $RUN_DIR/$NODE/command.txt
 docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$IMAGE" > $RUN_DIR/$NODE/image.txt
-docker run -d --name $NAME --network host --ipc host --cap-add SYS_NICE --cap-add SYS_PTRACE --cap-add IPC_LOCK \
+docker run -d --init --name $NAME --network host --ipc host --cap-add SYS_NICE --cap-add SYS_PTRACE --cap-add IPC_LOCK \
   --cap-add NET_RAW --security-opt seccomp=unconfined --device /dev/kfd --device /dev/dri --device /dev/infiniband \
   --group-add video --ulimit memlock=-1 --ulimit nofile=1048576:1048576 --shm-size 256g \
   $DATA_MOUNTS -v $RUN_DIR/$NODE:/logs -v $NODE_SCRATCH:/scratch $SITE_DOCKER_ARGS \
