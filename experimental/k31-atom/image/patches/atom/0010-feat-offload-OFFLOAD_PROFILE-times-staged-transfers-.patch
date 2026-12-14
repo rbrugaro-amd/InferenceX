@@ -2,7 +2,7 @@ From ae850ac9ac23c672a3d87b891cc2543779d3d537 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Wed, 9 Dec 2026 23:11:35 +0000
-Subject: [PATCH 10/60] feat(offload): OFFLOAD_PROFILE times staged transfers
+Subject: [PATCH 10/63] feat(offload): OFFLOAD_PROFILE times staged transfers
  with GPU events
 
 [OFFLOAD-SAVE-PROF] / [OFFLOAD-LOAD-PROF] have always printed pack_ms,

@@ -2,7 +2,7 @@ From 104344beb6598491244080c0b08126fb416325bc Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 08:08:36 +0000
-Subject: [PATCH 60/60] fix(kimi-k3): ATOM_K3_AKR_ATTNRES_INPUT_FP8 falls back
+Subject: [PATCH 60/63] fix(kimi-k3): ATOM_K3_AKR_ATTNRES_INPUT_FP8 falls back
  to bf16 + quant when the FP8 kernel does not build
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

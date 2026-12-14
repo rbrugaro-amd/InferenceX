@@ -2,7 +2,7 @@ From ec949bcd574a839018e09d147b084b5f6ab192d2 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 07:14:21 +0000
-Subject: [PATCH 36/60] feat(kimi-k3): DSA decode W_UV + DCP LSE combine +
+Subject: [PATCH 36/63] feat(kimi-k3): DSA decode W_UV + DCP LSE combine +
  output gate in one launch (ATOM_K3_DSA_FUSED_COMBINE)
 
 A DSA layer's DCP decode tail ran the V up-projection of all 96 heads

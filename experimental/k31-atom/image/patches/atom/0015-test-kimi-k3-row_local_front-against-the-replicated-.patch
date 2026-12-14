@@ -2,7 +2,7 @@ From 79dd9e3b9e592e101eea9276bed32ea3a47a1dac Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 09:17:46 +0000
-Subject: [PATCH 15/60] test(kimi-k3): row_local_front against the replicated
+Subject: [PATCH 15/63] test(kimi-k3): row_local_front against the replicated
  router/latent GEMMs on 8 GPUs
 
 8-rank spawn on the production TP group with Kimi-K3.1's router gate

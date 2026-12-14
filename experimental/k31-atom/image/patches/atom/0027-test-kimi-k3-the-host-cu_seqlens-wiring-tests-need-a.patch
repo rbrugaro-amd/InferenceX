@@ -2,7 +2,7 @@ From 61b6d6ae455fb5191ba8631aa691e0a0fa2a1029 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 13:00:06 +0000
-Subject: [PATCH 27/60] test(kimi-k3): the host cu_seqlens wiring tests need a
+Subject: [PATCH 27/63] test(kimi-k3): the host cu_seqlens wiring tests need a
  GPU to import the model
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

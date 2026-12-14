@@ -2,7 +2,7 @@ From e687e68ae2bc2684cc5c58406195643af3d984c4 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:42:34 +0000
-Subject: [PATCH 46/60] feat(offload): ATOM_TIER_LOOKUP_LOG logs each
+Subject: [PATCH 46/63] feat(offload): ATOM_TIER_LOOKUP_LOG logs each
  admission's tier/state lookup outcome (default off)
 
 One INFO `[TIER-LOOKUP]` line per committed prefill admission (record_allocation):

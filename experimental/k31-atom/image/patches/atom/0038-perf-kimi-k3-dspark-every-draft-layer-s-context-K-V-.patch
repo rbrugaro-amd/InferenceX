@@ -2,7 +2,7 @@ From c1968842521d096e42f7f26d626704bee35f21ab Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 07:20:35 +0000
-Subject: [PATCH 38/60] perf(kimi-k3 dspark): every draft layer's context K/V
+Subject: [PATCH 38/63] perf(kimi-k3 dspark): every draft layer's context K/V
  write in one launch (ATOM_K3_DSPARK_CTX_KV_FUSED)
 
 The Kimi-K3 DSpark GQA draft writes the projected target context into each

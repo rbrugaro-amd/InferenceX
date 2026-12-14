@@ -2,7 +2,7 @@ From 2cb705aaea3a0777271c45b113055c94d07d5d7f Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 05:24:07 +0000
-Subject: [PATCH 44/60] feat(state-offload): OFFLOAD_STATE_SUPERSEDE in envs.py
+Subject: [PATCH 44/63] feat(state-offload): OFFLOAD_STATE_SUPERSEDE in envs.py
  and the env docs, with CPU tests
 
 The ported supersede read its flag with os.environ in state_offload.py. Register it in

@@ -2,7 +2,7 @@ From 9759babd18fc2226c61f767c2caa4c918719a7b3 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Sat, 12 Dec 2026 05:35:34 +0000
-Subject: [PATCH 31/60] feat(state-ckpt): ATOM_SCHED_DROP_SUPERSEDED_CKPT
+Subject: [PATCH 31/63] feat(state-ckpt): ATOM_SCHED_DROP_SUPERSEDED_CKPT
  releases superseded PAGE anchors (port of ROCm/ATOM #4372, default off)
 
 Releases an earlier turn's PAGE prompt-end anchor once a deeper image on the

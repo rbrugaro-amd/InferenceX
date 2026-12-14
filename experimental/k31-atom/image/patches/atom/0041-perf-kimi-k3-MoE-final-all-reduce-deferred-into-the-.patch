@@ -2,7 +2,7 @@ From bf76bcae37334a38f5dcde324c2898d2c7d1fe8a Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 19:14:13 +0000
-Subject: [PATCH 41/60] perf(kimi-k3): MoE final all-reduce deferred into the
+Subject: [PATCH 41/63] perf(kimi-k3): MoE final all-reduce deferred into the
  next layer's input AttnRes (ATOM_K3_AKR_ATTNRES_INPUT)
 
 vLLM's other use of norm/allreduce_attnres_rmsnorm_h7168_ranks8: the latent

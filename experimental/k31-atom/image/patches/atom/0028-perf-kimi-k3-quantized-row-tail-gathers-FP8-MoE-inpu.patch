@@ -2,7 +2,7 @@ From a96e87fa087fd589fc993ab829103e1f3211e0ba Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 18:03:42 +0000
-Subject: [PATCH 28/60] perf(kimi-k3): quantized row-tail gathers: FP8 MoE
+Subject: [PATCH 28/63] perf(kimi-k3): quantized row-tail gathers: FP8 MoE
  input, owner-routed MXFP4 wire, grouped gathers (default off)
 
 With ATOM_K3_ROW_TAIL_LOCAL_FRONT, the row tail's two remaining large gathers

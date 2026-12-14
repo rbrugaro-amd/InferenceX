@@ -2,7 +2,7 @@ From 72e7a247f4ef368a6dbcbf2cfe52f0433b6dc57f Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 08:04:08 +0000
-Subject: [PATCH 55/60] feat(pd): connectors hand a finished source's
+Subject: [PATCH 55/63] feat(pd): connectors hand a finished source's
  registration over early
 
 `take_early_saves(req_ids)` on the scheduler-side connector (None in the

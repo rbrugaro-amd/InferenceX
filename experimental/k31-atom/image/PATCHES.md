@@ -3,7 +3,7 @@
 Applied in file order by `image/Dockerfile`: amd_kernels over b0f594c, aiter over `/app/aiter-test` (641abec0c), then
 ATOM over `/app/ATOM` (4677a6122), then the Mooncake diff over the base's Mooncake 206d6340 tree. Sources:
 `rbrugaro-amd/aiter` `infx/v2/aiter-rocm10`, `rbrugaro-amd/ATOM` `infx/v2/bundle2-lin` (= `infx/v2/k31-rocm10` +
-`infx/v2/tier-state` + `infx/v2/handoff` + `infx/v2/decode`), amd-kernels `infx/v2/akr-decode`. Every behaviour change is behind an env flag unless the row says "always"; the recipe sets the flags.
+`infx/v2/tier-state` + `infx/v2/handoff` + `infx/v2/decode`, as `infx/v2/bundle3-lin`), amd-kernels `infx/v2/akr-decode`. Every behaviour change is behind an env flag unless the row says "always"; the recipe sets the flags.
 
 Upstream status checked 2026-12-14. Candidate = worth proposing upstream (generic, measured or clearly correct).
 
@@ -52,6 +52,8 @@ Dropped as dead experiments: stream priority, `DEFER_SYNC_SCHEDULE`, `ANCHOR_TIE
 
 | 0058 | DSA decode sparse MLA on vLLM's FlyDSL many-head kernel; keeps the asm path if it does not build | `ATOM_K3_DSA_FLYDSL_MLA=1` or `fp8pv` | DCP decode | port of vLLM's in-tree kernel | after A/B |
 | 0059-0060 | input AttnRes writes the KDA in_proj FP8 input (needs amd_kernels 0001; falls back to bf16 + quant) | `ATOM_K3_AKR_ATTNRES_INPUT_FP8` | TP8 decode | local | after A/B |
+| 0061, 0063 | supersede keeps each chain's last two state images (siblings and rewritten tails resume from the older one) | `OFFLOAD_STATE_SUPERSEDE_LAG` | prefill | local | with 0043 |
+| 0062 | `[TIER-LOOKUP]` carries the server request id | with `ATOM_TIER_LOOKUP_LOG` | prefill | local | with 0046 |
 
 ## amd_kernels (over b0f594c)
 

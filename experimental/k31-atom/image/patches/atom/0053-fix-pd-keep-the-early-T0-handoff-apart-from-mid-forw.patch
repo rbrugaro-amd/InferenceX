@@ -2,7 +2,7 @@ From 5a2f44fcd118c7d6dfcf36a35f460f48bcfcdc8d Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:47:16 +0000
-Subject: [PATCH 53/60] fix(pd): keep the early T0 handoff apart from
+Subject: [PATCH 53/63] fix(pd): keep the early T0 handoff apart from
  mid-forward tier loads
 
 An early T0 finish frees a request's live state slot and unprotected blocks

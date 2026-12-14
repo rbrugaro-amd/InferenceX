@@ -2,7 +2,7 @@ From 7c83c62804d408d76a6978fbcb277cf510f4a42e Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 18:03:43 +0000
-Subject: [PATCH 29/60] test(kimi-k3): quantized row-tail gathers on CPU ranks
+Subject: [PATCH 29/63] test(kimi-k3): quantized row-tail gathers on CPU ranks
  and 8 GPUs
 
 CPU (8 simulated ranks): byte round trips, gather_parts, grouped / declined /

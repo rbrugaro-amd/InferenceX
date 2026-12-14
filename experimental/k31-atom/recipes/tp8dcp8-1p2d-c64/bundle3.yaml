@@ -5,10 +5,11 @@ roles:
       ATOM_PD_EARLY_T0_HANDOFF: '1'
       ATOM_PD_EARLY_T0_REGISTER: '1'
       OFFLOAD_STATE_SUPERSEDE: '1'
-      OFFLOAD_STATE_CPU_SIZE: '24'
+      OFFLOAD_STATE_CPU_SIZE: '40'
       ATOM_STATE_TIER_DEMAND: '1'
       ATOM_TIER_LOOKUP_LOG: '1'
       LMCACHE_MAX_LOCAL_CPU_SIZE: '112'
+      OFFLOAD_STATE_SUPERSEDE_LAG: '1'
     args:
       gpu-memory-utilization: 0.92
   decode:
@@ -17,7 +18,7 @@ roles:
       ATOM_K3_AKR_ATTNRES_INPUT_FP8: '1'
 benchmark:
   env:
-    KV_OFFLOAD_DRAM_SIZE: 1088GiB
+    KV_OFFLOAD_DRAM_SIZE: 1216GiB
 frontend:
   args:
     decode-policy: power_of_two

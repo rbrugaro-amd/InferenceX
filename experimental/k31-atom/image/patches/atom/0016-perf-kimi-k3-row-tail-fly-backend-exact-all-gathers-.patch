@@ -2,7 +2,7 @@ From 43368c33dc6349f1a472a64c5d925c06b3e8ed6a Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 09:19:15 +0000
-Subject: [PATCH 16/60] perf(kimi-k3): row-tail fly backend: exact all-gathers
+Subject: [PATCH 16/63] perf(kimi-k3): row-tail fly backend: exact all-gathers
  on ca's IPC gather (ATOM_K3_ROW_TAIL_FLY_AG_CA, default off)
 
 With ATOM_K3_ROW_TAIL_COMM=fly every row-tail all-gather that is not

@@ -2,7 +2,7 @@ From adb1950fb5f061807fef63096a8716cc2eef17c9 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 08:04:08 +0000
-Subject: [PATCH 56/60] feat(pd): register an early-finished source on the
+Subject: [PATCH 56/63] feat(pd): register an early-finished source on the
  workers at once (ATOM_PD_EARLY_T0_REGISTER)
 
 With ATOM_PD_EARLY_T0_HANDOFF a handoff request finishes, and P answers the

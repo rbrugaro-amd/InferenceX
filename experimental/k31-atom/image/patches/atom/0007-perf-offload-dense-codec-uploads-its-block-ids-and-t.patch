@@ -1,7 +1,7 @@
 From 45c5d13e82f9198d76e3b3041fea3014c6358da3 Mon Sep 17 00:00:00 2001
 From: Yi <hyi@amd.com>
 Date: Sun, 6 Dec 2026 19:02:29 +0800
-Subject: [PATCH 07/60] perf(offload): dense codec uploads its block ids and
+Subject: [PATCH 07/63] perf(offload): dense codec uploads its block ids and
  tile table without draining the forward stream
 
 prepare_chunk_major_groups copied its metadata from pageable memory with a

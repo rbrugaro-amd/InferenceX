@@ -1,0 +1,208 @@
+From f064faa16bd58b5f5830178628a5208a8c547ab0 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 10:35:21 +0000
+Subject: [PATCH 61/63] feat(state-offload): OFFLOAD_STATE_SUPERSEDE_LAG keeps
+ each chain's last two CPU state images (default off)
+
+Run 20261214T0851Z (b1: supersede on, 24 GiB state, 112 GiB LMCache): 131 admissions
+recomputed >= 8K tokens with `no_rung_above_hbm` (KV in LMCache, no state image on a
+boundary it can serve), 4.9 M excess tokens of the 5.4 M left against vLLM. Joined to
+the client trace by [TIER-LOOKUP] line:
+- 62 sibling/fork first turns: for 61 an earlier request had placed an image at that
+  exact boundary minutes before (all but 5 under 10 min). 26 of them were a parent's
+  prompt-end anchor that the parent's next turn had resumed from and so released
+  (mode 1 releases the resumed-from image as soon as the successor lands).
+- 32 continuations whose prompt rewrote the previous prompt's tail (the previous anchor
+  sits above where the new prompt diverges): 19 would resume from turn k-2's anchor,
+  already released, recomputing ~1-3K instead of the whole context.
+
+With OFFLOAD_STATE_SUPERSEDE_LAG=1 a superseded image is held under its successor and
+released only when the successor is superseded in turn, so each chain keeps its last
+two images. At release time the held image is re-checked: a fork that resumed from it
+meanwhile makes it shared and it stays. Cost: up to one more image per live chain.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/state_offload.py        | 35 ++++++++++-
+ atom/utils/envs.py                        |  6 ++
+ docs/environment_variables.md             |  1 +
+ tests/test_state_offload_supersede_lag.py | 73 +++++++++++++++++++++++
+ 4 files changed, 113 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_state_offload_supersede_lag.py
+
+diff --git a/atom/model_engine/state_offload.py b/atom/model_engine/state_offload.py
+index 5f5c4091a..a7ae6034e 100644
+--- a/atom/model_engine/state_offload.py
++++ b/atom/model_engine/state_offload.py
+@@ -211,6 +211,16 @@ class StateOffloadIndex:
+         self.supersede_skipped_busy = 0
+         self.supersede_withdrawn = 0
+         self.releases_published = 0
++        # OFFLOAD_STATE_SUPERSEDE_LAG: release one image later. A superseded
++        # predecessor is held under its successor and released only when the
++        # successor is superseded in turn, so every chain keeps its last TWO
++        # images. The older one is what a fork from the previous turn's prompt
++        # end (a subagent) and a next turn that rewrites the tail of the
++        # previous prompt resume from; R13h-b1 lost both to the immediate
++        # release. successor hash -> (held predecessor, its req_id).
++        self.supersede_lag = envs.OFFLOAD_STATE_SUPERSEDE_LAG
++        self._lag_held: OrderedDict[int, tuple[int, object]] = OrderedDict()
++        self.supersede_lag_held = 0
+         if self.supersede_mode:
+             logger.info(
+                 "state offload: OFFLOAD_STATE_SUPERSEDE=%d -- a request's new "
+@@ -601,12 +611,31 @@ class StateOffloadIndex:
+                         self._supersede_on_store.popitem(last=False)
+                     continue
+                 if self._may_supersede(pred, req_id):
+-                    self._release(pred)
++                    self._supersede(pred, h, req_id)
+         late = self._supersede_on_store.pop(h, None)
+         if late is not None:
+             succ, req_id = late
+             if succ in self.hashes and self._may_supersede(h, req_id):
+-                self._release(h)
++                self._supersede(h, succ, req_id)
++
++    def _supersede(self, pred: int, succ: int, req_id) -> None:
++        """Release `pred`, superseded by `succ` -- now, or under
++        OFFLOAD_STATE_SUPERSEDE_LAG once `succ` is superseded in turn. The
++        held image is re-checked then: a request that resumed from it in the
++        meantime (a fork) makes it shared, and it stays."""
++        if not self.supersede_lag:
++            self._release(pred)
++            return
++        older = self._lag_held.pop(pred, None)
++        if older is not None:
++            o, o_req = older
++            if self._may_supersede(o, o_req):
++                self._release(o)
++        self._lag_held.pop(succ, None)
++        self._lag_held[succ] = (pred, req_id)
++        self.supersede_lag_held += 1
++        while len(self._lag_held) > _LINEAGE_CAP:
++            self._lag_held.popitem(last=False)
+ 
+     def _release(self, h: int) -> None:
+         """Drop `h` here and ask the worker to free its bytes."""
+@@ -696,6 +725,8 @@ class StateOffloadIndex:
+             "supersede_skipped_shared": self.supersede_skipped_shared,
+             "supersede_skipped_grid": self.supersede_skipped_grid,
+             "supersede_skipped_busy": self.supersede_skipped_busy,
++            # OFFLOAD_STATE_SUPERSEDE_LAG: releases deferred by one image.
++            "supersede_lag_held": self.supersede_lag_held,
+             # Superseded, then stored again before the release was published
+             # (the release was withdrawn; the image is live again).
+             "supersede_withdrawn": self.supersede_withdrawn,
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 319d2669d..5e5268c82 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -2108,6 +2108,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "OFFLOAD_STATE_SUPERSEDE": lambda: max(
+         0, _int_env_or_default("OFFLOAD_STATE_SUPERSEDE", 0)
+     ),
++    # With OFFLOAD_STATE_SUPERSEDE: release a predecessor only when its
++    # successor is superseded in turn, so every chain keeps its last two images
++    # (forks from the previous prompt end, tail-rewriting next turns).
++    "OFFLOAD_STATE_SUPERSEDE_LAG": lambda: _flag_env(
++        "OFFLOAD_STATE_SUPERSEDE_LAG", "0"
++    ),
+     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
+     # Unset derives the size from the KV geometry.
+     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 44431fbfc..156945f1a 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -621,6 +621,7 @@ derive a bound.
+ | **ATOM_KDA_HOST_CU_SEQLENS** | bool | 0 | Kimi-K3 KDA prefill: pass the chunk kernel (`chunk_kimi_delta_attn`) a CPU copy of its `cu_seqlens` (`cu_seqlens_cpu`): the step's query start offsets from the host buffer, or a checkpointing step's head-range offsets. The FlashKDA path then plans from it instead of reading the device tensor back, a host sync at the first KDA layer of every prefill step that waits for the work queued ahead of it. Needs an aiter whose `chunk_kimi_delta_attn` takes `cu_seqlens_cpu`. An empty value reads as off. |
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
+ | **OFFLOAD_STATE_SUPERSEDE** | int | 0 | Kimi-K3 CPU state tier (`lmcache_offload` with a state tier). `1`: when a request's new state image lands, the image the request resumed from (its previous turn) is dropped from the scheduler index and freed on every worker (`StateByteCodec.release`, carried with the state touches). It is kept when it is a ladder (grid) rung, is being loaded or voted for this pass, or another request also resumed from it (shared prefix). `2`: as `1`, plus the request's own earlier non-grid images. `0` keeps the plain LRU. Counters in the periodic `state checkpoints:` line (`superseded`, `supersede_skipped_*`, `releases_published`). An invalid value warns and reads as `0`. |
++| **OFFLOAD_STATE_SUPERSEDE_LAG** | bool | 0 | With `OFFLOAD_STATE_SUPERSEDE`: a superseded image is held under the image that superseded it and released only when that one is superseded in turn, so every request chain keeps its last two CPU state images. The older one serves a fork from the previous prompt end (a subagent spawned after the parent's next turn already resumed) and a next turn that rewrites the tail of the previous prompt; it is re-checked at release time, so a request that resumed from it in the meantime keeps it (shared). Costs up to one more image per live chain: size `OFFLOAD_STATE_CPU_SIZE` for two. Counter `supersede_lag_held` on the `state checkpoints:` line. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+ | **ATOM_OFFLOAD_LOAD_EVENT_WAIT** | bool | 1 | Offload load wait: the doorbell part (on by default, `0` turns it off). Installed only when the KV connector's offload tier loads early (`supports_early_load`: Mooncake Store); with any other connector (dense or DSV4 offload, P/D only) there is no hook and nothing changes. An engine step hook (`atom/kv_transfer/offload/load_wait.py`) of the single-engine and DP engine loops (`EngineCore`, `DPEngineCoreProc`; not `PPEngineCoreProc` nor the RapidServe cores). Before each `schedule()` it runs the early tier load (not while a decode is running: that decode's page reservation is installed inside `schedule()`) and ships the loads it started. Workers ring a doorbell on the engine's doorbell channel (`progress_doorbell`) when a load job ends, and a Store lease renewal (`ATOM_STORE_ASYNC_RENEW`) that finishes or reaches its timeout rings it in the engine; after a ring the engine fetches one completion answer requested after it before `schedule()` (a query round trip, bounded by one forward; none before the first forward), so a load that already landed prefills one forward earlier. Loads still in flight are waited for only by the hold (`ATOM_OFFLOAD_LOAD_WAIT_HOLD`, on by default). Rank-local, no collective. Counters are logged once a minute per rank (`[LOAD-WAIT]`). |
+diff --git a/tests/test_state_offload_supersede_lag.py b/tests/test_state_offload_supersede_lag.py
+new file mode 100644
+index 000000000..8098311fa
+--- /dev/null
++++ b/tests/test_state_offload_supersede_lag.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: MIT
++"""OFFLOAD_STATE_SUPERSEDE_LAG: a superseded image is released one image later,
++so every chain keeps its last two images (CPU only).
++
++Run 20261214T0851Z (b1, supersede on): of the 131 big `no_rung_above_hbm`
++recomputes, 61 sibling first turns needed an image an earlier request had
++placed at that exact boundary minutes before, 26 of them a parent's prompt-end
++anchor that the parent's next turn had resumed from and so released; and 19
++continuations whose prompt rewrote the previous prompt's tail would have
++resumed from the turn before (k-2), already released.
++"""
++
++from atom.model_engine.state_offload import StateOffloadIndex
++
++
++def _index(monkeypatch, lag=True):
++    monkeypatch.setenv("OFFLOAD_STATE_SUPERSEDE", "1")
++    if lag:
++        monkeypatch.setenv("OFFLOAD_STATE_SUPERSEDE_LAG", "1")
++    else:
++        monkeypatch.delenv("OFFLOAD_STATE_SUPERSEDE_LAG", raising=False)
++    return StateOffloadIndex(max_cpu_entries=1000)
++
++
++def _turn(idx, req, resumed, filed):
++    if resumed is not None:
++        idx.note_resumed(req, resumed)
++    idx.note_filed(req, filed)
++    idx.note_stored(filed)
++    idx.forget_request(req)
++
++
++def test_without_lag_the_previous_turn_goes_at_once(monkeypatch):
++    idx = _index(monkeypatch, lag=False)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    assert 10 not in idx.hashes
++
++
++def test_a_chain_keeps_its_last_two_images(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    assert {10, 20} <= idx.hashes, "the previous turn is held, not released"
++    _turn(idx, "a3", 20, 30)
++    assert 10 not in idx.hashes and {20, 30} <= idx.hashes
++    _turn(idx, "a4", 30, 40)
++    assert 20 not in idx.hashes and {30, 40} <= idx.hashes
++    assert idx.superseded == 2
++    assert idx.stats()["supersede_lag_held"] == 3
++
++
++def test_a_fork_from_the_held_image_keeps_it(monkeypatch):
++    """A subagent forks from the parent's previous prompt end after the
++    parent's next turn landed: the held image is shared now and stays."""
++    idx = _index(monkeypatch)
++    _turn(idx, "p1", None, 10)
++    _turn(idx, "p2", 10, 20)
++    _turn(idx, "sub", 10, 99)  # fork resumes from the held image
++    _turn(idx, "p3", 20, 30)
++    assert 10 in idx.hashes
++    assert idx.supersede_skipped_shared >= 1
++
++
++def test_a_tail_rewrite_resumes_from_the_turn_before(monkeypatch):
++    """Turn 3's prompt rewrites the end of turn 2's: it resumes from turn 1's
++    image, which the lag kept, and its own image then supersedes that one."""
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    assert idx.could_serve(10)
++    _turn(idx, "a3", 10, 31)
++    assert 31 in idx.hashes
+-- 
+2.43.0
+

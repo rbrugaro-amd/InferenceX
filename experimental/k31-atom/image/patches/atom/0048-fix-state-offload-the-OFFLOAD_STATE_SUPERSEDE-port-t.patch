@@ -2,7 +2,7 @@ From 16ae2908312b2feefad888fd0db07bee88eea711 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Mon, 14 Dec 2026 07:49:52 +0000
-Subject: [PATCH 48/60] fix(state-offload): the OFFLOAD_STATE_SUPERSEDE port
+Subject: [PATCH 48/63] fix(state-offload): the OFFLOAD_STATE_SUPERSEDE port
  tolerates indexes and connectors without its bookkeeping
 
 On this base the port broke 17 existing CPU tests: BlockManager called note_resumed /
