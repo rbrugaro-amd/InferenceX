@@ -1,0 +1,68 @@
+From 00bb578152de2e5100de7cc310eeb06eef6eb03b Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 10:11:36 +0000
+Subject: [PATCH 20/42] test(kimi-k3): local router/latent front and local
+ AttnRes hand-offs together keep the stack bit for bit
+
+ATOM_K3_ROW_TAIL_LOCAL_FRONT and ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES change the
+same row tail (`post_attention_forward`): the first what feeds the routed
+experts, the second where the residual goes. With both on, the five-layer
+stack of the hand-off test matches the plain one bit for bit; every row tail
+runs gate and latent down on its own rows (two more gathers each), no
+whole-step latent down is left, and the wired pairs still place their
+residual.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b3c7230e6a1ee17bc654c550b79264cae16ab6e2)
+---
+ .../test_kimi_k3_row_tail_local_attn_res.py   | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/tests/models/test_kimi_k3_row_tail_local_attn_res.py b/tests/models/test_kimi_k3_row_tail_local_attn_res.py
+index 0a779230a..e91fc364f 100644
+--- a/tests/models/test_kimi_k3_row_tail_local_attn_res.py
++++ b/tests/models/test_kimi_k3_row_tail_local_attn_res.py
+@@ -155,6 +155,39 @@ def test_local_handoffs_keep_the_stack_bit_for_bit(mixes, monkeypatch, tokens):
+         ) - len(WIRED)
+ 
+ 
++@pytest.mark.parametrize("tokens", [4096, 4101])
++def test_local_front_with_local_handoffs_keeps_the_stack_bit_for_bit(
++    mixes, monkeypatch, tokens
++):
++    """ATOM_K3_ROW_TAIL_LOCAL_FRONT on top of the local hand-offs: every row
++    tail runs its router gate and latent down-projection on its own rows and
++    gathers them (two more gathers each); the stack output is unchanged."""
++    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
++    stacks = _stacks()
++    inputs = _inputs(tokens)
++    base = mixes(lambda rank: _run(stacks[rank], inputs))
++    _wire(stacks)
++    for stack in stacks:
++        for layer in stack:
++            layer.block_sparse_moe.row_tail_local_front = True
++    both = mixes(lambda rank: _run(stacks[rank], inputs))
++
++    chunk = -(-tokens // WORLD)
++    for (want, want_log), (got, log) in zip(base, both):
++        _same(got, want)
++        assert not any(torch.isnan(t).any() for t in got[:3])
++        tails = want_log.count(("routed_expert_down_proj", tokens))
++        assert tails == len(CHAIN)
++        assert log.count(("routed_expert_down_proj", chunk)) == tails
++        assert log.count(("gate", chunk)) == tails
++        assert ("routed_expert_down_proj", tokens) not in log
++        assert log.count(("place", chunk)) == len(WIRED)
++        assert (
++            log.count(("all_gather", chunk))
++            == want_log.count(("all_gather", chunk)) + 2 * tails
++        )
++
++
+ @pytest.mark.parametrize(
+     "tokens,threshold,capturing",
+     [(4095, "0", False), (4096, "4096", False), (4096, "0", True)],
+-- 
+2.43.0
+

@@ -1,0 +1,34 @@
+From 9666d80ae609a278c914f2cdc399c7c4f340b3e8 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 05:24:14 +0000
+Subject: [PATCH 11/42] style(tests): black and ruff on the offload
+ stream-priority and transfer-timing tests
+
+black (stable) joins two lines; ruff B018 (bare attribute read inside pytest.raises, now `_ = ...`)
+and RUF012 (`_FakeStream.created` annotated ClassVar). No behaviour change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 925494ccf415ed103bd623d591a7e9cdfbede4ea)
+---
+ tests/test_offload_transfer_timing.py | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/tests/test_offload_transfer_timing.py b/tests/test_offload_transfer_timing.py
+index 736af51e4..76e5498bb 100644
+--- a/tests/test_offload_transfer_timing.py
++++ b/tests/test_offload_transfer_timing.py
+@@ -139,9 +139,7 @@ def test_profiled_transfer_reports_leg_span_sync_and_queue(
+         SimpleNamespace(tensor=torch.zeros(3, dtype=torch.uint8)),
+     ]
+     transfer = (
+-        connector.batched_from_gpu
+-        if direction == "d2h"
+-        else connector.batched_to_gpu
++        connector.batched_from_gpu if direction == "d2h" else connector.batched_to_gpu
+     )
+     transfer(memory_objs, [0, 8, 16], [8, 16, 17], block_ids=list(range(5)))
+ 
+-- 
+2.43.0
+

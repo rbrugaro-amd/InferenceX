@@ -1,0 +1,555 @@
+From c1968842521d096e42f7f26d626704bee35f21ab Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 07:20:35 +0000
+Subject: [PATCH 38/42] perf(kimi-k3 dspark): every draft layer's context K/V
+ write in one launch (ATOM_K3_DSPARK_CTX_KV_FUSED)
+
+The Kimi-K3 DSpark GQA draft writes the projected target context into each
+of its 5 layers' K/V with about seven launches a layer (k/v GEMM, a copy,
+k_norm, RoPE, two clamps/casts, reshape_and_cache_flash): ~30 us a layer,
+~150 us a step at B=16 in the TP8/DCP8 decode trace. With the flag:
+
+- one k/v GEMM for every layer, against the layers' k/v rows of the fused
+  QKV weight laid end to end (built on the first eager context write, after
+  every weight's own post-load processing; ~18 MB a rank at TP8 (head_dim 64, 2 KV heads a rank));
+- one Triton launch (model_ops/triton_dspark_ctx_kv.py) for every layer's
+  per-head k_norm (fp32, rounded to bf16), neox RoPE on the whole head
+  (fp32, rounded to bf16), the FP8 clamp and the cache stores, with the
+  per-layer path's rounding points; slots < 0 are skipped.
+
+The caches must be one pool's evenly spaced 4-D views (the DSpark window
+ring's K/V planes); ctx_kv_plan checks that from host integers and returns
+None otherwise, as do layers that differ, PCP, and a dummy run: the
+per-layer writes serve. The same shape as ROCm/ATOM#4300's one-launch cache
+write for MiniMax-M3.1 (whose kernel targets its SHUFFLE layout with
+per-token scales; this one the reshape_and_cache_flash layout).
+
+Default off. Tests: the plan's admission, and on a GPU the one launch
+against the per-layer ops (aiter RoPE, reshape_and_cache_flash).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit df5921c54df1786ae372a4c97ac35535d43a7c46)
+---
+ atom/model_ops/triton_dspark_ctx_kv.py     | 228 +++++++++++++++++++++
+ atom/models/kimi_k3_dspark_gqa.py          | 107 +++++++++-
+ atom/utils/envs.py                         |   6 +
+ docs/environment_variables.md              |   1 +
+ tests/models/test_kimi_k3_dspark_ctx_kv.py | 117 +++++++++++
+ 5 files changed, 453 insertions(+), 6 deletions(-)
+ create mode 100644 atom/model_ops/triton_dspark_ctx_kv.py
+ create mode 100644 tests/models/test_kimi_k3_dspark_ctx_kv.py
+
+diff --git a/atom/model_ops/triton_dspark_ctx_kv.py b/atom/model_ops/triton_dspark_ctx_kv.py
+new file mode 100644
+index 000000000..e8ad61053
+--- /dev/null
++++ b/atom/model_ops/triton_dspark_ctx_kv.py
+@@ -0,0 +1,228 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""Every DSpark GQA draft layer's context K/V write in one launch.
++
++The Kimi-K3 DSpark GQA draft caches the projected target context as each
++layer's K/V: per layer a k/v GEMM, the per-head K RMSNorm, neox RoPE on the
++whole head, a saturating clamp to the FP8 range and `reshape_and_cache_flash`
++(about seven launches and ~30 us a layer at 80 rows). Here the caller runs ONE
++GEMM against the layers' k/v rows laid end to end (``[N, L * 2 * H * D]``),
++and `triton_ctx_kv_norm_rope_cache` does the rest for every layer at once,
++with the per-layer math and rounding of the unfused path: the norm in fp32
++rounded to bf16, RoPE in fp32 rounded to bf16, then clamp and cast.
++
++The caches must be one pool's views, evenly spaced (the DSpark window ring:
++K and V planes of a layer, layers in order, `DSparkWindowRing.kv_page_view`)
++and in the ``[blocks, page, H, D]`` layout `reshape_and_cache_flash` writes
++(slot ``s`` -> block ``s // page``, row ``s % page``); `ctx_kv_plan` checks
++that and returns None otherwise, which keeps the per-layer writes. A slot
++below zero is not written, as in `reshape_and_cache_flash`.
++"""
++
++from __future__ import annotations
++
++import itertools
++from typing import NamedTuple
++
++import torch
++import triton
++import triton.language as tl
++
++
++class CtxKvPlan(NamedTuple):
++    """Where every layer's K and V land: layer 0's views and the even steps
++    (in elements) to the others, the views' strides and page."""
++
++    k0: torch.Tensor
++    v0: torch.Tensor
++    k_step: int
++    v_step: int
++    strides: tuple[int, int, int]
++    page: int
++    num_layers: int
++    num_kv_heads: int
++    head_dim: int
++
++
++# What the kernel's store casts to: a uint8 view of an FP8 pool would take an
++# integer cast, so it is not admitted.
++_CACHE_DTYPES = (
++    torch.float8_e4m3fn,
++    torch.float8_e4m3fnuz,
++    torch.bfloat16,
++    torch.float16,
++)
++
++
++def _even_step(views: list[torch.Tensor]) -> int | None:
++    size = views[0].element_size()
++    deltas = [(b.data_ptr() - a.data_ptr()) for a, b in itertools.pairwise(views)]
++    if not deltas:
++        return 0
++    if any(d != deltas[0] or d % size for d in deltas):
++        return None
++    return deltas[0] // size
++
++
++def ctx_kv_plan(caches: list[tuple[torch.Tensor, torch.Tensor]]) -> CtxKvPlan | None:
++    """The one-launch plan for these layers' ``(k_cache, v_cache)`` views, or
++    None where they are not one pool's evenly spaced, alike 4-D views. Host
++    integers only: no device work, so it is safe to build under capture."""
++    if not caches:
++        return None
++    k0, v0 = caches[0]
++    if k0.dim() != 4 or k0.numel() == 0 or k0.dtype not in _CACHE_DTYPES:
++        return None
++    for k, v in caches:
++        if (
++            k.shape != k0.shape
++            or v.shape != k0.shape
++            or k.stride() != k0.stride()
++            or v.stride() != k0.stride()
++            or k.dtype != k0.dtype
++            or v.dtype != k0.dtype
++            or k.stride(3) != 1
++        ):
++            return None
++        if k.untyped_storage().data_ptr() != k0.untyped_storage().data_ptr():
++            return None
++        if v.untyped_storage().data_ptr() != v0.untyped_storage().data_ptr():
++            return None
++    k_step = _even_step([k for k, _ in caches])
++    v_step = _even_step([v for _, v in caches])
++    if k_step is None or v_step is None:
++        return None
++    _, page, heads, dim = k0.shape
++    if dim % 2 or (dim // 2) & (dim // 2 - 1):
++        return None  # the kernel's half-head tile is a power of two
++    return CtxKvPlan(
++        k0,
++        v0,
++        k_step,
++        v_step,
++        (k0.stride(0), k0.stride(1), k0.stride(2)),
++        page,
++        len(caches),
++        heads,
++        dim,
++    )
++
++
++@triton.jit
++def _ctx_kv_norm_rope_cache_kernel(
++    kv_ptr,
++    kv_stride_n,
++    pos_ptr,
++    slot_ptr,
++    knw_ptr,
++    cos_ptr,
++    sin_ptr,
++    cs_stride,
++    kc_ptr,
++    vc_ptr,
++    k_step,
++    v_step,
++    s_blk,
++    s_tok,
++    s_head,
++    page,
++    k_scale_ptr,
++    v_scale_ptr,
++    eps,
++    fmax,
++    H: tl.constexpr,
++    D: tl.constexpr,
++    QUANT: tl.constexpr,
++):
++    n = tl.program_id(0)
++    layer = tl.program_id(1)
++    slot = tl.load(slot_ptr + n).to(tl.int64)
++    if slot < 0:
++        return
++    pos = tl.load(pos_ptr + n).to(tl.int64)
++    blk = slot // page
++    row = slot % page
++    HALF: tl.constexpr = D // 2
++    d = tl.arange(0, HALF)
++    cos = tl.load(cos_ptr + pos * cs_stride + d).to(tl.float32)
++    sin = tl.load(sin_ptr + pos * cs_stride + d).to(tl.float32)
++    w1 = tl.load(knw_ptr + layer * D + d).to(tl.float32)
++    w2 = tl.load(knw_ptr + layer * D + HALF + d).to(tl.float32)
++    src = kv_ptr + n.to(tl.int64) * kv_stride_n + layer * (2 * H * D)
++    dst = blk * s_blk + row * s_tok
++    k_dst = kc_ptr + layer.to(tl.int64) * k_step + dst
++    v_dst = vc_ptr + layer.to(tl.int64) * v_step + dst
++    k_inv = 1.0 / tl.load(k_scale_ptr).to(tl.float32)
++    v_inv = 1.0 / tl.load(v_scale_ptr).to(tl.float32)
++    for h in tl.static_range(H):
++        x1 = tl.load(src + h * D + d).to(tl.float32)
++        x2 = tl.load(src + h * D + HALF + d).to(tl.float32)
++        var = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) / D
++        r = 1.0 / tl.sqrt(var + eps)
++        # k_norm's bf16 output, then RoPE's bf16 output (neox, whole head)
++        y1 = (x1 * r * w1).to(tl.bfloat16).to(tl.float32)
++        y2 = (x2 * r * w2).to(tl.bfloat16).to(tl.float32)
++        o1 = (y1 * cos - y2 * sin).to(tl.bfloat16).to(tl.float32)
++        o2 = (y2 * cos + y1 * sin).to(tl.bfloat16).to(tl.float32)
++        u1 = tl.load(src + H * D + h * D + d).to(tl.float32)
++        u2 = tl.load(src + H * D + h * D + HALF + d).to(tl.float32)
++        if QUANT:
++            o1 = tl.minimum(tl.maximum(o1, -fmax), fmax) * k_inv
++            o2 = tl.minimum(tl.maximum(o2, -fmax), fmax) * k_inv
++            u1 = tl.minimum(tl.maximum(u1, -fmax), fmax) * v_inv
++            u2 = tl.minimum(tl.maximum(u2, -fmax), fmax) * v_inv
++        kd = k_dst + h * s_head
++        vd = v_dst + h * s_head
++        tl.store(kd + d, o1.to(kc_ptr.dtype.element_ty))
++        tl.store(kd + HALF + d, o2.to(kc_ptr.dtype.element_ty))
++        tl.store(vd + d, u1.to(vc_ptr.dtype.element_ty))
++        tl.store(vd + HALF + d, u2.to(vc_ptr.dtype.element_ty))
++
++
++def triton_ctx_kv_norm_rope_cache(
++    kv: torch.Tensor,  # [N, L * 2 * H * D] bf16: per layer k then v
++    positions: torch.Tensor,  # [N]
++    slots: torch.Tensor,  # [N], < 0: not written
++    k_norm_weight: torch.Tensor,  # [L, D] fp32
++    cos: torch.Tensor,  # [P, D // 2]
++    sin: torch.Tensor,  # [P, D // 2]
++    eps: float,
++    k_scale: torch.Tensor,
++    v_scale: torch.Tensor,
++    plan: CtxKvPlan,
++) -> None:
++    n = kv.shape[0]
++    if n == 0:
++        return
++    L, H, D = plan.num_layers, plan.num_kv_heads, plan.head_dim
++    assert kv.shape[1] == L * 2 * H * D and kv.stride(1) == 1, kv.shape
++    assert k_norm_weight.shape == (L, D) and k_norm_weight.is_contiguous()
++    assert (
++        cos.shape[1] == D // 2 and cos.stride(1) == 1 and cos.stride() == sin.stride()
++    )
++    quant = plan.k0.element_size() == 1
++    fmax = torch.finfo(plan.k0.dtype).max if quant else 0.0
++    _ctx_kv_norm_rope_cache_kernel[(n, L)](
++        kv,
++        kv.stride(0),
++        positions,
++        slots,
++        k_norm_weight,
++        cos,
++        sin,
++        cos.stride(0),
++        plan.k0,
++        plan.v0,
++        plan.k_step,
++        plan.v_step,
++        *plan.strides,
++        plan.page,
++        k_scale,
++        v_scale,
++        float(eps),
++        float(fmax),
++        H=H,
++        D=D,
++        QUANT=quant,
++    )
+diff --git a/atom/models/kimi_k3_dspark_gqa.py b/atom/models/kimi_k3_dspark_gqa.py
+index 80b1fc415..f57632670 100644
+--- a/atom/models/kimi_k3_dspark_gqa.py
++++ b/atom/models/kimi_k3_dspark_gqa.py
+@@ -505,18 +505,113 @@ class KimiK3DSparkGQA(DSparkDraftModel):
+ 
+         return AuxCaptureSpec(layer_ids, hidden_size, extract)
+ 
++    # ATOM_K3_DSPARK_CTX_KV_FUSED: the layers' k/v rows laid end to end and
++    # their k_norm weights (built on the first eager context write, after every
++    # weight's own post-load processing), False where the layers differ; and
++    # the bound pool's one-launch plan.
++    _ctx_kv_w = None
++    _ctx_knorm_w = None
++    _ctx_kv_plan = None
++
++    def _ctx_kv_weights(self) -> bool:
++        """Lay every layer's k and v rows of its fused QKV weight end to end
++        (one context K/V GEMM for all layers, ~18 MB a rank at TP8) and stack
++        the k_norm weights, once; False where the layers are not alike."""
++        if self._ctx_kv_w is not None:
++            return self._ctx_kv_w is not False
++        if torch.cuda.is_current_stream_capturing():
++            return False  # built eagerly only, outside any graph's private pool
++        attns = [layer.self_attn for layer in self.layers]
++        a0 = attns[0]
++        alike = all(
++            a.num_kv_heads == a0.num_kv_heads
++            and a.head_dim == a0.head_dim
++            and a.k_norm.eps == a0.k_norm.eps
++            and a.qkv_proj.weight.dtype == torch.bfloat16
++            for a in attns
++        )
++        if not alike:
++            logger.info("Kimi-K3 DSpark context K/V write: per layer (layers differ)")
++            self._ctx_kv_w = False
++            return False
++        with torch.no_grad():
++            self._ctx_kv_w = torch.cat(
++                [a.qkv_proj.weight[a.q_size :] for a in attns], dim=0
++            ).contiguous()
++            self._ctx_knorm_w = torch.stack(
++                [a.k_norm.weight.detach().float() for a in attns]
++            ).contiguous()
++        return True
++
++    def _fused_ctx_plan(self):
++        """The one-launch plan for the bound pool (host integers; rebuilt when
++        the pool is rebound), or None: the per-layer writes serve."""
++        from atom.model_ops.triton_dspark_ctx_kv import ctx_kv_plan
++
++        attns = [layer.self_attn for layer in self.layers]
++        a0 = attns[0]
++        if not a0.kv.bound:
++            return None
++        key = a0.kv.k_cache.data_ptr()
++        if self._ctx_kv_plan is not None and self._ctx_kv_plan[0] == key:
++            return self._ctx_kv_plan[1]
++        plan = None
++        if isinstance(a0.kv.k_scale, torch.Tensor) and all(
++            a.kv.k_scale is a0.kv.k_scale and a.kv.v_scale is a0.kv.v_scale
++            for a in attns
++        ):
++            plan = ctx_kv_plan([(a.kv.k_cache, a.kv.v_cache) for a in attns])
++        logger.info(
++            "Kimi-K3 DSpark context K/V write: %s",
++            "one launch for all layers" if plan is not None else "per layer",
++        )
++        self._ctx_kv_plan = (key, plan)
++        return plan
++
++    def _write_context_fused(self, taps, positions, slot_mapping) -> bool:
++        """One K/V GEMM for every layer, then every layer's k_norm, RoPE and
++        cache write in one launch (`triton_ctx_kv_norm_rope_cache`)."""
++        if not envs.ATOM_K3_DSPARK_CTX_KV_FUSED or slot_mapping is None:
++            return False
++        if get_forward_context().context.is_dummy_run:
++            return False  # the base skips the write before the pool binds
++        if not self._ctx_kv_weights():
++            return False
++        plan = self._fused_ctx_plan()
++        if plan is None:
++            return False
++        from atom.model_ops.triton_dspark_ctx_kv import triton_ctx_kv_norm_rope_cache
++
++        a0 = self.layers[0].self_attn
++        kv = tgemm.mm(self.project_context(taps), self._ctx_kv_w, None)
++        rope = a0.rotary_emb
++        half = a0.head_dim // 2
++        triton_ctx_kv_norm_rope_cache(
++            kv,
++            positions,
++            slot_mapping,
++            self._ctx_knorm_w,
++            rope.cos_cache.view(rope.cos_cache.shape[0], -1)[:, :half],
++            rope.sin_cache.view(rope.sin_cache.shape[0], -1)[:, :half],
++            a0.k_norm.eps,
++            a0.kv.k_scale,
++            a0.kv.v_scale,
++            plan,
++        )
++        return True
++
+     def write_context_kv(
+         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
+     ) -> None:
+         # Verify rows reach `mtp_k` past the request's last token, so past the
+         # rope cache near `max_model_len` (`_check_rope_covers`). Out of place:
+         # `positions` is the target's.
+-        super().write_context_kv(
+-            taps,
+-            positions.clamp(max=self._rope_max_row),
+-            slot_mapping,
+-            pcp_num_tokens,
+-        )
++        positions = positions.clamp(max=self._rope_max_row)
++        if pcp_num_tokens is None and self._write_context_fused(
++            taps, positions, slot_mapping
++        ):
++            return
++        super().write_context_kv(taps, positions, slot_mapping, pcp_num_tokens)
+ 
+     # -- DSparkDraftModel contract ----------------------------------------
+ 
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 149f7dc66..1db0becee 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -874,6 +874,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # output column and all-gathered, as ROCm/ATOM#4300 does for MiniMax-M3.1.
+     # Off (default): replicated, every rank reads the whole weight.
+     "ATOM_K3_DSPARK_FC_TP": lambda: os.getenv("ATOM_K3_DSPARK_FC_TP", "0") == "1",
++    # Kimi-K3 DSpark GQA draft: the context K/V write of every draft layer as
++    # one k/v GEMM (the layers' rows laid end to end on first use) plus one Triton
++    # launch for k_norm + RoPE + clamp + cache write of all layers
++    # (`triton_dspark_ctx_kv.py`). Off (default): per-layer writes.
++    "ATOM_K3_DSPARK_CTX_KV_FUSED": lambda: os.getenv("ATOM_K3_DSPARK_CTX_KV_FUSED", "0")
++    == "1",
+     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
+     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
+     # with with_indexer=True), which does index Q/K/W projection, paged FP8
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 91463acb2..80e4405bd 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -259,6 +259,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
+ | **ATOM_K3_DSA_INDEXER_STREAM** | bool | 0 | Kimi-K3.1 DCP decode: each DSA layer runs its candidate exchange (index logits, top-k, score all-gather, merge, pack) on the layer's alt stream, beside the MLA query/KV prologue and `g_proj` on the main stream; the layer's sparse MLA waits for it. Graph-safe (fork and join inside the step); not under TBO. Off: one stream. |
+ | **ATOM_K3_DSA_FUSED_COMBINE** | bool | 0 | Kimi-K3.1 DCP8 decode: each DSA layer's V up-projection of all 96 heads, DCP LSE combine and sigmoid output gate run as one Inferact/amd-kernels launch (`dcp8_lse_combine_vup_mla_h12_kv512`, FlyDSL), with a bf16 W_UV (dequantized kv_b_proj, ~12.6 MB a DSA layer a rank). Needs `amd_kernels` importable and project-before-merge; rows past 256, or a layer the kernel rejects, keep the production tail (logged once). Not bit-identical: bf16 W_UV instead of per-tensor FP8. |
+ | **ATOM_K3_DSPARK_FC_TP** | bool | 0 | Kimi-K3 DSpark GQA draft: build the context projection `fc` (bf16 [hidden * 5 -> hidden], ~0.5 GB) as a `ColumnParallelLinear` and all-gather its output columns (aiter custom all-gather where it takes the size), instead of a `ReplicatedLinear` every rank reads whole (ROCm/ATOM#4300's split, for MiniMax-M3.1). Same math: the K reduction stays whole on every rank. |
++| **ATOM_K3_DSPARK_CTX_KV_FUSED** | bool | 0 | Kimi-K3 DSpark GQA draft: write every draft layer's context K/V with one k/v GEMM (the layers' k/v rows of the fused QKV weight laid end to end on the first eager write, ~18 MB a rank at TP8) and one Triton launch for the per-head k_norm, RoPE, FP8 clamp and cache write of all layers, instead of ~7 launches a layer. Needs the layers' caches to be one pool's evenly spaced views (the DSpark window ring); otherwise, and under PCP, the per-layer writes serve (logged once). |
+ 
+ ### MiniMax-M3
+ 
+diff --git a/tests/models/test_kimi_k3_dspark_ctx_kv.py b/tests/models/test_kimi_k3_dspark_ctx_kv.py
+new file mode 100644
+index 000000000..7927bf173
+--- /dev/null
++++ b/tests/models/test_kimi_k3_dspark_ctx_kv.py
+@@ -0,0 +1,117 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""``ATOM_K3_DSPARK_CTX_KV_FUSED`` (model_ops/triton_dspark_ctx_kv.py): the plan
++admits only one pool's evenly spaced views, and -- on a GPU -- the one launch
++writes what the per-layer path (k_norm, aiter RoPE, clamp,
++``reshape_and_cache_flash``) writes into a DSpark window ring."""
++
++import pytest
++import torch
++
++from atom.model_ops import triton_dspark_ctx_kv as ctx
++from atom.utils import envs
++
++# the K3.1 draft: 5 layers, 2 KV heads a rank, head_dim 64; the ring: 64-token pages
++L, H, D, PAGE, SLOTS, PAGES = 5, 2, 64, 64, 3, 2
++
++
++def _ring(device="cpu", dtype=torch.float8_e4m3fn, D=D):
++    """`DSparkWindowRing.kv_page_view`'s views: K and V planes per layer."""
++    kv = torch.zeros(2 * L, SLOTS, PAGES * PAGE * H * D, dtype=dtype, device=device)
++    shape = (SLOTS * PAGES, PAGE, H, D)
++    return kv, [(kv[2 * i].view(shape), kv[2 * i + 1].view(shape)) for i in range(L)]
++
++
++def test_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_K3_DSPARK_CTX_KV_FUSED", raising=False)
++    assert not envs.ATOM_K3_DSPARK_CTX_KV_FUSED
++
++
++def test_plan_of_a_ring():
++    kv, caches = _ring()
++    plan = ctx.ctx_kv_plan(caches)
++    assert plan is not None
++    assert (plan.num_layers, plan.num_kv_heads, plan.head_dim, plan.page) == (
++        L,
++        H,
++        D,
++        PAGE,
++    )
++    plane = kv[0].numel()
++    assert plan.k_step == plan.v_step == 2 * plane
++    assert plan.v0.data_ptr() - plan.k0.data_ptr() == plane
++
++
++def test_plan_refuses_what_one_launch_cannot_address():
++    _, caches = _ring()
++    assert ctx.ctx_kv_plan([caches[0], caches[2], caches[1]]) is None  # uneven
++    _, other = _ring()
++    assert ctx.ctx_kv_plan(caches[:2] + other[2:3]) is None  # another pool
++    _, raw = _ring(dtype=torch.uint8)
++    assert ctx.ctx_kv_plan(raw) is None  # an integer view would cast, not convert
++    assert ctx.ctx_kv_plan([]) is None
++    empty = torch.tensor([])
++    assert ctx.ctx_kv_plan([(empty, empty)]) is None  # unbound
++
++
++def _gpu():
++    return (
++        torch.cuda.is_available()
++        and "gfx9" in torch.cuda.get_device_properties(0).gcnArchName
++    )
++
++
++@pytest.mark.skipif(not _gpu(), reason="needs a ROCm GPU with aiter")
++@pytest.mark.parametrize("D", [64, 128])
++def test_one_launch_matches_the_per_layer_writes(D):
++    import aiter
++    from aiter.rotary_embedding import get_rope
++
++    torch.manual_seed(0)
++    dev = "cuda"
++    n, eps, max_pos = 37, 1e-6, 4096
++    kv = (torch.randn(n, L * 2 * H * D, device=dev) * 3).to(torch.bfloat16)
++    kv[:, ::97] *= 400  # past the FP8 range: the clamp
++    w = (1 + 0.2 * torch.randn(L, D, device=dev)).to(torch.bfloat16)
++    positions = torch.randint(0, max_pos, (n,), device=dev)
++    slots = torch.randperm(SLOTS * PAGES * PAGE, device=dev)[:n]
++    slots[::7] = -1
++    rope = get_rope(
++        D,
++        rotary_dim=D,
++        max_position=max_pos,
++        base=10000,
++        is_neox_style=True,
++        dtype=torch.bfloat16,
++    ).to(dev)
++    scale = torch.ones(1, device=dev)
++
++    _, ref = _ring(dev, D=D)
++    fmax = torch.finfo(torch.float8_e4m3fn).max
++    for i, (kc, vc) in enumerate(ref):
++        k = kv[:, i * 2 * H * D : i * 2 * H * D + H * D].contiguous()
++        v = kv[:, i * 2 * H * D + H * D : (i + 1) * 2 * H * D].contiguous()
++        kf = k.view(-1, D).float()
++        kf = kf * torch.rsqrt(kf.pow(2).mean(-1, keepdim=True) + eps) * w[i].float()
++        k = kf.to(torch.bfloat16).view(n, H * D)
++        k = rope(positions, k)
++        k, v = k.clamp(-fmax, fmax), v.clamp(-fmax, fmax)
++        aiter.reshape_and_cache_flash(
++            k.view(-1, H, D), v.view(-1, H, D), kc, vc, slots, "fp8", scale, scale
++        )
++
++    _, out = _ring(dev, D=D)
++    plan = ctx.ctx_kv_plan(out)
++    cos = rope.cos_cache.view(rope.cos_cache.shape[0], -1)
++    sin = rope.sin_cache.view(rope.sin_cache.shape[0], -1)
++    ctx.triton_ctx_kv_norm_rope_cache(
++        kv, positions, slots, w.float().contiguous(), cos, sin, eps, scale, scale, plan
++    )
++    torch.cuda.synchronize()
++    for (rk, rv), (ok, ov) in zip(ref, out):
++        for r, o in ((rk, ok), (rv, ov)):
++            rf, of = r.float(), o.float()
++            # same bytes but for rare one-ulp roundings of the norm's reduction
++            assert (r.view(torch.uint8) != o.view(torch.uint8)).float().mean() < 0.01
++            torch.testing.assert_close(of, rf, rtol=0.13, atol=2**-6)
+-- 
+2.43.0
+

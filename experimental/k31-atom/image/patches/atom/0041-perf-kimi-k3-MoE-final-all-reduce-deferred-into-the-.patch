@@ -1,0 +1,632 @@
+From bf76bcae37334a38f5dcde324c2898d2c7d1fe8a Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 19:14:13 +0000
+Subject: [PATCH 41/42] perf(kimi-k3): MoE final all-reduce deferred into the
+ next layer's input AttnRes (ATOM_K3_AKR_ATTNRES_INPUT)
+
+vLLM's other use of norm/allreduce_attnres_rmsnorm_h7168_ranks8: the latent
+MoE chain's final all-reduce (11-14 us at 80 rows) moves into the next
+layer's input site, which otherwise runs _attn_res_fused (prefix += MoE
+output, block mix, bank write where a block closes, input_layernorm and, for
+the KDA in_proj, the per-token FP8 quant; 7-10 us).
+
+With ATOM_K3_AKR_ATTNRES_INPUT=1 (and ATOM_K3_AKR_MOE=1) each akr-chain
+layer is paired at build time with the next layer. That layer's input site
+runs as the opaque kimi_k3_akr_input_site op, which returns (y, y_scale,
+prefix_out) for the layer's static form (bf16 or FP8 + scale; no prefix where
+the block closes). Per step both ends decide from the row count alone
+(akr_attnres.InputSite.defers: the chain's and the kernel's row caps, not a
+row-tail step, no drafter hook on the producing layer): the chain then hands
+back its TP partial (LayerChain.forward(defer=True)) and the op runs the fused
+kernel on it (bank row write via block_write_idx), plus aiter's per-token FP8
+quant where input_layernorm folds one. Otherwise both run as before. A call
+the kernel's blocker declines all-reduces and runs the stock site. The flag
+keys the compile cache (the graph runs another op on those layers).
+
+Numerics: as ATOM_K3_AKR_ATTNRES_AR (rank-order fp32 sum, mix of the
+bf16-rounded prefix); the FP8 input is quantized from the bf16 output, not the
+fp32 mix. 8-GPU check (attnres_check.py, layers 13 / 24 / 84, 5-120 rows):
+prefix and bank row bit-identical to the stock site on the reduced sum, bf16
+output cosine >= 0.99997, FP8 output as close to the bf16 mix as the stock
+FP8 path (cosine 0.99962 vs 0.99963). Default off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 175fe3ec8acb3fb3c8129a82cc0f093da5335bd1)
+---
+ atom/config.py                           |   3 +
+ atom/models/kimi_k3/akr_attnres.py       | 145 +++++++++++++++++++++++
+ atom/models/kimi_k3/akr_moe.py           |   8 +-
+ atom/models/kimi_k3/model.py             | 141 ++++++++++++++++++++--
+ atom/utils/envs.py                       |   9 ++
+ docs/environment_variables.md            |   1 +
+ tests/models/test_kimi_k3_akr_attnres.py | 141 ++++++++++++++++++++++
+ 7 files changed, 436 insertions(+), 12 deletions(-)
+
+diff --git a/atom/config.py b/atom/config.py
+index 4b9019b37..7416ed199 100644
+--- a/atom/config.py
++++ b/atom/config.py
+@@ -4322,6 +4322,9 @@ class Config:
+         from atom.model_ops.minimax_m3.tp1_prefill import path_enabled
+ 
+         factors.append(path_enabled(self))
++        # Kimi-K3's layer-input AttnRes runs as another op (and returns other
++        # tensors) with the MoE final all-reduce deferred into it.
++        factors.append(("kimi_akr_attnres_input", bool(envs.ATOM_K3_AKR_ATTNRES_INPUT)))
+         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
+         # the graph as constants, so a cache built for a smaller max_model_len
+         # faults on the first decode past the old width.
+diff --git a/atom/models/kimi_k3/akr_attnres.py b/atom/models/kimi_k3/akr_attnres.py
+index b005c0fcf..2eb33e848 100644
+--- a/atom/models/kimi_k3/akr_attnres.py
++++ b/atom/models/kimi_k3/akr_attnres.py
+@@ -173,3 +173,148 @@ def site_fusion(layer) -> SiteFusion | None:
+                 "Kimi-K3 fused all-reduce + AttnRes + RMSNorm on (o_proj -> MLP site)",
+             )
+     return fusion
++
++
++# ---- the layer-input site (ATOM_K3_AKR_ATTNRES_INPUT) ------------------------
++#
++# vLLM's other use of the kernel: the MoE's final all-reduce is deferred into
++# the next layer's input AttnRes. Layer L's akr MoE chain then hands back its
++# TP partial (``LayerChain.forward(defer=True)``), and layer L + 1's
++# self-attention site (prefix add, block mix, the bank write when a block
++# closes, input_layernorm) runs with that all-reduce in one launch, plus the
++# per-token FP8 quant where input_layernorm folds one for its consumer (the
++# KDA in_proj). Both ends decide per step from the row count alone
++# (``InputSite.defers``), so they always agree; a step either takes neither.
++
++
++def input_enabled() -> bool:
++    return os.environ.get("ATOM_K3_AKR_ATTNRES_INPUT", "0") == "1"
++
++
++class InputSite:
++    """Layer ``layer``'s self-attention site fed by ``prev``'s deferred MoE
++    partial. Bound on first use (collective); ``reason`` when it cannot."""
++
++    def __init__(self, layer, prev) -> None:
++        self.layer, self.prev = layer, prev
++        self.reason = None
++        self._bound = False
++
++    def _bind(self) -> None:
++        self._bound = True
++        try:
++            from atom.models.kimi_k3 import akr_moe
++
++            lib = _lib()
++            if not lib.available():
++                raise RuntimeError("needs gfx950 with FlyDSL")
++            site = self.layer.self_attention_attn_res
++            if not site.enabled or site.out_norm is None or site.num_blocks is None:
++                raise RuntimeError("needs an enabled, bounded AttnRes with out_norm")
++            if self.layer.hidden_size != HIDDEN:
++                raise RuntimeError(f"hidden {self.layer.hidden_size}, needs {HIDDEN}")
++            chain = akr_moe.layer_chain(self.prev.block_sparse_moe)
++            if chain is None or chain.reason is not None:
++                raise RuntimeError("the previous layer runs no akr MoE chain")
++            self.chain = chain
++            self.site = site
++            self.quant = site.out_quant_dtype
++            closes = site.block_size is not None and (
++                site.layer_idx % site.block_size == 0
++            )
++            self.write_idx = site.layer_idx // site.block_size if closes else -1
++            # bank rows the call reads (and writes, when the block closes)
++            self.bank_rows = site.num_blocks + (1 if closes else 0)
++            self.norm_w = _bf16(site.norm.weight)
++            self.qk_w = _bf16(site.proj.weight)
++            self.out_w = _bf16(site.out_norm.weight)
++            self.eps = float(site.eps)
++            self.out_eps = float(site.out_eps)
++            self.comm = _comm(self.out_w.device)
++            why = self.comm if isinstance(self.comm, str) else None
++            if why:
++                raise RuntimeError(why)
++        except Exception as e:  # noqa: BLE001 - any failure keeps the stock path
++            self.reason = f"{type(e).__name__}: {e}"
++            _log_once(
++                "attnres-in-off:" + self.reason,
++                "Kimi-K3 fused all-reduce + AttnRes off at layer %d's input: %s",
++                self.layer.layer_idx,
++                self.reason,
++            )
++        else:
++            _log_once(
++                "attnres-in:on",
++                "Kimi-K3 fused all-reduce + AttnRes + RMSNorm on at the layer "
++                "inputs (MoE final all-reduce deferred)",
++            )
++
++    def defers(self, rows: int) -> bool:
++        """Whether a step of ``rows`` rows defers ``prev``'s final all-reduce
++        into this site: a function of the rows and of load-time state only,
++        the same at both ends of every rank."""
++        if not self._bound:
++            self._bind()
++        if self.reason is not None:
++            return False
++        from atom.models.kimi_k3 import akr_moe
++
++        moe = self.prev.block_sparse_moe
++        return (
++            1 <= rows <= min(akr_moe.max_rows(), self.comm_rows())
++            and not moe.takes_row_tail(rows)
++            # a drafter tap on prev's output reads the whole sum
++            and not self.prev._forward_hooks
++            and not self.prev._forward_pre_hooks
++        )
++
++    def comm_rows(self) -> int:
++        from amd_kernels.norm.allreduce_attnres_rmsnorm_h7168_ranks8 import kernel
++
++        return kernel.MAX_ROWS
++
++    def __call__(self, partial, prefix, block_residual):
++        """``(hidden, prefix_out)`` of the site on ``prefix + all-reduce(partial)``:
++        ``hidden`` bf16, or ``(fp8, scale)`` where the site folds the quant;
++        ``prefix_out`` None when the block closes (banked)."""
++        bank = None if block_residual is None else block_residual[:, : self.bank_rows]
++        args = (
++            partial,
++            prefix,
++            bank,
++            self.norm_w,
++            self.qk_w,
++            self.site.num_blocks if bank is not None else 0,
++            self.write_idx if bank is not None else -1,
++            self.out_w,
++            self.eps,
++            self.out_eps,
++        )
++        why = _lib().allreduce_attnres_rmsnorm_blocker(self.comm, *args)
++        if why is not None:
++            # the partial still needs its all-reduce: the stock site on the sum
++            _log_once(
++                "attnres-in-declined:" + why.split(":")[-1][:40],
++                "Kimi-K3 fused all-reduce + AttnRes declined a layer input: %s",
++                why,
++            )
++            from aiter.dist.communication_op import tensor_model_parallel_all_reduce
++
++            return self.site(
++                prefix,
++                block_residual,
++                tensor_model_parallel_all_reduce(partial),
++                None,
++                close_block=True,
++            )
++        out, pout = self.comm.allreduce_attnres_rmsnorm(*args)
++        if self.quant is not None:
++            from aiter import QuantType, get_hip_quant
++
++            out = get_hip_quant(QuantType.per_Token)(out, quant_dtype=self.quant)
++        return out, (None if self.write_idx >= 0 else pout)
++
++
++def input_site(layer):
++    """The layer's ``InputSite`` (set at model build), or None."""
++    return getattr(layer, "_akr_input", None)
+diff --git a/atom/models/kimi_k3/akr_moe.py b/atom/models/kimi_k3/akr_moe.py
+index 41eda73c1..8b2cd9e98 100644
+--- a/atom/models/kimi_k3/akr_moe.py
++++ b/atom/models/kimi_k3/akr_moe.py
+@@ -199,8 +199,10 @@ class LayerChain:
+         chain's first return is already the whole output."""
+         return self.zeros[:m]
+ 
+-    def forward(self, moe, x: torch.Tensor) -> torch.Tensor:
+-        """The routed + shared output of the layer, [M, H] bf16, all-reduced."""
++    def forward(self, moe, x: torch.Tensor, defer: bool = False) -> torch.Tensor:
++        """The routed + shared output of the layer, [M, H] bf16, all-reduced;
++        with ``defer`` this rank's TP partial of it (the next layer's input
++        site reduces it, ATOM_K3_AKR_ATTNRES_INPUT)."""
+         from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+ 
+         lib, gl = _lib(), _gemm()
+@@ -237,6 +239,8 @@ class LayerChain:
+             None,
+             self.eps,
+         )
++        if defer:
++            return shared
+         return tensor_model_parallel_all_reduce(shared)
+ 
+ 
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index f35619178..fed4ebd6f 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -678,10 +678,14 @@ class KimiSparseMoeBlock(nn.Module):
+         return self.routed_expert_up_proj(routed_output)
+ 
+     def forward(
+-        self, hidden_states: torch.Tensor
++        self, hidden_states: torch.Tensor, defer_final: bool = False
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Returns ``(first, shared)``, where ``shared`` may be None.
+ 
++        ``defer_final`` (ATOM_K3_AKR_ATTNRES_INPUT, decided by the next
++        layer's `akr_attnres.InputSite.defers`): the akr chain hands back its
++        TP partial, which the next layer's input site all-reduces.
++
+         When both tensors are present, the next apply_attn_res folds them
+         into its prefix. Deferring that add removes a [T, H] kernel and its
+         HBM round-trip.
+@@ -703,9 +707,15 @@ class KimiSparseMoeBlock(nn.Module):
+             and not torch.compiler.is_compiling()
+         ):
+             # a second (zero) tensor: the deferral callers (the post-attention
+-            # op) take two; the first is the whole output
+-            return chain.forward(self, hidden_states), chain.deferred(
+-                hidden_states.shape[0]
++            # op) take two; the first is the whole output (or, deferred, its
++            # TP partial)
++            return chain.forward(self, hidden_states, defer=defer_final), (
++                chain.deferred(hidden_states.shape[0])
++            )
++        if defer_final:
++            raise RuntimeError(
++                f"{self.prefix}: the final all-reduce was deferred, but the akr "
++                "chain did not take the step"
+             )
+         if self._use_dual_stream:
+             if self._defer_shared_add:
+@@ -2537,6 +2547,74 @@ kimi_k3_post_attention_forward_op = direct_register_custom_op(
+ )
+ 
+ 
++# ATOM_K3_AKR_ATTNRES_INPUT: a layer's self-attention AttnRes site, whose
++# `pending_add` is the previous layer's MoE TP partial on the steps that defer
++# its final all-reduce (`akr_attnres.InputSite.defers`) and the reduced output
++# otherwise. Returns (y, y_scale, prefix_out): y bf16, or FP8 with its
++# per-token scale where input_layernorm folds the quant (else y_scale is empty);
++# prefix_out empty where the site closes a block.
++
++
++def _akr_input_site_shapes(prefix, layer):
++    site = layer.self_attention_attn_res
++    rows = prefix.shape[0]
++    quant = site.out_quant_dtype
++    y_dtype = prefix.dtype if quant is None else quant
++    return rows, y_dtype, quant is not None, layer._akr_input_closes
++
++
++def kimi_k3_akr_input_site(
++    prefix: torch.Tensor,
++    block_residual: torch.Tensor | None,
++    pending_add: torch.Tensor | None,
++    pending_add2: torch.Tensor | None,
++    layer_name: str,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    self = get_current_atom_config().compilation_config.static_forward_context[
++        layer_name
++    ]
++    rows, _, quant, closes = _akr_input_site_shapes(prefix, self)
++    if pending_add is not None and self._akr_input.defers(rows):
++        hidden, prefix_out = self._akr_input(pending_add, prefix, block_residual)
++    else:
++        hidden, prefix_out = self.self_attention_attn_res(
++            prefix, block_residual, pending_add, pending_add2, close_block=True
++        )
++    if quant:
++        y, y_scale = hidden
++    else:
++        y, y_scale = hidden, prefix.new_empty((0,), dtype=torch.float32)
++    if closes or prefix_out is None:
++        prefix_out = prefix.new_empty((0,))
++    return y, y_scale, prefix_out
++
++
++def _kimi_k3_akr_input_site_fake(
++    prefix: torch.Tensor,
++    block_residual: torch.Tensor | None,
++    pending_add: torch.Tensor | None,
++    pending_add2: torch.Tensor | None,
++    layer_name: str,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    self = get_current_atom_config().compilation_config.static_forward_context[
++        layer_name
++    ]
++    rows, y_dtype, quant, closes = _akr_input_site_shapes(prefix, self)
++    y = torch.empty((rows, prefix.shape[1]), dtype=y_dtype, device=prefix.device)
++    y_scale = prefix.new_empty((rows, 1) if quant else (0,), dtype=torch.float32)
++    prefix_out = prefix.new_empty((0,)) if closes else torch.empty_like(prefix)
++    return y, y_scale, prefix_out
++
++
++kimi_k3_akr_input_site_op = direct_register_custom_op(
++    op_name="kimi_k3_akr_input_site",
++    op_func=kimi_k3_akr_input_site,
++    mutates_args=(),
++    fake_impl=_kimi_k3_akr_input_site_fake,
++    tags=(torch.Tag.needs_fixed_stride_order,),
++)
++
++
+ # K3 attention-input AttnRes mix of a layer whose predecessor's row tail may
+ # hand it the residual on each rank's own rows (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES).
+ # Returns (mixed, scale, prefix), all fresh tensors; scale is a (1,) dummy
+@@ -2760,6 +2838,11 @@ class KimiDecoderLayer(nn.Module):
+             block_size=getattr(config, "attn_res_block_size", None),
+             layer_idx=layer_num + 1,
+         )
++        # ATOM_K3_AKR_ATTNRES_INPUT (set by KimiLinearModel): this layer's
++        # input site (an akr_attnres.InputSite) and the next layer, whose
++        # input site may take this layer's MoE partial.
++        self._akr_input = None
++        self._akr_next = None
+ 
+     def _ffn(
+         self, hidden_states: torch.Tensor
+@@ -2770,6 +2853,10 @@ class KimiDecoderLayer(nn.Module):
+         as ``add_hidden2``. A dense MLP has nothing to defer.
+         """
+         if hasattr(self, "block_sparse_moe"):
++            nxt = self._akr_next
++            defer = nxt is not None and nxt._akr_input.defers(hidden_states.shape[0])
++            if defer:
++                return self.block_sparse_moe(hidden_states, defer_final=True)
+             return self.block_sparse_moe(hidden_states)
+         return self.mlp(hidden_states), None
+ 
+@@ -2982,18 +3069,31 @@ class KimiDecoderLayer(nn.Module):
+         # ordinary pre-norm residual step. input_layernorm and
+         # post_attention_layernorm are its out_norms, so hidden_states comes
+         # back already normed at both.
+-        if not getattr(self, "receives_rows", False):
+-            hidden_states, prefix_sum = self.self_attention_attn_res(
++        if getattr(self, "receives_rows", False):
++            # A wired receiver (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES); never closes.
++            hidden_states, prefix_sum = self._attention_input_on_rows(
++                hidden_states, block_residual, pending_add, pending_add2
++            )
++        elif getattr(self, "_akr_input", None) is not None:
++            # ATOM_K3_AKR_ATTNRES_INPUT: the previous layer's MoE may have
++            # handed back its TP partial; the op all-reduces it in the site
++            y, y_scale, prefix_out = kimi_k3_akr_input_site_op(
+                 hidden_states,
+                 block_residual,
+                 pending_add,
+                 pending_add2,
+-                close_block=True,
++                self.layer_name,
+             )
++            site = self.self_attention_attn_res
++            hidden_states = y if site.out_quant_dtype is None else (y, y_scale)
++            prefix_sum = None if self._akr_input_closes else prefix_out
+         else:
+-            # A wired receiver (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES); never closes.
+-            hidden_states, prefix_sum = self._attention_input_on_rows(
+-                hidden_states, block_residual, pending_add, pending_add2
++            hidden_states, prefix_sum = self.self_attention_attn_res(
++                hidden_states,
++                block_residual,
++                pending_add,
++                pending_add2,
++                close_block=True,
+             )
+ 
+         if self.is_linear_attn:
+@@ -3163,6 +3263,7 @@ class KimiLinearModel(nn.Module):
+                 wired,
+                 max(len(resident) - 1, 0),
+             )
++        self._wire_akr_input_sites()
+         use_attn_residuals = getattr(config, "attn_res_block_size", None) is not None
+         if get_pp_group().is_last_rank:
+             self.norm = RMSNorm(
+@@ -3193,6 +3294,26 @@ class KimiLinearModel(nn.Module):
+         else:
+             self.norm = PPMissingLayer()
+ 
++    def _wire_akr_input_sites(self) -> None:
++        """ATOM_K3_AKR_ATTNRES_INPUT: pair each akr-chain MoE layer with the
++        next layer, whose input site may take its TP partial. Static (the
++        graph runs the op on those layers); each step decides the deferral."""
++        if not (akr_attnres.input_enabled() and akr_moe.enabled()):
++            return
++        cc = get_current_atom_config().compilation_config
++        for i in range(self.start_layer + 1, self.end_layer):
++            prev, cur = self.layers[i - 1], self.layers[i]
++            site = cur.self_attention_attn_res
++            if not (prev.post_attention_op and site.enabled and site.block_size):
++                continue
++            cur._akr_input = akr_attnres.InputSite(cur, prev)
++            cur._akr_input_closes = site.layer_idx % site.block_size == 0
++            # A plain attribute: through nn.Module.__setattr__ the next layer
++            # would become a submodule of this one, renaming its parameters
++            # (the checkpoint's names would then miss them).
++            object.__setattr__(prev, "_akr_next", cur)
++            cc.static_forward_context.setdefault(cur.layer_name, cur)
++
+     def make_empty_intermediate_tensors(
+         self, batch_size: int, dtype: torch.dtype, device: torch.device
+     ) -> IntermediateTensors:
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 9b850f37d..214cfc3b2 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -890,6 +890,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # post-attention op of the MoE layers. Needs `amd_kernels` importable. Off
+     # (default): custom all-reduce + `_attn_res_fused`.
+     "ATOM_K3_AKR_ATTNRES_AR": lambda: os.getenv("ATOM_K3_AKR_ATTNRES_AR", "0") == "1",
++    # Kimi-K3.1 TP8 decode (`kimi_k3/akr_attnres.py` InputSite), with
++    # ATOM_K3_AKR_MOE: the akr MoE chain hands back its TP partial and the next
++    # layer's input site runs the all-reduce, its AttnRes mix (+ bank write) and
++    # input_layernorm in one amd_kernels launch (+ the per-token FP8 quant where
++    # input_layernorm folds one), as vLLM defers its final all-reduce. Not on a
++    # layer a drafter taps, nor past the chain's or the kernel's rows. Off
++    # (default): the chain all-reduces its output itself.
++    "ATOM_K3_AKR_ATTNRES_INPUT": lambda: os.getenv("ATOM_K3_AKR_ATTNRES_INPUT", "0")
++    == "1",
+     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
+     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
+     # with with_indexer=True), which does index Q/K/W projection, paged FP8
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 518e0fc8d..57b21cc4c 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -262,6 +262,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
+ | **ATOM_K3_DSPARK_CTX_KV_FUSED** | bool | 0 | Kimi-K3 DSpark GQA draft: write every draft layer's context K/V with one k/v GEMM (the layers' k/v rows of the fused QKV weight laid end to end on the first eager write, ~18 MB a rank at TP8) and one Triton launch for the per-head k_norm, RoPE, FP8 clamp and cache write of all layers, instead of ~7 launches a layer. Needs the layers' caches to be one pool's evenly spaced views (the DSpark window ring); otherwise, and under PCP, the per-layer writes serve (logged once). |
+ | **ATOM_K3_DSPARK_QK_FUSED** | bool | 0 | Kimi-K3 DSpark GQA draft: each draft layer's block pass runs the per-head q/k RMSNorm (q_norm's eps, as DualRMSNorm), neox RoPE, the FP8 clamp of K/V and the cache write in one Triton launch (`triton_block_qkv_norm_rope_cache`) instead of five (DualRMSNorm, RoPE, two clamps, `reshape_and_cache_flash`), with the same rounding points; q comes back bf16. A cache it cannot write keeps the unfused path. |
+ | **ATOM_K3_AKR_ATTNRES_AR** | bool | 0 | Kimi-K3.1 TP8 decode: each MoE layer's post-attention op hands o_proj's TP partial to one amd_kernels launch (`norm/allreduce_attnres_rmsnorm_h7168_ranks8`, Inferact/amd-kernels, FlyDSL, vLLM's kernel; `kimi_k3/akr_attnres.py`): the 8-rank all-reduce, the prefix add (in place), the MLP-site AttnRes mix over the bank's live rows and post_attention_layernorm, in place of the custom all-reduce + `_attn_res_fused`. The new prefix is rounded to bf16 before the mix (ATOM's kernel mixes the fp32 sum). A call the kernel's blocker refuses (rows > 256, layouts) keeps the stock path, logged once. Needs `amd_kernels` importable (the decode's mount). |
++| **ATOM_K3_AKR_ATTNRES_INPUT** | bool | 0 | Kimi-K3.1 TP8 decode, with `ATOM_K3_AKR_MOE`: the akr MoE chain skips its final all-reduce and hands back its TP partial; the next layer's input site (`kimi_k3_akr_input_site` op, `akr_attnres.InputSite`) runs the all-reduce, the self-attention AttnRes mix (with the bank write where a block closes) and input_layernorm in one amd_kernels launch (`norm/allreduce_attnres_rmsnorm_h7168_ranks8`), then aiter's per-token FP8 quant where input_layernorm folds one (the KDA in_proj). Both ends decide per step from the row count (chain and kernel row caps, no row-tail step, no drafter hook on the producing layer). Keys the compile cache. |
+ 
+ ### MiniMax-M3
+ 
+diff --git a/tests/models/test_kimi_k3_akr_attnres.py b/tests/models/test_kimi_k3_akr_attnres.py
+index 52b89edae..214395a05 100644
+--- a/tests/models/test_kimi_k3_akr_attnres.py
++++ b/tests/models/test_kimi_k3_akr_attnres.py
+@@ -127,3 +127,144 @@ def test_sites_it_cannot_take_keep_the_stock_path(lib, site, hidden, available,
+     fusion = akr_attnres.site_fusion(layer(site, hidden))
+     assert reason in fusion.reason
+     assert fusion(torch.zeros(2, H), None, None) is None
++
++
++# ---- ATOM_K3_AKR_ATTNRES_INPUT ----------------------------------------------
++
++
++class InSite(Site):
++    def __init__(self, layer_idx, quant=None):
++        super().__init__(num_blocks=-(-layer_idx // 12), quant=quant)
++        self.block_size, self.layer_idx = 12, layer_idx
++        self.calls = []
++
++    def __call__(self, *args, **kwargs):
++        self.calls.append((args, kwargs))
++        return "stock", "stock-prefix"
++
++
++def pair(monkeypatch, lib, layer_idx=13, row_tail=False, hooks=False, chain=True):
++    from atom.models.kimi_k3 import akr_moe
++
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT", "1")
++    monkeypatch.setattr(
++        akr_moe, "layer_chain", lambda moe: NS(reason=None) if chain else None
++    )
++    monkeypatch.setattr(akr_moe, "max_rows", lambda: 192)
++    monkeypatch.setattr(akr_attnres.InputSite, "comm_rows", lambda self: 256)
++    prev = NS(
++        block_sparse_moe=NS(takes_row_tail=lambda rows: row_tail),
++        _forward_hooks={1: "tap"} if hooks else {},
++        _forward_pre_hooks={},
++    )
++    cur = NS(
++        self_attention_attn_res=InSite(layer_idx),
++        hidden_size=H,
++        layer_idx=layer_idx,
++    )
++    return akr_attnres.InputSite(cur, prev), cur
++
++
++def test_input_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_K3_AKR_ATTNRES_INPUT", raising=False)
++    assert not akr_attnres.input_enabled()
++
++
++@pytest.mark.parametrize(
++    "rows,kw,defers",
++    [
++        (80, {}, True),
++        (192, {}, True),
++        (0, {}, False),
++        (193, {}, False),
++        (80, {"row_tail": True}, False),
++        (80, {"hooks": True}, False),
++        (80, {"chain": False}, False),
++    ],
++)
++def test_both_ends_decide_from_the_rows(monkeypatch, lib, rows, kw, defers):
++    site, _ = pair(monkeypatch, lib, **kw)
++    assert site.defers(rows) is defers
++    assert site.defers(rows) is defers  # bound once, same answer
++
++
++@pytest.mark.parametrize("layer_idx,closes", [(13, False), (24, True)])
++def test_input_call_reduces_the_partial_in_the_site(
++    monkeypatch, lib, layer_idx, closes
++):
++    site, cur = pair(monkeypatch, lib, layer_idx=layer_idx)
++    assert site.defers(16)
++    partial, prefix, bank = (
++        torch.zeros(16, H),
++        torch.zeros(16, H),
++        torch.zeros(16, 8, H),
++    )
++    out, prefix_out = site(partial, prefix, bank)
++    (args,) = site.comm.calls
++    nb = -(-layer_idx // 12)
++    assert args[0] is partial and args[1] is prefix and args[5] == nb
++    assert args[2].shape[1] == nb + int(closes)
++    assert args[6] == (layer_idx // 12 if closes else -1)
++    assert out == "out" and prefix_out == (None if closes else "prefix")
++    assert not cur.self_attention_attn_res.calls
++
++
++def test_a_declined_input_call_reduces_then_runs_the_stock_site(monkeypatch, lib):
++    site, cur = pair(monkeypatch, lib)
++    assert site.defers(16)
++    lib.why = "allreduce_attnres_rmsnorm: layout"
++    import importlib
++
++    comm_op = importlib.import_module("aiter.dist.communication_op")
++
++    monkeypatch.setattr(
++        comm_op, "tensor_model_parallel_all_reduce", lambda t: ("AR", t)
++    )
++    partial, prefix, bank = (
++        torch.zeros(16, H),
++        torch.zeros(16, H),
++        torch.zeros(16, 8, H),
++    )
++    assert site(partial, prefix, bank) == ("stock", "stock-prefix")
++    ((args, kwargs),) = cur.self_attention_attn_res.calls
++    assert args[0] is prefix and args[1] is bank
++    assert args[2][0] == "AR" and args[2][1] is partial
++    assert args[3] is None and kwargs == {"close_block": True}
++
++
++def test_pairing_leaves_the_module_tree_alone(monkeypatch):
++    """The producer's link to the next layer must not register it as a
++    submodule: its parameters would be renamed and miss the checkpoint."""
++    from torch import nn
++
++    from atom.models.kimi_k3 import akr_moe, model
++
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_INPUT", "1")
++    monkeypatch.setattr(akr_moe, "enabled", lambda: True)
++    ctx = {}
++    monkeypatch.setattr(
++        model,
++        "get_current_atom_config",
++        lambda: NS(compilation_config=NS(static_forward_context=ctx)),
++    )
++
++    class Layer(nn.Module):
++        def __init__(self, idx):
++            super().__init__()
++            self.w = nn.Parameter(torch.zeros(1))
++            self.layer_name = f"model.layers.{idx}"
++            self.post_attention_op = True
++            self.self_attention_attn_res = NS(
++                enabled=True, block_size=12, layer_idx=idx
++            )
++            self._akr_input = None
++            self._akr_next = None
++
++    layers = nn.ModuleList([Layer(i) for i in range(3)])
++    names = [n for n, _ in layers.named_parameters()]
++    stub = NS(layers=layers, start_layer=0, end_layer=3)
++    model.KimiLinearModel._wire_akr_input_sites(stub)
++    assert [n for n, _ in layers.named_parameters()] == names
++    assert layers[0]._akr_next is layers[1] and layers[1]._akr_next is layers[2]
++    assert layers[0]._akr_input is None and layers[2]._akr_input.prev is layers[1]
++    assert not layers[0]._modules and set(ctx) == {"model.layers.1", "model.layers.2"}
+-- 
+2.43.0
+

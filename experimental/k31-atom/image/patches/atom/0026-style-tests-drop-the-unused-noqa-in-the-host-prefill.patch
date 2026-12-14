@@ -1,0 +1,32 @@
+From 502d4be0077f2a12ca4e62e9dac5a3d986618f98 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 12:58:18 +0000
+Subject: [PATCH 26/42] style(tests): drop the unused noqa in the host prefill
+ park test
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8f6157704d617413a3a6c4ffe3ad85bc11b1fdf3)
+(cherry picked from commit 2f880c494b10bdc71c888edac87680f087ac50d8)
+---
+ tests/test_replayssm_host_prefill_park.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tests/test_replayssm_host_prefill_park.py b/tests/test_replayssm_host_prefill_park.py
+index 0f5bc8ea4..5e0449eae 100644
+--- a/tests/test_replayssm_host_prefill_park.py
++++ b/tests/test_replayssm_host_prefill_park.py
+@@ -14,8 +14,8 @@ if not torch.cuda.is_available():
+     # gdn_attn's import probes the GPU arch (aiter Triton), as the other GDN tests.
+     pytest.skip("gdn_attn needs a GPU to import", allow_module_level=True)
+ 
+-from atom.model_ops.attentions.gdn_attn import GDNStateMixin  # noqa: E402
+-from atom.utils import envs  # noqa: E402
++from atom.model_ops.attentions.gdn_attn import GDNStateMixin
++from atom.utils import envs
+ 
+ 
+ def _builder(slots, num_slots=8):
+-- 
+2.43.0
+

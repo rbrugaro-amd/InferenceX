@@ -1,0 +1,239 @@
+From 43368c33dc6349f1a472a64c5d925c06b3e8ed6a Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 09:19:15 +0000
+Subject: [PATCH 16/42] perf(kimi-k3): row-tail fly backend: exact all-gathers
+ on ca's IPC gather (ATOM_K3_ROW_TAIL_FLY_AG_CA, default off)
+
+With ATOM_K3_ROW_TAIL_COMM=fly every row-tail all-gather that is not
+quantized (the residual, the MoE input unless ATOM_K3_ROW_TAIL_FLY_AG_QUANT,
+and the ATOM_K3_ROW_TAIL_LOCAL_FRONT gathers) runs FlyDSL's RAW gather. Both
+it and the custom all-reduce communicator's IPC gather are byte copies, and
+on MI355X TP8 the IPC one is faster: 281 against 324 us for [1024, 7168] bf16
+(rowtail-comm bench 20261210T0634Z), 182 against 212 us for [1024, 4480].
+
+ATOM_K3_ROW_TAIL_FLY_AG_CA=1 sends those gathers to ca where
+`should_custom_ag` accepts them; quantized gathers and every reduce-scatter
+stay on FlyDSL. The bytes are the same either way, so the output is
+unchanged. About 0.1 ms per MoE layer at 8K tokens.
+
+Tests (CPU): exact, quantized-MoE-input and ca-refuses cases (paths and rows);
+the env default and the per-setting cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5a3198485ed1d153a3f2cef6fe4e19f4793bfd36)
+---
+ atom/distributed/tp_row_comm.py       | 27 ++++++++++--
+ atom/utils/envs.py                    |  4 ++
+ docs/environment_variables.md         |  1 +
+ tests/distributed/test_tp_row_comm.py | 60 ++++++++++++++++++++++++++-
+ 4 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/atom/distributed/tp_row_comm.py b/atom/distributed/tp_row_comm.py
+index 39be4a126..86ba7b0ab 100644
+--- a/atom/distributed/tp_row_comm.py
++++ b/atom/distributed/tp_row_comm.py
+@@ -21,7 +21,8 @@ picked by `ATOM_K3_ROW_TAIL_COMM`:
+ * ``fly`` -- FlyDSL Lamport reduce-scatter / all-gather (`QuickRsAg`,
+   ROCm/aiter#9522 on #8509): reduce-scatter at `ATOM_K3_ROW_TAIL_FLY_LEVEL`
+   (``fp`` exact, ``int8`` / ``int6`` / ``int4`` lossy), gathers exact (RAW)
+-  unless `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` quantizes the MoE-input gather. This
++  unless `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` quantizes the MoE-input gather
++  (`ATOM_K3_ROW_TAIL_FLY_AG_CA` sends the exact gathers to ``ca``). This
+   instance is private to the row tail: `AITER_FLY_RS_AG` (which would reroute
+   every TP reduce-scatter / all-gather of the process) stays unset.
+ 
+@@ -123,6 +124,7 @@ class RowComm:
+         *,
+         fly_level: str = "fp",
+         fly_ag_quant: bool = False,
++        fly_ag_ca: bool = False,
+         max_bytes: int = 256 << 20,
+         vote: Callable[[Any, bool], bool] = _cpu_vote,
+     ) -> None:
+@@ -135,6 +137,8 @@ class RowComm:
+         self.world_size = group.world_size
+         self.fly_level = fly_level
+         self.fly_ag_quant = fly_ag_quant and fly_level != "fp"
++        # fly: exact (RAW) gathers take ca where it accepts them.
++        self.fly_ag_ca = fly_ag_ca
+         self.max_bytes = int(max_bytes)
+         self._vote = vote
+         self.built = backend == "nccl"
+@@ -308,6 +312,17 @@ class RowComm:
+                 and site == SITE_MOE_INPUT
+                 and x.dtype == torch.bfloat16
+             )
++            # A byte copy either way; ca's IPC gather is the faster one at TP8
++            # on MI355X (281 against 324 us for [1024, 7168] bf16).
++            if (
++                not quant
++                and self.fly_ag_ca
++                and self.ca is not None
++                and self.ca.should_custom_ag(x)
++            ):
++                out = self.group.all_gather(x, use_custom=True, dim=0)
++                self._took("all_gather", "ca", x)
++                return out
+             out = self.fly.all_gather(_as_2d(x), level=None if quant else self._fly_raw)
+             self._took("all_gather", "fly" if quant else "fly_raw", x)
+             return out.view((-1,) + tuple(x.shape[1:]))
+@@ -333,8 +348,9 @@ def row_tail_comm(group) -> RowComm | None:
+         return None
+     level = envs.ATOM_K3_ROW_TAIL_FLY_LEVEL
+     ag_quant = envs.ATOM_K3_ROW_TAIL_FLY_AG_QUANT
++    ag_ca = envs.ATOM_K3_ROW_TAIL_FLY_AG_CA
+     max_bytes = envs.ATOM_K3_ROW_TAIL_MAX_BYTES
+-    key = (backend, level, ag_quant, max_bytes)
++    key = (backend, level, ag_quant, ag_ca, max_bytes)
+     cache = getattr(group, "_atom_row_tail_comms", None)
+     if cache is None:
+         cache = {}
+@@ -342,6 +358,11 @@ def row_tail_comm(group) -> RowComm | None:
+     comm = cache.get(key)
+     if comm is None:
+         comm = cache[key] = RowComm(
+-            group, backend, fly_level=level, fly_ag_quant=ag_quant, max_bytes=max_bytes
++            group,
++            backend,
++            fly_level=level,
++            fly_ag_quant=ag_quant,
++            fly_ag_ca=ag_ca,
++            max_bytes=max_bytes,
+         )
+     return comm
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 27bc8b5b4..260520f4c 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1401,6 +1401,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_K3_ROW_TAIL_FLY_AG_QUANT": lambda: _flag_env(
+         "ATOM_K3_ROW_TAIL_FLY_AG_QUANT", "0"
+     ),
++    # "fly" row tail: exact (unquantized) all-gathers take the custom
++    # all-reduce communicator's IPC gather where it accepts them (faster than
++    # FlyDSL's RAW gather at TP8). Off by default.
++    "ATOM_K3_ROW_TAIL_FLY_AG_CA": lambda: _flag_env("ATOM_K3_ROW_TAIL_FLY_AG_CA", "0"),
+     # "fly" row tail: largest full tensor (RS input / AG output) it takes, in
+     # bytes; larger calls fall back. 8192 x 7168 bf16 is 117 MB.
+     "ATOM_K3_ROW_TAIL_MAX_BYTES": lambda: _nonnegative_int_env(
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index e36fad54f..95b3c35b1 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -355,6 +355,7 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
+ | **ATOM_K3_ROW_TAIL_COMM** | str | nccl | Kimi-K3 TP8 row-sharded prefill tail (steps of at least 4096 tokens): backend of its three reduce-scatters and two all-gathers per MoE layer (`atom/distributed/tp_row_comm.py`). `nccl` keeps the TP group's direct NCCL path. `ca`: the custom all-reduce communicator's IPC reduce-scatter / all-gather, bf16 on the wire, within `AITER_CUSTOM_RS_MAX_SIZE` / `AITER_CUSTOM_AG_MAX_SIZE`. `qr`: QuickReduce INT4 reduce-scatter on the `AITER_QUICK_REDUCE_QUANTIZATION` communicator (lossy; 8 ranks and ragged rows need ROCm/aiter#8968, probed at build), gathers as `ca`. `fly`: FlyDSL Lamport reduce-scatter / all-gather (`QuickRsAg`, ROCm/aiter#9522), private to the row tail, so leave `AITER_FLY_RS_AG` unset. Each call falls back to `ca`, then NCCL, on shape, dtype or size; a backend that fails to build on any rank is off on all of them. The state is built on the first row-tail step (a CPU-group collective), never inside a graph capture. Any other value raises. |
+ | **ATOM_K3_ROW_TAIL_FLY_LEVEL** | str | fp | `ATOM_K3_ROW_TAIL_COMM=fly`: wire level of the reduce-scatters: `fp` (exact bf16, fp32 sum in rank order), `int8`, `int6` or `int4` (groups of 16, lossy). |
+ | **ATOM_K3_ROW_TAIL_FLY_AG_QUANT** | bool | 0 (false) | `ATOM_K3_ROW_TAIL_COMM=fly` with a quantized level: also quantize the all-gather of the normalized MoE input. The residual all-gather is always exact. |
++| **ATOM_K3_ROW_TAIL_FLY_AG_CA** | bool | 0 (false) | `ATOM_K3_ROW_TAIL_COMM=fly`: the exact (unquantized) all-gathers (residual, MoE input unless `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` quantizes it, and the `ATOM_K3_ROW_TAIL_LOCAL_FRONT` gathers) take the custom all-reduce communicator's IPC all-gather where `should_custom_ag` accepts them, instead of FlyDSL's RAW gather. Both are byte copies; on MI355X TP8 the IPC gather is faster (281 against 324 us for [1024, 7168] bf16). The reduce-scatters stay on FlyDSL. |
+ | **ATOM_K3_ROW_TAIL_MAX_BYTES** | int | 268435456 | `ATOM_K3_ROW_TAIL_COMM=fly`: largest full tensor (reduce-scatter input, all-gather output) the FlyDSL path takes; larger calls fall back. An 8192 x 7168 bf16 step is 117 MB. |
+ | **ATOM_K3_ROW_TAIL_SHARED_OVERLAP** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: run the shared experts and their reduce-scatter on the MoE alt stream while the main stream runs the router, latent down-projection and routed experts. The shared reduce-scatter is issued before the routed one and the main stream waits for it first, so the TP collectives stay serialized; the output is unchanged. Needs the alt stream and experts that allow a concurrent shared stream; whichever `ATOM_K3_ROW_TAIL_COMM` backend is set carries the reduce-scatter. |
+ | **ATOM_K3_ROW_TAIL_LOCAL_FRONT** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: compute the MoE router gate (hidden -> experts) and the latent down-projection (hidden -> `routed_expert_hidden_size`), both replicated BF16 GEMMs, on this rank's own rows (1/8 of the step) and all-gather the logits and the latent (8192 x (896 + 3584) bf16 = 73 MB at 8K tokens), instead of running both on all rows on every rank. The gathered MoE input then only feeds the shared experts. The two gathers are exact on every `ATOM_K3_ROW_TAIL_COMM` backend (never quantized, `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` included); the GEMMs see the same rows, so routing and the latent match the replicated path up to the GEMM kernel the smaller row count selects. Composes with `ATOM_K3_ROW_TAIL_SHARED_OVERLAP` (the gathers are issued before the alt stream forks). |
+diff --git a/tests/distributed/test_tp_row_comm.py b/tests/distributed/test_tp_row_comm.py
+index 3ab7cc752..df01bde54 100644
+--- a/tests/distributed/test_tp_row_comm.py
++++ b/tests/distributed/test_tp_row_comm.py
+@@ -11,6 +11,7 @@ the row layout, not the aiter kernels (see `test_tp_row_comm_gpu.py`)."""
+ 
+ import importlib
+ import threading
++from collections import Counter
+ from concurrent.futures import ThreadPoolExecutor
+ from types import SimpleNamespace
+ 
+@@ -129,12 +130,14 @@ def test_env_defaults_keep_nccl(monkeypatch):
+         "ATOM_K3_ROW_TAIL_COMM",
+         "ATOM_K3_ROW_TAIL_FLY_LEVEL",
+         "ATOM_K3_ROW_TAIL_FLY_AG_QUANT",
++        "ATOM_K3_ROW_TAIL_FLY_AG_CA",
+         "ATOM_K3_ROW_TAIL_MAX_BYTES",
+     ):
+         monkeypatch.delenv(name, raising=False)
+     assert envs.ATOM_K3_ROW_TAIL_COMM == "nccl"
+     assert envs.ATOM_K3_ROW_TAIL_FLY_LEVEL == "fp"
+     assert envs.ATOM_K3_ROW_TAIL_FLY_AG_QUANT is False
++    assert envs.ATOM_K3_ROW_TAIL_FLY_AG_CA is False
+     assert envs.ATOM_K3_ROW_TAIL_MAX_BYTES == 256 << 20
+     assert trc.row_tail_comm(object()) is None
+ 
+@@ -158,6 +161,9 @@ def test_row_tail_comm_is_cached_per_group_and_setting(monkeypatch):
+     b = trc.row_tail_comm(group)
+     assert b is not a and b.backend == "fly"
+     assert trc.row_tail_comm(_Group(_World(1), 0)) is not b
++    monkeypatch.setenv("ATOM_K3_ROW_TAIL_FLY_AG_CA", "1")
++    c = trc.row_tail_comm(group)
++    assert c is not b and c.fly_ag_ca and not b.fly_ag_ca
+ 
+ 
+ # ---- ca ------------------------------------------------------------------------
+@@ -431,6 +437,58 @@ def test_fly_backend_levels_and_sites(
+         ]
+ 
+ 
++@pytest.mark.parametrize(
++    "level,ag_quant,ag_max,moe_in_path",
++    [
++        ("fp", False, 1 << 30, "ca"),
++        ("int8", True, 1 << 30, "fly"),
++        ("fp", False, 16, "fly_raw"),
++    ],
++    ids=["exact", "quantized-moe-input", "ca-refuses"],
++)
++def test_fly_ag_ca_sends_exact_gathers_to_ca(
++    monkeypatch, level, ag_quant, ag_max, moe_in_path
++):
++    """ATOM_K3_ROW_TAIL_FLY_AG_CA: every exact gather takes ca where it
++    accepts it; a quantized MoE-input gather and the reduce-scatters stay on
++    FlyDSL; same rows either way."""
++    world = _World()
++    fake = _FakeQuickRsAgModule(world)
++    monkeypatch.setattr(trc, "_load_quick_rs_ag", lambda: fake)
++    tokens = 8197
++    parts = _partials(tokens, cols=7 * 16)
++    chunk = -(-tokens // W)
++
++    def on_rank(rank):
++        group = _Group(world, rank, ca=_CA(ag_max=ag_max))
++        comm = trc.RowComm(
++            group,
++            "fly",
++            fly_level=level,
++            fly_ag_quant=ag_quant,
++            fly_ag_ca=True,
++            vote=_vote_for(world),
++        )
++        out = comm.reduce_scatter(parts[rank], chunk)
++        gathers = [
++            comm.all_gather(out, site)
++            for site in (trc.SITE_MOE_FRONT, trc.SITE_MOE_INPUT, trc.SITE_RESIDUAL)
++        ]
++        return out, gathers, comm.calls
++
++    exact_path = "fly_raw" if ag_max == 16 else "ca"
++    results = _run(world, on_rank)
++    want = torch.cat([out for out, _, _ in results])
++    for rank, (out, (front, moe_in, resid), calls) in enumerate(results):
++        assert torch.equal(out, _reference_rs(parts, chunk, rank))
++        assert torch.equal(front, want) and torch.equal(resid, want)
++        assert torch.equal(moe_in, want)  # the fake's quantized gather is exact
++        paths = Counter({("reduce_scatter", "fly"): 1})
++        paths[("all_gather", exact_path)] += 2
++        paths[("all_gather", moe_in_path)] += 1
++        assert calls == paths
++
++
+ def test_fly_flattens_trailing_dims():
+     world = _World()
+     fake = _FakeQuickRsAgModule(world)
+@@ -544,7 +602,7 @@ def test_tp_row_shard_routes_through_the_row_tail_comm(monkeypatch):
+     def on_rank(rank):
+         local.group = _Group(world, rank, ca=_CA())
+         local.group._atom_row_tail_comms = {
+-            ("ca", "fp", False, 256 << 20): trc.RowComm(
++            ("ca", "fp", False, False, 256 << 20): trc.RowComm(
+                 local.group, "ca", vote=_vote_for(world)
+             )
+         }
+-- 
+2.43.0
+

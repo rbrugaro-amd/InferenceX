@@ -1,0 +1,90 @@
+From a52f7185c3be6cf28147907ad42a8b07eb2adf8a Mon Sep 17 00:00:00 2001
+From: rbrugaro <>
+Date: Fri, 4 Dec 2026 18:53:47 +0000
+Subject: [PATCH 03/42] fix(dspark): bind the K3.1 window ring as per-request
+ state
+
+The ring's K/V views are addressed by state slot, not by the target's
+blocks; registered as plain KV, lmcache_offload's dense codec refused them
+(not divisible by num_blocks). Mark them per_request_state so block movers
+skip them; the Kimi state tier already moves the ring through
+state_entry_views.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 5f707f03b27ecac9ccb8b705f24a62bd6d94d929)
+---
+ atom/spec_decode/draft_kv.py   |  3 +++
+ tests/test_draft_kv_builder.py | 40 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/atom/spec_decode/draft_kv.py b/atom/spec_decode/draft_kv.py
+index 5260ab8bd..01a608e2e 100644
+--- a/atom/spec_decode/draft_kv.py
++++ b/atom/spec_decode/draft_kv.py
+@@ -479,12 +479,15 @@ class DraftRingKvBuilder(DraftKvBuilder):
+         module.max_model_len = runner.config.max_model_len
+         module.k_cache = k_cache
+         module.v_cache = v_cache
++        # Slot-addressed like the KDA state it lives beside: block movers skip
++        # it, and the state tier and P/D slot regions carry it.
+         return KVCacheTensor(
+             layer_num=module.layer_num,
+             k_cache=k_cache,
+             v_cache=v_cache,
+             k_scale=module.k_scale,
+             v_scale=module.v_scale,
++            per_request_state=True,
+         )
+ 
+     def get_kv_transfer_tensors(self):
+diff --git a/tests/test_draft_kv_builder.py b/tests/test_draft_kv_builder.py
+index c14e5b63d..59aed7b74 100644
+--- a/tests/test_draft_kv_builder.py
++++ b/tests/test_draft_kv_builder.py
+@@ -755,3 +755,43 @@ def test_serving_binding_uses_the_drafts_builder_before_target_fallback(draft_ki
+         }[draft_kind]
+     )
+     assert draft_calls == ([draft, shared] if draft_kind == "independent" else [])
++
++
++def test_ring_draft_layers_bind_as_per_request_state():
++    """The released K3.1 draft's ring is addressed by state slot, so the dense
++    offload codec must skip it as it skips the KDA state (the state tier moves
++    both) rather than cut it into the target's blocks."""
++    from atom.config import KVCacheTensor
++    from atom.spec_decode.draft_kv import DraftRingKvBuilder
++    from atom.spec_decode.draft_window import DraftWindow
++    from atom.spec_decode.dspark_window_ring import DSparkWindowRing
++
++    codec_mod = gpu_stack_import("atom.kv_transfer.offload.dense.kv_byte_codec")
++    ring = DSparkWindowRing(
++        layers=2,
++        kv_heads=2,
++        head_dim=4,
++        draft_window=DraftWindow(window=8, read_page=4, lookahead=2, block_size=4),
++        kv_dtype=torch.float32,
++    )
++    runner = _runner(draft_layers=2)
++    runner.config = SimpleNamespace(max_model_len=4096, kv_cache_dtype="auto")
++    runner.dspark_ring_kv = torch.zeros(2 * ring.layers, 3, ring.ring_tokens, 2, 4)
++    builder = DraftRingKvBuilder(runner, ring)
++    module = next(m for m in runner.drafter.model if isinstance(m, _PagedAttention))
++    module.layer_num = 0
++    ring_kvt = builder.build_kv_cache_tensor(module)
++    assert ring_kvt.per_request_state
++
++    block = KVCacheTensor(
++        layer_num=1,
++        k_cache=torch.zeros(6, 4, 8),
++        v_cache=torch.zeros(6, 4, 8),
++        k_scale=None,
++        v_scale=None,
++    )
++    kv_caches = {"target": block, "draft": ring_kvt}
++    codec = codec_mod.DenseKVByteCodec(kv_caches, num_blocks=6, permit_per_request_state=True)
++    assert codec.bytes_per_block == 2 * 4 * 8 * 4
++    with pytest.raises(ValueError, match="per-request recurrent state"):
++        codec_mod.DenseKVByteCodec(kv_caches, num_blocks=6)
+-- 
+2.43.0
+

@@ -1,0 +1,111 @@
+From 2cd1f5c61247e9af35c9a7c2a7fef21d0e5dbf9e Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 07:17:27 +0000
+Subject: [PATCH 37/42] perf(kimi-k3 dspark): split the draft's context fc over
+ TP (ATOM_K3_DSPARK_FC_TP)
+
+The Kimi-K3 DSpark GQA draft (and the released K3.1 SWA draft) builds its
+context projection fc ([7168 * 5 -> 7168] bf16, ~0.5 GB) as a
+ReplicatedLinear: every rank reads the whole weight each step (one 129 us
+hgemm at B=16 in the TP8/DCP8 decode trace). Port ROCm/ATOM#4300's
+build_context_fc / context_fc_out (MiniMax-M3.1; it names the Kimi-K3
+DSpark GQA draft as the follow-up) into DSparkDraftModel and use it in
+KimiK3DSparkGQA under the flag: a ColumnParallelLinear (896 columns a rank
+at TP8) whose output is all-gathered along the last dim (aiter's custom
+all-gather where should_custom_ag takes the size, NCCL otherwise). Same
+math: the K reduction stays whole on every rank. project_context goes
+through context_fc_out for every draft (a replicated fc gathers nothing).
+
+Default off. Test: #4300's context_fc_out gather test, plus the flag.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d3d53427bd2d3740d8cbcf4b79ce83d3f679f114)
+---
+ atom/models/kimi_k3_dspark_gqa.py | 15 +++++++++------
+ atom/utils/envs.py                |  5 +++++
+ docs/environment_variables.md     |  1 +
+ tests/test_dspark_draft.py        |  9 +++++++++
+ 4 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/atom/models/kimi_k3_dspark_gqa.py b/atom/models/kimi_k3_dspark_gqa.py
+index 436ec4afc..80b1fc415 100644
+--- a/atom/models/kimi_k3_dspark_gqa.py
++++ b/atom/models/kimi_k3_dspark_gqa.py
+@@ -83,6 +83,7 @@ from atom.spec_decode.dspark_window_ring import (
+     ring_block_slots,
+     ring_window_avail,
+ )
++from atom.utils import envs
+ from atom.utils.forward_context import get_forward_context
+ 
+ logger = logging.getLogger("atom")
+@@ -360,12 +361,14 @@ class KimiK3DSparkGQA(DSparkDraftModel):
+         # Aux fusion: [N, hidden * len(target_layer_ids)] -> [N, hidden].
+         # Replicated: the aux hidden states arrive replicated, and a
+         # row-parallel split would cost an all-reduce every drafting step.
+-        self.fc = ReplicatedLinear(
+-            self.hidden_size * len(config.dspark_target_layer_ids),
+-            self.hidden_size,
+-            bias=False,
+-            prefix="fc",
+-        )
++        # ATOM_K3_DSPARK_FC_TP: split the output columns over TP and
++        # all-gather them instead (`build_context_fc`): each rank reads 1/TP
++        # of the ~0.5 GB weight.
++        fc_in = self.hidden_size * len(config.dspark_target_layer_ids)
++        if envs.ATOM_K3_DSPARK_FC_TP:
++            self.fc = self.build_context_fc(fc_in, self.hidden_size)
++        else:
++            self.fc = ReplicatedLinear(fc_in, self.hidden_size, bias=False, prefix="fc")
+         self.hidden_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+ 
+         self.layers = nn.ModuleList(
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 72f897d11..149f7dc66 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -869,6 +869,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # Off (default): W_UV BMM + mailbox combine + fused gate/quant.
+     "ATOM_K3_DSA_FUSED_COMBINE": lambda: os.getenv("ATOM_K3_DSA_FUSED_COMBINE", "0")
+     == "1",
++    # Kimi-K3 DSpark GQA draft (incl. the released K3.1 SWA draft): the context
++    # projection `fc` ([hidden * 5 -> hidden], bf16, ~0.5 GB) split over TP by
++    # output column and all-gathered, as ROCm/ATOM#4300 does for MiniMax-M3.1.
++    # Off (default): replicated, every rank reads the whole weight.
++    "ATOM_K3_DSPARK_FC_TP": lambda: os.getenv("ATOM_K3_DSPARK_FC_TP", "0") == "1",
+     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
+     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
+     # with with_indexer=True), which does index Q/K/W projection, paged FP8
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 6f8c96a05..91463acb2 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -258,6 +258,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
+ | **ATOM_K3_AKR_MOE_MAX_M** | int | 192 | With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes (1 .. 192). |
+ | **ATOM_K3_DSA_INDEXER_STREAM** | bool | 0 | Kimi-K3.1 DCP decode: each DSA layer runs its candidate exchange (index logits, top-k, score all-gather, merge, pack) on the layer's alt stream, beside the MLA query/KV prologue and `g_proj` on the main stream; the layer's sparse MLA waits for it. Graph-safe (fork and join inside the step); not under TBO. Off: one stream. |
+ | **ATOM_K3_DSA_FUSED_COMBINE** | bool | 0 | Kimi-K3.1 DCP8 decode: each DSA layer's V up-projection of all 96 heads, DCP LSE combine and sigmoid output gate run as one Inferact/amd-kernels launch (`dcp8_lse_combine_vup_mla_h12_kv512`, FlyDSL), with a bf16 W_UV (dequantized kv_b_proj, ~12.6 MB a DSA layer a rank). Needs `amd_kernels` importable and project-before-merge; rows past 256, or a layer the kernel rejects, keep the production tail (logged once). Not bit-identical: bf16 W_UV instead of per-tensor FP8. |
++| **ATOM_K3_DSPARK_FC_TP** | bool | 0 | Kimi-K3 DSpark GQA draft: build the context projection `fc` (bf16 [hidden * 5 -> hidden], ~0.5 GB) as a `ColumnParallelLinear` and all-gather its output columns (aiter custom all-gather where it takes the size), instead of a `ReplicatedLinear` every rank reads whole (ROCm/ATOM#4300's split, for MiniMax-M3.1). Same math: the K reduction stays whole on every rank. |
+ 
+ ### MiniMax-M3
+ 
+diff --git a/tests/test_dspark_draft.py b/tests/test_dspark_draft.py
+index db83e6f09..8bd2aef5a 100644
+--- a/tests/test_dspark_draft.py
++++ b/tests/test_dspark_draft.py
+@@ -899,3 +899,12 @@ def test_m3_context_write_feeds_the_gathered_fc_output(monkeypatch):
+     ((got, w),) = seen
+     assert w == "kv_weight" and got.shape == (rows, hidden)
+     torch.testing.assert_close(got, full(torch.cat(taps, -1)))
++
++
++def test_k3_dspark_fc_tp_off_by_default(monkeypatch):
++    from atom.utils import envs
++
++    monkeypatch.delenv("ATOM_K3_DSPARK_FC_TP", raising=False)
++    assert not envs.ATOM_K3_DSPARK_FC_TP
++    monkeypatch.setenv("ATOM_K3_DSPARK_FC_TP", "1")
++    assert envs.ATOM_K3_DSPARK_FC_TP
+-- 
+2.43.0
+

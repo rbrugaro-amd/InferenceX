@@ -1,0 +1,539 @@
+From 1194bcb6b6c990271e85c0f2062cd81107723f6f Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 20:09:15 +0000
+Subject: [PATCH 42/42] fix(cudagraph): run the model runner on a High-priority
+ stream (ATOM_HIGH_PRIORITY_COMPUTE_STREAM, port of ROCm/ATOM#2604)
+
+HIP gives every instantiated graph Normal-priority parallel streams and
+binds each to the least-used of GPU_MAX_HW_QUEUES Normal hardware queues,
+so the binding rotates from graph to graph. When it lands on the launch
+stream's queue, the graph's side branches run behind its main branch: in
+the Kimi-K3.1 TP8/DCP8 decode (graphs captured 24 -> 1, four queues) the
+graphs for B = 11 and 15 (and, by the rotation, 3, 7, 19, 23) run the
+shared experts after the routed experts and the DSA prologue after the
+indexer exchange, +2.0-2.6 ms a step.
+
+With ATOM_HIGH_PRIORITY_COMPUTE_STREAM=1 (default off) the runner thread
+switches to a High-priority stream once the model and the drafter are
+loaded. Hardware queues are pooled per priority, so no graph's parallel
+stream can share the launch queue. Only the launch stream matters, so it
+covers the target, draft and token graphs and every side stream their
+branches were recorded on (the model's alt_stream: shared experts in both
+MoE chains, the DSA indexer exchange, the drafter). Ignored under TBO.
+
+Port of #2604 at f818c2a3f, core only: compute_stream.py, the switch after
+the weight loads, the RapidServe pool fallbacks (as free function
+pool_fallback_stream following the runner thread's priority, the shape
+Mooncake staged state-slot ordering (DeepSeek-V4/V4.1 P/D only; Kimi-K3
+publishes no slot hooks); the connector refuses the flag on that path.
+
+Tests (CPU): flag/TBO decision, drain-then-switch order, the switch after
+every load and before capture (AST), pool priorities, and that the K3
+side streams stay Normal (a High side stream would share the launch pool).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit defb5d983da3e7628bf900a2d6a56ac0f71f67ea)
+---
+ .../mooncake/mooncake_connector.py            |  13 +
+ atom/model_engine/compute_stream.py           |  99 ++++++++
+ atom/model_engine/model_runner.py             |  23 +-
+ atom/utils/envs.py                            |   7 +
+ docs/environment_variables.md                 |   1 +
+ tests/test_envs.py                            |   8 +
+ tests/test_high_priority_compute_stream.py    | 235 ++++++++++++++++++
+ 7 files changed, 381 insertions(+), 5 deletions(-)
+ create mode 100644 atom/model_engine/compute_stream.py
+ create mode 100644 tests/test_high_priority_compute_stream.py
+
+diff --git a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+index 81fe4df80..f8139f8f4 100644
+--- a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
++++ b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+@@ -1832,6 +1832,19 @@ class MooncakeConnector(KVConnectorBase):
+                 "regions an attention backend publishes, and this model's "
+                 "publishes none; use the moriio connector"
+             )
++        if envs.ATOM_HIGH_PRIORITY_COMPUTE_STREAM and (
++            tt.gather_slot is not None or tt.scatter_slot is not None
++        ):
++            # The staged state-slot gather / scatter run on this connector's
++            # threads' default stream and are ordered against the forward only
++            # because it ran there too. ROCm/ATOM#2604 orders them with events
++            # and per-thread streams; that part is not in this port (the
++            # Kimi-K3 backends publish no slot hooks).
++            raise NotImplementedError(
++                "ATOM_HIGH_PRIORITY_COMPUTE_STREAM is not supported with "
++                "Mooncake staged state slots (DeepSeek-V4/V4.1 P/D) in this "
++                "tree; unset it"
++            )
+         self.num_blocks = tt.num_blocks
+         self._gather_slot = tt.gather_slot
+         self._scatter_slot = tt.scatter_slot
+diff --git a/atom/model_engine/compute_stream.py b/atom/model_engine/compute_stream.py
+new file mode 100644
+index 000000000..f7f154d75
+--- /dev/null
++++ b/atom/model_engine/compute_stream.py
+@@ -0,0 +1,99 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++
++"""Whether and how the runner thread computes on a High-priority stream
++(`ATOM_HIGH_PRIORITY_COMPUTE_STREAM`, ported from ROCm/ATOM#2604).
++
++HIP gives every instantiated graph its own parallel streams, always at Normal
++priority, and binds each to the least-used of the `GPU_MAX_HW_QUEUES` Normal
++hardware queues, so the binding rotates from graph to graph. When it lands on
++the launch stream's queue, the graph's side branches (the shared experts beside
++the routed experts, the DSA indexer exchange beside the attention prologue)
++run in order behind the main branch: one captured graph in four at the default
++of four queues. Hardware queues are pooled per priority, so a launch stream at
++High priority can never share a queue with them.
++
++Kept out of the runner so it can be exercised on a machine with no GPU build:
++importing the runner pulls in aiter, which resolves the chip architecture at
++import time. `torch` imports fine without one; keep anything heavier out.
++"""
++
++import logging
++
++import torch
++
++from atom.utils import envs
++
++logger = logging.getLogger("atom")
++
++
++def high_priority_compute_stream_enabled(config) -> bool:
++    """Whether `ATOM_HIGH_PRIORITY_COMPUTE_STREAM` applies to this config.
++
++    TBO overrides the flag. UBatchWrapper computes on the runner's stream, and
++    a builder's tbo_comm_stream_priority (High on V4 and V4.1) puts comm ahead
++    of the other ubatch's compute. ROCm has a single level above Normal, so a
++    High compute stream would erase that ordering and share comm's queue pool.
++    """
++    if not envs.ATOM_HIGH_PRIORITY_COMPUTE_STREAM:
++        return False
++    if getattr(config, "enable_tbo", False) or getattr(
++        config, "enable_tbo_decode", False
++    ):
++        logger.warning(
++            "ATOM_HIGH_PRIORITY_COMPUTE_STREAM is ignored with TBO enabled: "
++            "the compute stream would match the TBO comm stream's priority."
++        )
++        return False
++    return True
++
++
++def enter_compute_stream(config, device) -> torch.cuda.Stream | None:
++    """Make a High-priority stream the calling thread's current stream.
++
++    Only the stream a graph is launched from matters, not the one it was
++    captured on, so making this the runner thread's current stream covers the
++    target's decode graphs, the draft graphs and token-graph segments alike,
++    and every side stream their branches were recorded on. Eager side streams
++    (`alt_stream` and the like) are created at Normal priority, so they cannot
++    share this stream's queue either.
++
++    Call it only once every weight is loaded: the loader's threads copy on the
++    default stream, which a torch stream is not ordered against. It drains the
++    device first for the same reason.
++
++    `torch.cuda.set_stream` binds per thread, so this moves the runner thread
++    only. Another thread that enqueues work through
++    `torch.cuda.current_stream()` still sees the default stream and no longer
++    shares one with the forward: anything that relied on that implicit
++    ordering has to wait on an event instead.
++    """
++    if not high_priority_compute_stream_enabled(config):
++        return None
++    _, high = torch.cuda.Stream.priority_range()
++    stream = torch.cuda.Stream(device, priority=high)
++    # Torch streams do not sync with the default stream; drain it first.
++    torch.cuda.synchronize(device)
++    torch.cuda.set_stream(stream)
++    logger.info(
++        "ATOM_HIGH_PRIORITY_COMPUTE_STREAM: the runner thread computes on a "
++        "stream at priority %d (range %s)",
++        stream.priority,
++        torch.cuda.Stream.priority_range(),
++    )
++    return stream
++
++
++def pool_fallback_stream(device) -> torch.cuda.Stream:
++    """A full-CU stream for a RapidServe prefill or decode pool, at the
++    priority the calling (runner) thread computes on.
++
++    Both pools follow the runner thread's current stream, so neither side of a
++    disaggregated rank outranks the other, and the flag reaches the pools'
++    forwards. The CU-masked pool streams stay at Normal priority: HIP pools
++    masked queues separately, so they cannot share a queue with a graph's
++    parallel streams either.
++    """
++    priority = torch.cuda.current_stream(device).priority
++    return torch.cuda.Stream(device, priority=priority)
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index 292c5d5f6..820e61f5c 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -62,6 +62,10 @@ from atom.kv_transfer.disaggregation import (
+ )
+ from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
++from atom.model_engine.compute_stream import (
++    enter_compute_stream,
++    pool_fallback_stream,
++)
+ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
+ from atom.model_engine.kv_block import STATE_SLOT_CLASS
+ from atom.model_engine.kv_cache_binding import kv_cache_bindings
+@@ -1165,6 +1169,14 @@ class ModelRunner:
+             # forward returns the final (concatenated) output. See arm_aux_capture.
+ 
+         torch.set_default_device(self.device)
++        # ATOM_HIGH_PRIORITY_COMPUTE_STREAM: only now that the model and the
++        # drafter are loaded. The loader hands each `weight_loader` to a thread
++        # pool whose threads launch on the default stream, which a torch stream
++        # is not ordered against, so an earlier switch would let the init
++        # `zero_`s and `process_weights_after_loading` race the copies.
++        # Warmup, graph capture and the first forward are all below; only the
++        # stream a graph is launched from matters.
++        enter_compute_stream(self.config, self.device)
+         self.async_execute_stream = torch.cuda.Stream(self.device)
+         self.allocate_forward_vars()
+         self._arm_lossless(config)
+@@ -5885,9 +5897,10 @@ class RapidServeModelRunner(ModelRunner):
+     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
+         # Decode runs the model forward and its head on a dynamically selected
+         # (optionally CU-masked) stream so they don't contend with prefill on
+-        # the shared GPU; postprocess (sampling + async CPU copy) stays on the
+-        # default stream. The stream pool is created by DecodeEngineCore via
+-        # create_decode_stream_pool().
++        # the shared GPU; postprocess (sampling + async CPU copy) stays on this
++        # thread's current stream (the High-priority compute stream under
++        # ATOM_HIGH_PRIORITY_COMPUTE_STREAM). The stream pool is created by
++        # DecodeEngineCore via create_decode_stream_pool().
+         stream = self._decode_streams[batch.cu_stream_fraction]
+         self._done_event.record()
+         stream.wait_event(self._done_event)
+@@ -6192,7 +6205,7 @@ class RapidServeModelRunner(ModelRunner):
+                 mask = self._cu_mask_for_fraction(f, upper=False)
+                 self._prefill_streams[f] = self._stream_with_cu_mask(mask)
+         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode
+-        self._prefill_streams[None] = torch.cuda.Stream()
++        self._prefill_streams[None] = pool_fallback_stream(self.device)
+         logger.info(
+             f"Prefill stream pool created: fractions={list(self._prefill_streams.keys())}"
+         )
+@@ -6213,7 +6226,7 @@ class RapidServeModelRunner(ModelRunner):
+                 mask = self._cu_mask_for_fraction(f, upper=True)
+                 self._decode_streams[f] = self._stream_with_cu_mask(mask)
+         # Full-CU fallback (no mask) — always present, sole entry in unconstrained mode
+-        self._decode_streams[None] = torch.cuda.Stream()
++        self._decode_streams[None] = pool_fallback_stream(self.device)
+         self._model_fwd_event = torch.cuda.Event()
+         self._done_event = torch.cuda.Event()
+         logger.info(
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 214cfc3b2..c7a7307ca 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1465,6 +1465,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_DCP_INDEX_EXCHANGE_STREAM": lambda: _flag_env(
+         "ATOM_DCP_INDEX_EXCHANGE_STREAM", "1"
+     ),
++    # Run the model runner on a High-priority stream (ROCm/ATOM#2604 port). HIP
++    # pools hardware queues per priority and a graph's parallel streams are
++    # always Normal, so they can never share the queue the graph is launched
++    # from (`atom/model_engine/compute_stream.py`). Ignored under TBO.
++    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM": lambda: _flag_env(
++        "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
++    ),
+     # Dual-stream MoE only when num_tokens <= threshold; 0 disables dual-stream registration.
+     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
+         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 57b21cc4c..cacb24d1f 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -374,6 +374,7 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
+ | **ATOM_K3_ROW_TAIL_AG_GROUPED** | bool | 0 (false) | Kimi-K3 row tail on an `ATOM_K3_ROW_TAIL_COMM` backend: a gather of several per-row tensors (FP8 data + scales of `ATOM_K3_ROW_TAIL_MOE_INPUT_FP8` and of the `ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES` mix, the routed wire) takes one custom all-reduce `all_gatherv` launch where it accepts them (up to 4 tensors, 2 MiB x group size a rank), instead of one gather per tensor. Byte copies either way. |
+ | **ATOM_K3_ROW_TAIL_WIRE_CHECK** | bool | 0 (false) | Debug, with `ATOM_K3_ROW_TAIL_ROUTED_WIRE` or `ATOM_K3_ROW_TAIL_MOE_INPUT_FP8`: every row-tail step also runs the plain path (bf16 gathers) and logs whether the routed-expert / shared-expert outputs are bit-identical (`Kimi-K3 row tail wire check ...`). Adds gathers and host syncs; not for serving. |
+ | **ATOM_GRAPH_SIDE_STREAMS** | bool | 1 (true); 0 when `GPU_MAX_HW_QUEUES` > 4 on MI355X (gfx950) | `0` records every CUDA graph on one stream: in a graph window (the capture loop, its warmup forward included, or any other stream capture) the dual-stream MoE fork (shared experts on `alt_stream`), DeepSeek-V4's compressor forks (`alt_stream`, `indexer_stream`), the Engram lookup (`EngramStaging`'s side stream) and every `side_stream` region (DeepSeek-V4.1's compressor and indexer in a whole-forward graph) run inline on the capture stream. Eager forwards keep their side streams, and so do a token graph's eager regions, which run between its segments rather than in them. HIP replays each recorded branch on a parallel stream bound to one of `GPU_MAX_HW_QUEUES` hardware queues; on MI355X, a branch whose queue shares a command-processor pipe with the launch queue (queue ids four apart, so a fifth queue is the first to) ran its kernels several times slower. Without branches nothing is bound, at the cost of the side branches' overlap in every graph. Unset, it is `0` where `GPU_MAX_HW_QUEUES` is above 4 (HIP's default) on MI355X (gfx950), the one generation measured, and `1` otherwise; set it to override either way. |
++| **ATOM_HIGH_PRIORITY_COMPUTE_STREAM** | bool | 0 (false) | Opt-in (ROCm/ATOM#2604 port): once the weights are loaded, the model runner thread computes on a High-priority stream. HIP gives each instantiated graph Normal-priority parallel streams bound to the least-used of `GPU_MAX_HW_QUEUES` Normal hardware queues, so the binding rotates from graph to graph; when it lands on the launch stream's queue the side branch (shared experts, the Kimi-K3 DSA indexer exchange) runs behind the main branch, one captured graph in four at the default of four queues. Queues are pooled per priority, so a High launch stream never shares theirs. Only the stream a graph is launched from matters, so it covers target, draft and token graphs. The switch is per thread: other threads keep the default stream and are no longer ordered with the forward through it. Ignored (with a warning) under TBO, whose comm stream is High. Inert in a graph with `ATOM_GRAPH_SIDE_STREAMS=0` (no branches to bind). Refused with Mooncake staged state slots (DeepSeek-V4/V4.1 P/D): this port leaves out #2604's connector ordering changes. |
+ 
+ ### DSpark block sampling
+ 
+diff --git a/tests/test_envs.py b/tests/test_envs.py
+index 23deab8c7..3243b5865 100644
+--- a/tests/test_envs.py
++++ b/tests/test_envs.py
+@@ -51,6 +51,7 @@ _ATOM_ENV_VARS = [
+     "ATOM_ENABLE_RELAXED_MTP",
+     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
+     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
++    "ATOM_HIGH_PRIORITY_COMPUTE_STREAM",
+ ]
+ 
+ _PROFILER_DETAIL_VARS = [
+@@ -451,6 +452,13 @@ def test_mla_fp8_prefill_flag(monkeypatch):
+         assert getattr(_get_envs(), name) is expected
+ 
+ 
++def test_high_priority_compute_stream_flag(monkeypatch):
++    name = "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
++    assert getattr(_get_envs(), name) is False
++    monkeypatch.setenv(name, "1")
++    assert getattr(_get_envs(), name) is True
++
++
+ def test_offload_env_vars_are_documented():
+     """Every offload knob registered in envs.py appears in the central env
+     reference, so a new one cannot land undocumented."""
+diff --git a/tests/test_high_priority_compute_stream.py b/tests/test_high_priority_compute_stream.py
+new file mode 100644
+index 000000000..0a2243318
+--- /dev/null
++++ b/tests/test_high_priority_compute_stream.py
+@@ -0,0 +1,235 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++
++"""The branches behind `ATOM_HIGH_PRIORITY_COMPUTE_STREAM` (ROCm/ATOM#2604 port).
++
++The decision and the stream builders live in `compute_stream` and import
++directly; a fake `torch.cuda` is all they need to run without a device. The
++RapidServe pool builders are runner methods, and a CPU runner cannot import
++`ModelRunner` (aiter resolves the chip on the way in), so they are compiled out
++of the module source. The switch's place in `ModelRunner.__init__` is checked
++against the AST.
++"""
++
++import ast
++import logging
++import types
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from atom.model_engine import compute_stream as cs
++
++FLAG = "ATOM_HIGH_PRIORITY_COMPUTE_STREAM"
++ROOT = Path(__file__).resolve().parents[1]
++MODEL_RUNNER = ROOT / "atom/model_engine/model_runner.py"
++POOL_BUILDERS = ("create_prefill_stream_pool", "create_decode_stream_pool")
++
++
++def _config(**overrides):
++    return SimpleNamespace(
++        **{"enable_tbo": False, "enable_tbo_decode": False, **overrides}
++    )
++
++
++class _FakeStream:
++    """Stand-in for torch.cuda.Stream that records device and priority."""
++
++    def __init__(self, device=None, priority=0):
++        self.device = device
++        self.priority = priority
++
++    @staticmethod
++    def priority_range():
++        return 0, -1
++
++
++class _FakeEvent:
++    """The decode pool records two events; this keeps the tests off a device."""
++
++
++@pytest.fixture
++def cuda(monkeypatch):
++    """Put the builders on a fake device; return what they did, in order."""
++    calls = []
++    current = {"stream": _FakeStream()}
++
++    def set_stream(stream):
++        calls.append(("set_stream", stream))
++        current["stream"] = stream
++
++    monkeypatch.setattr(cs.torch.cuda, "Stream", _FakeStream)
++    monkeypatch.setattr(
++        cs.torch.cuda, "synchronize", lambda device=None: calls.append("synchronize")
++    )
++    monkeypatch.setattr(cs.torch.cuda, "set_stream", set_stream)
++    monkeypatch.setattr(
++        cs.torch.cuda, "current_stream", lambda device=None: current["stream"]
++    )
++    return calls
++
++
++def test_flag_defaults_off(monkeypatch):
++    monkeypatch.delenv(FLAG, raising=False)
++    assert cs.high_priority_compute_stream_enabled(_config()) is False
++
++
++def test_flag_on_without_tbo_applies(monkeypatch):
++    monkeypatch.setenv(FLAG, "1")
++    assert cs.high_priority_compute_stream_enabled(_config()) is True
++
++
++@pytest.mark.parametrize("knob", ["enable_tbo", "enable_tbo_decode"])
++def test_tbo_wins_over_the_flag(monkeypatch, caplog, knob):
++    monkeypatch.setenv(FLAG, "1")
++    with caplog.at_level("WARNING", logger="atom"):
++        assert cs.high_priority_compute_stream_enabled(_config(**{knob: True})) is False
++    assert FLAG in caplog.text
++
++
++def test_flag_on_switches_this_thread_after_a_drain(cuda, monkeypatch):
++    monkeypatch.setenv(FLAG, "1")
++
++    stream = cs.enter_compute_stream(_config(), "cuda:3")
++
++    _, high = _FakeStream.priority_range()
++    assert (stream.priority, stream.device) == (high, "cuda:3")
++    # A torch stream does not sync with the default stream, so the default
++    # stream has to drain before the switch.
++    assert cuda == ["synchronize", ("set_stream", stream)]
++
++
++def test_flag_off_builds_no_stream(cuda, monkeypatch):
++    monkeypatch.delenv(FLAG, raising=False)
++
++    assert cs.enter_compute_stream(_config(), "cuda:3") is None
++    assert cuda == []
++
++
++def _method_calls(cls_name: str, fn_name: str):
++    """`(line, callee name)` for every call in `cls_name.fn_name`."""
++    module = ast.parse(MODEL_RUNNER.read_text())
++    owner = next(
++        n for n in module.body if isinstance(n, ast.ClassDef) and n.name == cls_name
++    )
++    fn = next(
++        n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == fn_name
++    )
++    calls = []
++    for node in ast.walk(fn):
++        if isinstance(node, ast.Call):
++            f = node.func
++            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
++            if name:
++                calls.append((node.lineno, name))
++    return calls
++
++
++def test_the_switch_follows_every_weight_load_and_precedes_capture():
++    """The loader's threads copy on the default stream, which a non-blocking
++    stream is not ordered against: switching before the model or the drafter
++    is loaded leaves the init `zero_`s and `process_weights_after_loading`
++    racing the copies. Everything that warms up or captures graphs must come
++    after it, or the graphs' workspaces are keyed to the other stream."""
++    calls = _method_calls("ModelRunner", "__init__")
++    switch = [line for line, name in calls if name == "enter_compute_stream"]
++    assert len(switch) == 1, "one switch, or this test checks the wrong one"
++    loads = [
++        line
++        for line, name in calls
++        if name in ("get_model", "_build_and_load_drafter")
++        or "load_model" in name.lower()
++    ]
++    assert loads, "no model load found in __init__; have they been renamed?"
++    assert switch[0] > max(loads)
++    later = [
++        line
++        for line, name in calls
++        if "capture" in name.lower() or name.startswith("warmup")
++    ]
++    assert all(line > switch[0] for line in later), (switch, later)
++
++
++def _pool_builders():
++    module = ast.parse(MODEL_RUNNER.read_text())
++    owner = next(
++        n
++        for n in module.body
++        if isinstance(n, ast.ClassDef) and n.name == "RapidServeModelRunner"
++    )
++    methods = [
++        next(
++            n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == name
++        )
++        for name in POOL_BUILDERS
++    ]
++    namespace = {
++        "torch": SimpleNamespace(
++            cuda=SimpleNamespace(Stream=_FakeStream, Event=_FakeEvent)
++        ),
++        "logger": logging.getLogger(__name__),
++        "pool_fallback_stream": cs.pool_fallback_stream,
++    }
++    exec(  # noqa: S102 - runs the production pool builders extracted above
++        compile(ast.Module(body=methods, type_ignores=[]), str(MODEL_RUNNER), "exec"),
++        namespace,
++    )
++    return namespace
++
++
++@pytest.mark.parametrize("flag", ["0", "1"])
++def test_rapidserve_pools_follow_the_runner_priority(cuda, monkeypatch, flag):
++    """Neither side of a disaggregated rank outranks the other, and the flag
++    reaches both pools' forwards."""
++    monkeypatch.setenv(FLAG, flag)
++    runner = SimpleNamespace(
++        device="cuda:3", config=_config(), _CU_POOL_FRACTIONS=[0.5]
++    )
++    for name, built in _pool_builders().items():
++        if isinstance(built, types.FunctionType):
++            setattr(runner, name, types.MethodType(built, runner))
++    cs.enter_compute_stream(runner.config, runner.device)
++
++    runner.create_prefill_stream_pool()
++    runner.create_decode_stream_pool()
++
++    prefill = runner._prefill_streams[None]
++    decode = runner._decode_streams[None]
++    expected = _FakeStream.priority_range()[1] if flag == "1" else 0
++    assert (prefill.priority, decode.priority) == (expected, expected)
++    assert (prefill.device, decode.device) == ("cuda:3", "cuda:3")
++
++
++# The side streams the Kimi-K3.1 decode records its branches on, and the
++# DSpark drafter's: the MoE's shared experts (both MoE chains), the DSA
++# indexer exchange and the draft model all use the model's `alt_stream`.
++_K3_STREAM_SOURCES = (
++    "atom/models/kimi_k3/model.py",
++    "atom/models/kimi_k3/akr_moe.py",
++    "atom/model_ops/indexer/indexer_forward.py",
++    "atom/spec_decode/dspark_proposer.py",
++    "atom/utils/forward_context.py",
++    "atom/utils/region_graph.py",
++)
++
++
++@pytest.mark.parametrize("path", _K3_STREAM_SOURCES)
++def test_kimi_k3_side_streams_stay_at_normal_priority(path):
++    """A captured branch replays on HIP's own Normal parallel streams, which
++    the flag keeps off the launch queue whatever stream it was recorded on. An
++    eager fork runs on the side stream itself: at Normal priority it is in a
++    different queue pool from the High launch stream, so it cannot land on its
++    queue either. A side stream created at High priority would share the
++    launch stream's pool and bring the collision back in eager steps."""
++    tree = ast.parse((ROOT / path).read_text())
++    for node in ast.walk(tree):
++        if (
++            isinstance(node, ast.Call)
++            and isinstance(node.func, ast.Attribute)
++            and node.func.attr == "Stream"
++        ):
++            assert not any(kw.arg == "priority" for kw in node.keywords), (
++                f"{path}:{node.lineno} creates a side stream with a priority"
++            )
+-- 
+2.43.0
+

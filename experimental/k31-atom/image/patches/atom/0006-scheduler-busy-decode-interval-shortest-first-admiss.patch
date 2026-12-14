@@ -1,0 +1,829 @@
+From e7ef19efd86bb1d7e27d806a980685ea984fa547 Mon Sep 17 00:00:00 2001
+From: whx-sjtu <56632993+whx-sjtu@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:03:39 +0000
+Subject: [PATCH 06/42] scheduler: busy decode interval, shortest-first
+ admission, partial-prefill reserve (all off by default)
+
+Three generic scheduling switches for loads where long prefills queue
+requests behind them (agentic serving). Each is off unless its env var is
+set; with all unset the scheduler and the delayer behave as before.
+
+- ATOM_PREFILL_DECODE_INTERVAL_BUSY: with ATOM_PREFILL_DECODE_INTERVAL set on
+  DP=1, the delayer arms this shorter interval (capped at the interval; 0 = off)
+  after a prefill-only forward while at least two requests wait. The scheduler
+  passes len(waiting) as `queued_requests`; under DP it is ignored (the queue
+  is per rank, the countdown must be lockstep).
+- ATOM_SCHED_SHORTEST_FIRST_AGE_S: each pass orders the first 64 entries of
+  `waiting` in four groups, each keeping its queue order: requests that own
+  blocks, requests past the age cap or without an arrival stamp (so none
+  starves), the rest by the prefill tokens they would compute (memoised HBM
+  prefix probe), then requests parked for a remote/tier load. Runs before
+  the remote-KV pass. Admission rules are unchanged.
+- ATOM_SCHED_PARTIAL_RESERVE_TOKENS: while a chunked prefill is in progress,
+  the partials' chunks are sized on the prefill budget minus the whole
+  prefill of the waiting heads that fit in the reserve (in order; heads
+  Phase 2 walks past this step are skipped, up to its bypass limit; a head
+  that would not finish in it ends the count, so the reserve never starts
+  another partial), so Phase 2 admits those short requests beside it. Not taken when no slot is free, the
+  head cannot be allocated or waits for an in-flight prefix, or the partials
+  would keep less than one aligned chunk.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ce7170c0f506adf568b3110d1965a7e606b5c49a)
+Upstream: ROCm/ATOM#4335 (open at 12-10, head ce7170c0f), picked verbatim for the TP8/DCP8 R2 prefill tree
+(cherry picked from commit d0b4c695ec612f13f2b4162ad5375024b6f780b1)
+---
+ atom/model_engine/engine_core.py      |   1 +
+ atom/model_engine/prefill_delayer.py  |  34 ++-
+ atom/model_engine/scheduler.py        | 129 +++++++++-
+ atom/utils/envs.py                    |  20 ++
+ docs/environment_variables.md         |   3 +
+ tests/test_prefill_delayer.py         |  65 ++++-
+ tests/test_scheduler_waiting_order.py | 336 ++++++++++++++++++++++++++
+ 7 files changed, 582 insertions(+), 6 deletions(-)
+ create mode 100644 tests/test_scheduler_waiting_order.py
+
+diff --git a/atom/model_engine/engine_core.py b/atom/model_engine/engine_core.py
+index 16c6c3833..50bc0eec7 100644
+--- a/atom/model_engine/engine_core.py
++++ b/atom/model_engine/engine_core.py
+@@ -386,6 +386,7 @@ class EngineCore:
+                 token_usage_low_watermark=envs.ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK,
+                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
+                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
++                prefill_decode_interval_busy=envs.ATOM_PREFILL_DECODE_INTERVAL_BUSY,
+                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
+                 exchange_prefill_costs=self.scheduler.cost_balance,
+                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
+diff --git a/atom/model_engine/prefill_delayer.py b/atom/model_engine/prefill_delayer.py
+index 271d54924..3376930f7 100644
+--- a/atom/model_engine/prefill_delayer.py
++++ b/atom/model_engine/prefill_delayer.py
+@@ -73,6 +73,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
+                     because the batch budget cannot take the next request
+ 
+   if any_prefill_only_ran:                         arm decode interval
++                                                  (the busy one, local only,
++                                                  while >= 2 requests wait)
+   # -- initial ramp (armed only), ahead of every admit policy (see below) --
+   if G_running_dec == 0:                          re-arm the initial ramp
+   elif n_full < dp_size or any_kv_high:           end the initial ramp
+@@ -165,6 +167,8 @@ _STEP_EMA_WEIGHT = 0.2
+ # The reduce buffer: these fixed slots, each rank's prefill cost, then the cost
+ # gate's `_Gate` (`PrefillDelayer.__init__`).
+ _FIXED_SLOTS = 15
++# Waiting requests on the arming tick that pick the busy decode interval.
++_BUSY_QUEUE = 2
+ 
+ 
+ class _Gate(NamedTuple):
+@@ -513,6 +517,7 @@ class PrefillDelayer:
+         "_prev_prefillable",
+         "_prev_queued_prefill",
+         "_prev_running_dec",
++        "_queued_requests",
+         # buffer / episode state
+         "_ramp_done",
+         "_rank",
+@@ -544,6 +549,7 @@ class PrefillDelayer:
+         "max_queue_ms",
+         "partial_max_ticks",
+         "prefill_decode_interval",
++        "prefill_decode_interval_busy",
+         "prefill_ramp",
+         "rank_prefill_costs",
+         "stall_ticks",
+@@ -565,6 +571,7 @@ class PrefillDelayer:
+         token_usage_low_watermark: float | None = None,
+         max_queue_ms: float | None = None,
+         prefill_decode_interval: int = 0,
++        prefill_decode_interval_busy: int = 0,
+         prefill_ramp: bool = False,
+         exchange_prefill_costs: bool = False,
+         cost_gate: bool = False,
+@@ -627,6 +634,18 @@ class PrefillDelayer:
+             )
+             prefill_decode_interval = 0
+         self.prefill_decode_interval = prefill_decode_interval
++        # The interval armed instead while at least `_BUSY_QUEUE` requests wait
++        # on the arming tick (None: one interval). Local only: the queue length
++        # is this rank's, and DP ranks must arm the same countdown.
++        self.prefill_decode_interval_busy = (
++            min(prefill_decode_interval, prefill_decode_interval_busy)
++            if prefill_decode_interval_busy > 0
++            and prefill_decode_interval
++            and dp_size == 1
++            and cpu_group is None
++            else None
++        )
++        self._queued_requests = 0
+         # Initial ramp: while admission's own probe on every rank counts a fresh
+         # request into a free seq slot and fills target_fill of a prefill chunk
+         # (or the batch budget cannot take the next request; partials alone never
+@@ -782,6 +801,7 @@ class PrefillDelayer:
+             f"token_usage_low_watermark={token_usage_low_watermark} "
+             f"max_queue_ms={max_queue_ms} "
+             f"prefill_decode_interval={prefill_decode_interval} "
++            f"prefill_decode_interval_busy={self.prefill_decode_interval_busy} "
+             f"cost_gate={self._cost_gate} "
+             f"admit_policy={admit_policy!r}"
+         )
+@@ -870,6 +890,7 @@ class PrefillDelayer:
+         probe: Callable[[], PrefillProbe] | None = None,
+         read_kv_usage: Callable[[], float] | None = None,
+         partial_requests: int | None = None,
++        queued_requests: int = 0,
+         *,
+         prefill_budget: int,
+         queued_prefill_tokens: int | None = None,
+@@ -934,6 +955,8 @@ class PrefillDelayer:
+                 mid-chunked-prefill seqs counted in `waiting_requests`; the
+                 backlog flag counts only the fresh requests beyond them.
+                 None falls back to 1 if `has_partial` else 0.
++            queued_requests: requests in this rank's `waiting`; picks the busy
++                interval (`prefill_decode_interval_busy`). Local, not reduced.
+             prefill_budget: the prefill tokens one step can admit on this rank
+                 after reserving decode work. Mixed scheduling leaves a 1/8 token
+                 floor when decode pages fit, or zero under page pressure.
+@@ -988,6 +1011,7 @@ class PrefillDelayer:
+         self._reduce_np[10] = 1 if unreachable else 0
+         self._reduce_np[11] = 1 if self._prefill_only_since_last_decision else 0
+         self._reduce_np[12] = int(prefill_budget) if prefillable else 0
++        self._queued_requests = int(queued_requests)
+         if self.prefill_ramp:
+             full = self._ramp_full_chunk(
+                 prefillable, running_decode_batch, free_slots, probe, prefill_budget
+@@ -1127,7 +1151,15 @@ class PrefillDelayer:
+         # Nor does a mixed step: it decoded beside its prefill. The cost gate
+         # above still times it as the prefill step it is.
+         if prefill_only_n > 0:
+-            self._decode_interval_remaining = self.prefill_decode_interval
++            busy = (
++                self.prefill_decode_interval_busy is not None
++                and self._queued_requests >= _BUSY_QUEUE
++            )
++            self._decode_interval_remaining = (
++                self.prefill_decode_interval_busy
++                if busy
++                else self.prefill_decode_interval
++            )
+ 
+         # First call fires unconditionally (one-time warmup seed).
+         if self._first:
+diff --git a/atom/model_engine/scheduler.py b/atom/model_engine/scheduler.py
+index 2566858e2..4bdb58d07 100644
+--- a/atom/model_engine/scheduler.py
++++ b/atom/model_engine/scheduler.py
+@@ -1354,6 +1354,11 @@ class Scheduler:
+         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
+         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
+         self.dp_reuse_reports: list[tuple] = []
++        # Prefill budget a running chunked prefill leaves to waiting requests
++        # (`_partial_reserve_tokens`); 0 = off.
++        self._partial_reserve = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
++        # Shortest-first admission (`_order_waiting_shortest_first`); 0 = FIFO.
++        self._shortest_first_age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
+ 
+     def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
+         """Whether a decode-only rank yields to a group prefill this tick.
+@@ -1850,6 +1855,119 @@ class Scheduler:
+                 tokens += k
+         return cost
+ 
++    def _partial_reserve_tokens(self, budget: int) -> int:
++        """Tokens of this step's prefill `budget` running chunked prefills leave
++        to waiting requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS), so a long
++        prefill does not hold short requests behind it until its last chunk:
++        the whole prefill of the waiting heads, in order, while it fits the
++        reserve -- a head that would not finish in it ends the count, as it
++        would only become one more partial. Heads Phase 2 walks past this
++        step (a tier load coming, a pending lookup or shared prefix, up to its
++        bypass limit) are not counted; the count stops where admission's
++        probe stops (an allocation refusal, the remote-KV slots, an in-flight
++        prefix wait). 0 when off, when no slot is free, or when the partials
++        would be left less than one aligned chunk unit. Probes without
++        recording."""
++        cap = self._partial_reserve
++        slots = self.max_num_seqs - len(self.running)
++        if cap <= 0 or slots <= 0 or not self.waiting:
++            return 0
++        need = 0
++        bm = self.block_manager
++        bypass = self._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
++        for seq in self._waiting_prefills():
++            if slots <= 0:
++                break
++            tier_waiter = self._tier_waiter_resume(seq)
++            if tier_waiter is not None:
++                resume, start = tier_waiter
++            else:
++                if bm.shared_prefix_pending(seq) or self._head_waits_on_tier_lookup(
++                    seq
++                ):
++                    bypass -= 1
++                    if bypass < 0:
++                        break
++                    continue
++                cached_blocks = bm.can_allocate_memoized(seq)
++                if cached_blocks < 0 or slots <= self._num_parked_remote_kv:
++                    break
++                resume = cached_blocks * bm.hash_block_size
++                if seq.offload_joint.kv_prefix_tokens > resume:
++                    continue  # Phase 2 loads it from the tier first
++                if self._local_prefill_coalescing and self._waits_for_inflight_prefix(
++                    seq, resume
++                ):
++                    break
++                start = bm.replay_start(seq, resume, hit=True)
++            # The whole prefill, not one long-prefill-capped chunk.
++            tokens = max(0, seq.num_tokens - start)
++            if need + tokens > cap:
++                break
++            need += tokens
++            slots -= 1
++        reserve = need
++        # A partial's chunk is floored onto the grid: less room starves it.
++        if budget - reserve < self._chunk_alignment():
++            return 0
++        return reserve
++
++    # How far into `waiting` shortest-first ordering looks; the rest keeps its order.
++    _SHORTEST_FIRST_DEPTH = 64
++
++    def _order_waiting_shortest_first(self) -> None:
++        """Reorder the head of `waiting` shortest prefill first
++        (ATOM_SCHED_SHORTEST_FIRST_AGE_S).
++
++        Four groups, in this order, each keeping its queue order: requests
++        that own blocks (a tier resume: moving them back would hold their
++        blocks longer), requests that have waited at least the age cap or
++        carry no arrival stamp (so no request starves), the rest by the
++        prefill tokens they would compute -- the prompt past the memoised HBM
++        prefix probe, or the whole prompt when the probe refuses --, then
++        requests parked for a remote/tier load, behind as Phase 2 left them.
++        Only the first `_SHORTEST_FIRST_DEPTH` entries are ordered. Admission
++        rules are unchanged.
++        """
++        age = self._shortest_first_age_s
++        if age <= 0 or len(self.waiting) < 2:
++            return
++        depth = min(len(self.waiting), self._SHORTEST_FIRST_DEPTH)
++        head = list(itertools.islice(self.waiting, depth))
++        now = time.time()
++        owned, aged, rest, loading = [], [], [], []
++        for seq in head:
++            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
++                loading.append(seq)
++            elif seq.block_table:
++                owned.append(seq)
++            elif seq.arrive_time <= 0 or now - seq.arrive_time >= age:
++                aged.append(seq)
++            else:
++                rest.append(seq)
++
++        def new_tokens(seq: Sequence) -> int:
++            if seq.status == SequenceStatus.ABORTED:
++                return 0
++            cached_blocks = self.block_manager.can_allocate_memoized(seq)
++            if cached_blocks < 0:
++                return seq.num_tokens
++            return max(
++                0, seq.num_tokens - cached_blocks * self.block_manager.hash_block_size
++            )
++
++        ordered = (
++            owned
++            + aged
++            + (sorted(rest, key=new_tokens) if len(rest) > 1 else rest)
++            + loading
++        )
++        if ordered == head:
++            return
++        for _ in range(depth):
++            self.waiting.popleft()
++        self.waiting.extendleft(reversed(ordered))
++
+     def _balance_prefill_step(self, own: float) -> None:
+         """Set this prefill step's cost target from every DP rank's chunk cost.
+ 
+@@ -2886,6 +3004,8 @@ class Scheduler:
+         )
+         if self.enable_mixed_prefill_decode:
+             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
++        # Before the remote-KV pass, so a settled resume still moves ahead.
++        self._order_waiting_shortest_first()
+         self._prioritize_ready_remote_kv_requests()
+         self._park_ready_offload_partial_prefills()
+         # Reclaim aborted heads even when decode protection vetoes Phase 2.
+@@ -3001,6 +3121,8 @@ class Scheduler:
+                 # the partials in waiting_requests: the backlog flag counts
+                 # only the fresh requests beyond them
+                 partial_requests=self._partial_prefill_count,
++                # the busy decode interval's queue (partials not counted)
++                queued_requests=len(self.waiting),
+                 # read by the delayer's initial ramp only
+                 free_slots=free_slots,
+                 probe=functools.partial(self._prefill_probe, limits, found),
+@@ -3034,6 +3156,11 @@ class Scheduler:
+         # when no seq is mid-prefill — the common steady-state decode case —
+         # using the counter maintained by postprocess / preempt / finished-removal.
+         if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
++            # Partials leave the reserve of the budget to Phase 2's waiting
++            # requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS).
++            partial_budget = prefill_budget - self._partial_reserve_tokens(
++                prefill_budget
++            )
+             for seq in self.running:
+                 if num_seqs_prefill >= self.max_num_seqs:
+                     break
+@@ -3049,7 +3176,7 @@ class Scheduler:
+                     resume,
+                     num_batched_tokens,
+                     cap_from=max(resume, seq.replay_until),
+-                    budget=prefill_budget,
++                    budget=partial_budget,
+                 )
+                 if chunk:
+                     self._resume_prefill(seq, start, hit=False)
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index de7de5f70..2395551d1 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1624,6 +1624,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
+         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
+     ),
++    # With an interval set and DP=1: the shorter interval armed instead after a
++    # prefill while at least two requests wait (capped at the interval), so a
++    # queue drains sooner. 0 (default) keeps one interval.
++    "ATOM_PREFILL_DECODE_INTERVAL_BUSY": lambda: int(
++        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_BUSY", "0") or "0"
++    ),
++    # Shortest-first admission: order the head of `waiting` by the prefill
++    # tokens each request would compute; requests that own blocks and requests
++    # waiting at least this many seconds keep their order ahead of the rest.
++    # 0 (default) keeps FIFO.
++    "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
++        0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
++    ),
++    # While a chunked prefill is in progress, leave up to this many tokens of
++    # the step's prefill budget to waiting requests whose whole prefill fits
++    # in it, so short requests are admitted beside the long prefill instead of
++    # queueing until its last chunk. 0 (default) disables.
++    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
++        0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
++    ),
+     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
+     # adaptive admit policy (off by default, "1" enables): while admission's
+     # own probe on every DP rank counts a fresh request into a free seq slot and
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 07f54ed32..64bf637b6 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -123,6 +123,9 @@ make duplicate prefill useful. Pure-attention models do not use checkpoint waits
+ | **ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK** | float\|"" | "" (None) | If set, a prefillable rank below this KV usage force-releases (GPU starving). |
+ | **ATOM_PREFILL_DELAYER_MAX_QUEUE_MS** | float\|"" | "" (None) | After decode protection, release coalescing when the oldest schedulable waiting prefill reaches this age since arrival. Empty disables the age guard. Checkpoint dependency waits use `TTFT_MAX_TICKS`. This is not a hard TTFT limit. |
+ | **ATOM_PREFILL_DECODE_INTERVAL** | int | 0 | Protect this many scheduler passes after an executed prefill-only forward; a mixed forward also advances decode and does not re-arm the interval. Ignored with `--prefill-admit-policy adaptive`. On DP=1, PP=1, a positive value also enables local coalescing when the master switch is on; `0` leaves TP scheduling unchanged. On DP>1, `0` disables only the interval. With a positive value and `ATOM_PREFILL_INITIAL_RAMP=1`, the initial ramp releases prefill ahead of this interval while it is active. |
++| **ATOM_PREFILL_DECODE_INTERVAL_BUSY** | int | 0 | With `ATOM_PREFILL_DECODE_INTERVAL` set on DP=1: the interval armed instead after a prefill-only forward while at least two requests wait (capped at the interval), so a queue drains in fewer decode passes. Ignored under DP (the queue is per rank, the countdown must be lockstep). `0` keeps one interval. |
++| **ATOM_SCHED_SHORTEST_FIRST_AGE_S** | float | 0 | Shortest-first admission: each scheduler pass orders the first 64 entries of `waiting` by the prefill tokens each request would compute (prompt past the memoised HBM prefix probe). Requests that own blocks (tier resumes) and requests waiting at least this many seconds keep their queue order ahead of the rest, so none starves; requests parked for a remote/tier load stay behind. Admission rules are unchanged. `0` keeps FIFO. |
++| **ATOM_SCHED_PARTIAL_RESERVE_TOKENS** | int | 0 | While a chunked prefill is in progress, running chunked prefills leave up to this many tokens of the step's prefill budget to the waiting heads whose whole prefill fits in it (in queue order, skipping heads admission parks this step), so short requests are admitted beside the long prefill instead of queueing until its last chunk; a longer head gets none, as it would only start another partial. Not taken when no seq slot is free, when the head cannot be allocated or waits for an in-flight prefix, or when the partials would keep less than one aligned chunk. `0` disables. |
+ | **ATOM_PREFILL_INITIAL_RAMP** | bool | false | Initial ramp, armed only with a positive `ATOM_PREFILL_DECODE_INTERVAL` or `--prefill-admit-policy adaptive` (the two rules that hold prefill back); with interval `0` and the `interval` policy it does nothing. From startup (or once the whole DP group has no decode), while admission's own probe on every DP rank counts at least one fresh request into a free seq slot and, with its resumable partials, fills `target_fill` of a prefill chunk (`target_fill` of this step's prefill budget, after each prompt's prefix-cache hit) or stops because the batch budget cannot take its next request, and KV usage is below the high watermark, prefill is released on every scheduler pass, ahead of the interval and the adaptive rule: the same as an interval of 0 until the seq slots or the KV fill. One rank that cannot, e.g. a drained rank, a saturated one with no free seq slot, or one whose only work is a long prompt's partial, ends the ramp for the whole group (the admit policy then decides as usual); it re-arms once the group has no decode. With `--enable-mixed-prefill-decode` a ramp release whose forward also decodes arms no interval (no mixed forward does), so the ramp keeps releasing each pass until it ends; this is intended. Off by default. Set `1` for high-concurrency loads that start, or restart after a drain, with more requests than free seq slots: on DeepSeek-R1 MLPerf offline (DP4 + EP, interval 32) the slots fill in about 1 minute instead of 7.5; the nightly DeepSeek-V4.1-Flash DTP2/DEP2 agentic configs (c=128) set it and match ramp off. Leave it off for low-concurrency, latency-tuned intervals: with long prompts it releases each arrival ahead of the interval. |
+ | **ATOM_PREFILL_DELAYER_DEBUG** | bool | false | Per-tick FIRE/HOLD debug logging. |
+ | **ATOM_PREFILL_DELAYER_LOG_EVERY** | int | 1000 | Emit aggregate stats (per-exit fire counts + hold rate) every N decisions (0 disables). |
+diff --git a/tests/test_prefill_delayer.py b/tests/test_prefill_delayer.py
+index 529173167..79c552fc7 100644
+--- a/tests/test_prefill_delayer.py
++++ b/tests/test_prefill_delayer.py
+@@ -969,6 +969,51 @@ class TestPrefillDecodeInterval:
+         assert d._stat_hold_decode_interval == 0
+ 
+ 
++def _held_passes(d, queued):
++    """Decode passes the interval holds after a prefill-only forward, with
++    `queued` requests waiting on the arming tick."""
++    d.notify_prefill_executed()
++    n = 0
++    while not call(d, pending_tokens=MAX_BATCHED, queued_requests=queued):
++        n += 1
++        assert n < 100
++    return n
++
++
++class TestBusyDecodeInterval:
++    def test_default_keeps_one_interval(self):
++        d = make_delayer(prefill_decode_interval=12, stall_ticks=1, target_fill=0.05)
++        skip_first(d)
++        assert d.prefill_decode_interval_busy is None
++        assert _held_passes(d, queued=5) == 12
++
++    def test_busy_interval_while_two_requests_wait(self):
++        d = make_delayer(
++            prefill_decode_interval=12,
++            prefill_decode_interval_busy=10,
++            stall_ticks=1,
++            target_fill=0.05,
++        )
++        skip_first(d)
++        assert _held_passes(d, queued=1) == 12
++        assert _held_passes(d, queued=2) == 10
++        assert _held_passes(d, queued=0) == 12
++
++    def test_capped_off_at_zero_and_local_only(self):
++        def busy(**kw):
++            return make_delayer(**kw).prefill_decode_interval_busy
++
++        assert busy(prefill_decode_interval=12, prefill_decode_interval_busy=0) is None
++        assert busy(prefill_decode_interval=12, prefill_decode_interval_busy=20) == 12
++        # Nothing to shorten without an interval, and DP ranks must arm the
++        # same countdown while their queues differ.
++        assert busy(prefill_decode_interval=0, prefill_decode_interval_busy=10) is None
++        assert (
++            busy(dp_size=2, prefill_decode_interval=12, prefill_decode_interval_busy=10)
++            is None
++        )
++
++
+ class TestStatsDistinct:
+     def test_fill_and_stall_counted_separately(self):
+         d = make_delayer(stall_ticks=2, ttft_max_ticks=1000)
+@@ -1052,11 +1097,11 @@ def test_the_active_ramp_reads_kv_inside_the_protection_window(active):
+     assert not d.ramp_active
+ 
+ 
+-@pytest.mark.parametrize("raw, armed", [("1", True), ("0", False)])
+-def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed):
++def _delayer_from_env(monkeypatch, **env):
+     monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+     monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "4")
+-    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", raw)
++    for k, v in env.items():
++        monkeypatch.setenv(k, v)
+     delayers = []
+     engine = SimpleNamespace(
+         scheduler=SimpleNamespace(
+@@ -1070,7 +1115,19 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
+         prefill_admit_policy="interval",
+     )
+     EngineCore._init_prefill_delayer(engine, config)
+-    assert delayers[0].prefill_ramp is armed
++    return delayers[0]
++
++
++@pytest.mark.parametrize("raw, armed", [("1", True), ("0", False)])
++def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed):
++    d = _delayer_from_env(monkeypatch, ATOM_PREFILL_INITIAL_RAMP=raw)
++    assert d.prefill_ramp is armed
++
++
++@pytest.mark.parametrize("raw, busy", [("3", 3), ("0", None), ("", None)])
++def test_engine_core_passes_the_busy_interval_env(monkeypatch, raw, busy):
++    d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_BUSY=raw)
++    assert d.prefill_decode_interval_busy == busy
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_scheduler_waiting_order.py b/tests/test_scheduler_waiting_order.py
+new file mode 100644
+index 000000000..0acd6af79
+--- /dev/null
++++ b/tests/test_scheduler_waiting_order.py
+@@ -0,0 +1,336 @@
++"""Waiting requests behind long prefills: shortest-first admission and the
++partial-prefill reserve (both off by default).
++
++ATOM_SCHED_SHORTEST_FIRST_AGE_S: the head of `waiting` is ordered by the
++prefill tokens each request would compute; requests that own blocks and
++requests older than the age cap keep arrival order ahead of the rest.
++
++ATOM_SCHED_PARTIAL_RESERVE_TOKENS: Phase 1 sizes a running chunked prefill's
++chunk on the budget minus a reserve, so Phase 2 admits waiting requests beside
++the long prefill instead of queueing them until its last chunk. The reserve is
++what the waiting heads would compute, capped.
++"""
++
++import time
++from unittest import mock
++
++from conftest import MockConfig
++
++from atom.model_engine.prefill_delayer import PrefillDecision
++from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
++
++
++def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096):
++    with mock.patch.multiple(
++        "atom.model_engine.scheduler.envs",
++        ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
++        ATOM_SCHED_PARTIAL_RESERVE_TOKENS=reserve,
++    ):
++        return Scheduler(
++            MockConfig(
++                max_num_batched_tokens=budget,
++                num_kvcache_blocks=blocks,
++                kv_cache_block_size=4,
++                max_model_len=max_len,
++                enable_chunked_prefill=True,
++            )
++        )
++
++
++def _three(seq_factory):
++    long_seq = seq_factory(list(range(600)))
++    mid = seq_factory(list(range(1000, 1200)))
++    short = seq_factory(list(range(2000, 2040)))
++    now = time.time()
++    for s in (long_seq, mid, short):
++        s.arrive_time = now  # LLMEngine stamps it at submit
++    return long_seq, mid, short
++
++
++def _add(sched, seqs):
++    for s in seqs:
++        sched.add(s)
++
++
++class TestShortestFirst:
++    def test_off_keeps_fifo(self, seq_factory):
++        sched = _sched(4096)
++        seqs = _three(seq_factory)
++        _add(sched, seqs)
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == list(seqs)
++
++    def test_on_orders_by_new_tokens(self, seq_factory):
++        sched = _sched(4096, age_s=60.0)
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [short, mid, long_seq]
++
++    def test_aged_requests_keep_their_place_first(self, seq_factory):
++        sched = _sched(4096, age_s=5.0)
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        long_seq.arrive_time -= 10.0  # waited past the cap
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [long_seq, short, mid]
++
++    def test_an_aged_request_moves_ahead_of_a_single_young_one(self, seq_factory):
++        sched = _sched(4096, age_s=5.0)
++        long_seq, _, short = _three(seq_factory)
++        _add(sched, (short, long_seq))  # a previous tick put the short one first
++        long_seq.arrive_time -= 10.0
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [long_seq, short]
++
++    def test_unstamped_requests_are_never_passed(self, seq_factory):
++        sched = _sched(4096, age_s=5.0)
++        long_seq, mid, short = _three(seq_factory)
++        long_seq.arrive_time = 0.0
++        _add(sched, (long_seq, mid, short))
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [long_seq, short, mid]
++
++    def test_requests_owning_blocks_stay_first(self, seq_factory):
++        sched = _sched(4096, age_s=60.0)
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        long_seq.block_table = [0]  # e.g. a tier resume
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [long_seq, short, mid]
++
++    def test_requests_parked_for_a_load_stay_behind(self, seq_factory):
++        from atom.model_engine.sequence import SequenceStatus
++
++        sched = _sched(4096, age_s=60.0)
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        long_seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [short, mid, long_seq]
++
++    def test_aborted_requests_sort_first_to_be_reclaimed(self, seq_factory):
++        from atom.model_engine.sequence import SequenceStatus
++
++        sched = _sched(4096, age_s=60.0)
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        long_seq.status = SequenceStatus.ABORTED
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [long_seq, short, mid]
++
++    def test_cached_prefix_counts_as_short(self, seq_factory):
++        sched = _sched(4096, age_s=60.0)
++        sched.block_manager.can_allocate_memoized = lambda seq: (
++            150 if len(seq.token_ids) == 600 else 0
++        )
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        sched._order_waiting_shortest_first()
++        # 600 tokens with 150 cached 4-token blocks compute 0.
++        assert list(sched.waiting) == [long_seq, short, mid]
++
++    def test_only_the_head_is_ordered(self, seq_factory):
++        sched = _sched(4096, age_s=60.0)
++        sched._SHORTEST_FIRST_DEPTH = 2
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        sched._order_waiting_shortest_first()
++        assert list(sched.waiting) == [mid, long_seq, short]
++
++    def test_admission_takes_the_short_one_when_budget_is_tight(self, seq_factory):
++        sched = _sched(256, age_s=60.0)
++        long_seq, mid, short = _three(seq_factory)
++        _add(sched, (long_seq, mid, short))
++        batch, _ = sched.schedule()
++        # 40 + 200 fit whole; FIFO would give the whole budget to the long
++        # prompt's first chunk.
++        assert list(batch.req_ids)[:2] == [short.id, mid.id]
++        assert list(batch.num_scheduled_tokens)[:2] == [40, 200]
++
++
++BUDGET = 256  # partial chunks are floored onto a 64-token grid
++
++
++def _empty_output():
++    return ScheduledBatchOutput(
++        req_ids=[],
++        token_ids=[],
++        num_rejected=None,
++        num_bonus=None,
++        draft_token_ids=None,
++    )
++
++
++def _long_then_short(sched, seq_factory, short_len=64):
++    """A 900-token prompt takes the first step alone; a short one arrives."""
++    long_seq = seq_factory(list(range(900)))
++    sched.add(long_seq)
++    batch1, _ = sched.schedule()
++    assert list(batch1.num_scheduled_tokens) == [BUDGET]
++    sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
++    assert long_seq.is_partial_prefill
++    short = seq_factory(list(range(5000, 5000 + short_len)))
++    sched.add(short)
++    batch2, _ = sched.schedule()
++    return long_seq, short, batch2
++
++
++def _reserve_sched(reserve):
++    return _sched(BUDGET, reserve=reserve, blocks=800, max_len=2048)
++
++
++class TestPartialReserve:
++    def test_off_short_request_waits_for_the_long_prefill(self, seq_factory):
++        sched = _reserve_sched(0)
++        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
++        assert list(batch2.req_ids) == [long_seq.id]
++        assert list(batch2.num_scheduled_tokens) == [BUDGET]
++        assert short in sched.waiting
++
++    def test_on_short_request_rides_beside_the_long_prefill(self, seq_factory):
++        sched = _reserve_sched(128)
++        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
++        # The head needs 64: the partial leaves them, the short prompt is
++        # admitted whole in the same step.
++        assert list(batch2.req_ids) == [long_seq.id, short.id]
++        assert list(batch2.num_scheduled_tokens) == [192, 64]
++        assert short not in sched.waiting
++
++    def test_a_head_that_would_not_finish_in_the_reserve_gets_none(self, seq_factory):
++        sched = _reserve_sched(128)
++        long_seq, short, batch2 = _long_then_short(sched, seq_factory, short_len=150)
++        # 150 new tokens do not fit the 128 reserve: admitting it would only
++        # start another partial, so the running prefill keeps the budget.
++        assert list(batch2.req_ids) == [long_seq.id]
++        assert list(batch2.num_scheduled_tokens) == [BUDGET]
++        assert short in sched.waiting
++
++    def test_no_reserve_without_waiting_requests(self, seq_factory):
++        sched = _reserve_sched(128)
++        long_seq = seq_factory(list(range(900)))
++        sched.add(long_seq)
++        batch1, _ = sched.schedule()
++        sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
++        batch2, _ = sched.schedule()
++        assert list(batch2.num_scheduled_tokens) == [BUDGET]
++
++    def test_no_reserve_when_no_slot_is_free(self, seq_factory):
++        sched = _reserve_sched(128)
++        sched.max_num_seqs = 1
++        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
++        assert list(batch2.req_ids) == [long_seq.id]
++        assert list(batch2.num_scheduled_tokens) == [BUDGET]
++        assert short in sched.waiting
++
++    def test_no_reserve_when_the_head_cannot_be_allocated(self, seq_factory):
++        sched = _reserve_sched(128)
++        sched.block_manager.can_allocate_memoized = lambda seq: -1
++        *_, batch2 = _long_then_short(sched, seq_factory)
++        assert list(batch2.num_scheduled_tokens) == [BUDGET]
++
++    def test_partials_keep_one_aligned_unit(self, seq_factory):
++        sched = _reserve_sched(BUDGET)
++        long_seq, short, batch2 = _long_then_short(sched, seq_factory, short_len=250)
++        # A reserve that would leave the partial less than one 64-token unit
++        # is not taken: the long prefill must not starve.
++        assert list(batch2.req_ids) == [long_seq.id]
++        assert list(batch2.num_scheduled_tokens) == [BUDGET]
++        assert short in sched.waiting
++
++
++def _partial_running(sched, seq_factory, *lens):
++    """A 900-token prefill mid-way, then waiting prompts of `lens` tokens."""
++    long_seq = seq_factory(list(range(900)))
++    sched.add(long_seq)
++    batch1, _ = sched.schedule()
++    sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
++    heads = [
++        seq_factory(list(range(5000 + 1000 * i, 5000 + 1000 * i + n)))
++        for i, n in enumerate(lens)
++    ]
++    _add(sched, heads)
++    return heads
++
++
++class TestPartialReserveCount:
++    """`_partial_reserve_tokens` counts only the heads admission will prefill
++    now, whole, in order."""
++
++    def test_whole_heads_in_order_until_one_does_not_fit(self, seq_factory):
++        sched = _reserve_sched(200)
++        _partial_running(sched, seq_factory, 64, 64, 100, 8)
++        # 64 + 64 fit; 100 more would not, and the 8 behind it wait their turn.
++        assert sched._partial_reserve_tokens(BUDGET) == 128
++
++    def test_heads_parked_this_step_are_not_counted(self, seq_factory):
++        sched = _reserve_sched(200)
++        a, _ = _partial_running(sched, seq_factory, 64, 40)
++        sched._head_waits_on_tier_lookup = lambda seq: seq is a
++        assert sched._partial_reserve_tokens(BUDGET) == 40
++
++    def test_parked_heads_skipped_only_as_far_as_phase_2_walks(self, seq_factory):
++        sched = _reserve_sched(200)
++        *_, c = _partial_running(sched, seq_factory, 64, 64, 40)
++        sched._head_waits_on_tier_lookup = lambda seq: seq is not c
++        sched._prefix_bypass_limit = lambda: 1
++        assert sched._partial_reserve_tokens(BUDGET) == 0
++
++    def test_the_whole_prefill_counts_not_a_capped_chunk(self, seq_factory):
++        sched = _reserve_sched(48)
++        sched.long_prefill_token_threshold = 32
++        _partial_running(sched, seq_factory, 64)
++        # Its first chunk would be 32, but it would not finish in 48.
++        assert sched._partial_reserve_tokens(BUDGET) == 0
++
++    def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
++        sched = _reserve_sched(200)
++        a, _ = _partial_running(sched, seq_factory, 64, 40)
++        a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
++        assert sched._partial_reserve_tokens(BUDGET) == 40
++
++    def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
++        sched = _reserve_sched(200)
++        _partial_running(sched, seq_factory, 64, 40)
++        sched._local_prefill_coalescing = True
++        sched._waits_for_inflight_prefix = lambda seq, cached: True
++        assert sched._partial_reserve_tokens(BUDGET) == 0
++
++    def test_stops_at_the_remote_kv_slots(self, seq_factory):
++        sched = _reserve_sched(200)
++        _partial_running(sched, seq_factory, 64)
++        sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
++        assert sched._partial_reserve_tokens(BUDGET) == 0
++
++    def test_a_small_mixed_budget_keeps_its_aligned_unit(self, seq_factory):
++        sched = _reserve_sched(200)
++        _partial_running(sched, seq_factory, 64)
++        assert sched._partial_reserve_tokens(BUDGET) == 64
++        # Decode-first reservation left 100: 100 - 64 is under one 64-token unit.
++        assert sched._partial_reserve_tokens(100) == 0
++
++
++class _SpyDelayer:
++    is_local = True
++    max_queue_ms = None
++
++    def __init__(self):
++        self.kwargs = []
++
++    def protects_decode(self, running_decode_batch):
++        return False
++
++    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
++        self.kwargs.append(kwargs)
++        return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
++
++
++def test_the_delayer_sees_the_waiting_queue(seq_factory):
++    """The busy decode interval (ATOM_PREFILL_DECODE_INTERVAL_BUSY) reads the
++    queue length on the arming tick."""
++    sched = _sched(4096)
++    spy = _SpyDelayer()
++    sched.prefill_delayer = spy
++    _add(sched, _three(seq_factory))
++    sched.schedule()
++    assert spy.kwargs[-1]["queued_requests"] == 3
+-- 
+2.43.0
+

@@ -1,0 +1,39 @@
+From a479a11e82f833406116fe6ccf43f5639c37574e Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 09:53:03 +0000
+Subject: [PATCH 22/42] fix(engine): stamp a write request's arrival only under
+ ATOM_STEP_PROFILE
+
+6a873257f added the [PD-SEND-PROF] arrival time to every write request the
+Mooncake producer's listener hands to a send worker, so with the flag off
+the request still changed (tests/test_pd_mla_landing.py compares the
+handed-over request with the one received). Stamp it only when profiling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 92afdf8d1f6cc95baaa61945a9c7f49dda6e5893)
+(cherry picked from commit 5cc26173a6da7ba60d168614b4898f0d842fce77)
+(cherry picked from commit 4d6895a93969cb921aee66fd68d1c99f152c85cc)
+---
+ .../disaggregation/mooncake/mooncake_connector.py            | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+index 9ef293d62..81fe4df80 100644
+--- a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
++++ b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+@@ -3033,7 +3033,10 @@ class MooncakeConnector(KVConnectorBase):
+                                 )
+                             self._dispatch_ready_chunked_requests()
+                         else:
+-                            request_data["_received"] = time.monotonic()
++                            if envs.ATOM_STEP_PROFILE:
++                                # `[PD-SEND-PROF]` queue wait; off, the
++                                # request is handed over unchanged.
++                                request_data["_received"] = time.monotonic()
+                             self._send_executor.submit(
+                                 self._execute_transfer, request_data
+                             )
+-- 
+2.43.0
+

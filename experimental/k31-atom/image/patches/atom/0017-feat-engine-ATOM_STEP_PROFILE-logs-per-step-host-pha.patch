@@ -1,0 +1,586 @@
+From e1b60298f1bbe68a1d69204ce6b2c9787f7420c5 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 09:18:12 +0000
+Subject: [PATCH 17/42] feat(engine): ATOM_STEP_PROFILE logs per-step host
+ phases and per-forward GPU time (default off)
+
+A step's wall time on a P/D producer has parts no log shows today: the
+scheduler, the connector-metadata RPC, the forward RPC, the KV-progress
+poll, postprocess, and on the worker the staging gate, input preparation,
+model launch, draft KV and sampling. ATOM_STEP_PROFILE=1 logs them:
+
+- EngineCore: one [STEP-PROF] line per step (phase times, idle time since
+  the previous step, batch size, final chunks, finished requests).
+- ModelRunner, TP rank 0: one [FWD-PROF] line per forward (host stage
+  times, GPU time and GPU idle before the forward from CUDA events read
+  back with query(), never a host wait).
+- Mooncake producer, TP rank 0: one [PD-SEND-PROF] line per transfer
+  (queue wait, prefill-data wait, RDMA, total).
+
+Every line carries t=time.time(), so engine, runner and sender lines join.
+Off by default: nothing is created, timed or logged.
+
+Tests: tests/test_step_profile.py (flag default, engine line fields, runner
+lines only after their events complete, GPU idle between forwards).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 62526b7e3e6f9c3307f5b45ff60439e39a5747a8)
+---
+ .../mooncake/mooncake_connector.py            |  28 +++
+ atom/model_engine/engine_core.py              |  20 ++
+ atom/model_engine/model_runner.py             |  28 +++
+ atom/model_engine/step_profile.py             | 173 ++++++++++++++++++
+ atom/utils/envs.py                            |   3 +
+ docs/environment_variables.md                 |   1 +
+ tests/test_step_profile.py                    |  98 ++++++++++
+ 7 files changed, 351 insertions(+)
+ create mode 100644 atom/model_engine/step_profile.py
+ create mode 100644 tests/test_step_profile.py
+
+diff --git a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+index edf8f364e..9ef293d62 100644
+--- a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
++++ b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+@@ -1352,6 +1352,8 @@ class _SendTransfer(threading.local):
+     transfer sees, on every thread."""
+ 
+     posted = True
++    # `ATOM_STEP_PROFILE`: this thread's transfer phase marks.
++    prof: dict | None = None
+ 
+ 
+ class MooncakeConnector(KVConnectorBase):
+@@ -3031,6 +3033,7 @@ class MooncakeConnector(KVConnectorBase):
+                                 )
+                             self._dispatch_ready_chunked_requests()
+                         else:
++                            request_data["_received"] = time.monotonic()
+                             self._send_executor.submit(
+                                 self._execute_transfer, request_data
+                             )
+@@ -3120,6 +3123,27 @@ class MooncakeConnector(KVConnectorBase):
+ 
+     def _execute_transfer(self, request_data: dict) -> None:
+         """Compute offsets and perform RDMA write for a single request."""
++        if not (envs.ATOM_STEP_PROFILE and self.tp_rank == 0):
++            return self._execute_transfer_inner(request_data)
++        start = time.monotonic()
++        marks = self._send_transfer.prof = {}
++        try:
++            return self._execute_transfer_inner(request_data)
++        finally:
++            self._send_transfer.prof = None
++            end = time.monotonic()
++            logger.info(
++                "[PD-SEND-PROF] t=%.3f req=%s queued_ms=%.1f wait_data_ms=%.1f "
++                "rdma_ms=%.1f total_ms=%.1f",
++                time.time(),
++                request_data.get("request_id"),
++                (start - request_data.get("_received", start)) * 1000,
++                (marks.get("data", start) - start) * 1000,
++                (marks.get("rdma", end) - marks.get("data", start)) * 1000,
++                (end - start) * 1000,
++            )
++
++    def _execute_transfer_inner(self, request_data: dict) -> None:
+         self._send_transfer.posted = False
+         try:
+             req_id = request_data["request_id"]
+@@ -3188,6 +3212,8 @@ class MooncakeConnector(KVConnectorBase):
+                     "slot_index": final_src_slot,
+                 }
+ 
++            if self._send_transfer.prof is not None:
++                self._send_transfer.prof["data"] = time.monotonic()
+             src_block_ids = prefill_data["block_ids"]
+             kv_cache_ready_event = self._get_kv_cache_ready_event(transfer_id)
+             src_block_skip_factor = max(
+@@ -3289,6 +3315,8 @@ class MooncakeConnector(KVConnectorBase):
+                     engine=engine,
+                 )
+ 
++            if self._send_transfer.prof is not None:
++                self._send_transfer.prof["rdma"] = time.monotonic()
+             if not transfer_ok:
+                 logger.error(
+                     "[PRODUCER] transfer failed for req %s (transfer_id=%s); "
+diff --git a/atom/model_engine/engine_core.py b/atom/model_engine/engine_core.py
+index 50bc0eec7..07c99bab2 100644
+--- a/atom/model_engine/engine_core.py
++++ b/atom/model_engine/engine_core.py
+@@ -43,6 +43,7 @@ from atom.model_engine.sequence import (
+     new_block_table,
+ )
+ from atom.model_engine.state_runtime import StateRuntime
++from atom.model_engine.step_profile import EngineStepProfile
+ from atom.observability import tracing
+ from atom.structured_output import is_structured
+ from atom.utils import (
+@@ -342,6 +343,8 @@ class EngineCore:
+ 
+         self.kv_transfer_enabled = bool(config.kv_transfer_config)
+         self._next_idle_kv_drain = 0.0
++        # `ATOM_STEP_PROFILE`: per-step host phase times (None when off).
++        self._step_prof = EngineStepProfile() if envs.ATOM_STEP_PROFILE else None
+         if self.kv_transfer_enabled and self.runs_step_hooks:
+             self.step_hooks = kv_transfer_step_hooks(self, config)
+             # Physical: one output per launched worker, else this waits forever.
+@@ -786,9 +789,14 @@ class EngineCore:
+         # waiting. Arrivals during this step remain latched until the next step.
+         if self.kv_transfer_enabled:
+             self._wake_event.clear()
++        prof = getattr(self, "_step_prof", None)
++        if prof is not None:
++            prof.begin()
+         for hook in self.step_hooks:
+             hook.before_schedule()
+         result = self.scheduler.schedule()
++        if prof is not None:
++            prof.mark("sched")
+ 
+         # Surface admit-rejected seqs (those `_unschedulable_reason` flags in
+         # the scheduler) through the same finished-seq path as normal seqs.
+@@ -818,6 +826,8 @@ class EngineCore:
+             self.runner_mgr.call_func(
+                 "process_kvconnector_output", scheduled_batch.connector_meta_output
+             )
++        if prof is not None:
++            prof.mark("meta")
+ 
+         # Run the model forward pass if there are actual sequences
+         has_seqs = len(scheduled_batch.req_ids) > 0
+@@ -842,9 +852,13 @@ class EngineCore:
+                     scheduled_batch.total_tokens_num_prefill,
+                     decoded=scheduled_batch.total_seqs_num_decode > 0,
+                 )
++            if prof is not None:
++                prof.mark("fwd")
+ 
+         # Aggregate KV transfer status from all workers (only when PD disaggregation is active)
+         kv_progress = self._poll_kv_transfer_progress()
++        if prof is not None:
++            prof.mark("poll")
+ 
+         if not has_seqs:
+             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
+@@ -855,6 +869,9 @@ class EngineCore:
+             return False
+ 
+         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
++        if prof is not None:
++            prof.mark("post")
++            prof.end(scheduled_batch)
+         return True
+ 
+     def _wait_for_kv_progress(self) -> None:
+@@ -892,6 +909,9 @@ class EngineCore:
+             pass
+ 
+         if finished_seqs:
++            prof = getattr(self, "_step_prof", None)
++            if prof is not None:
++                prof.finished = len(finished_seqs)
+             self._release_request_resources(finished_seqs)
+             self.output_queue.put_nowait(finished_seqs)
+         # A chance for the sender before a switch interval (`yield_gil`).
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index 8d19edcdb..292c5d5f6 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -95,6 +95,7 @@ from atom.model_engine.sequence import (
+ )
+ from atom.model_engine.state_offload import state_tier_capability
+ from atom.model_engine.state_runtime import StateRuntime
++from atom.model_engine.step_profile import RunnerStepProfile
+ from atom.model_engine.token_constraints import (
+     TokenConstraints,
+     apply_required_channel,
+@@ -4578,8 +4579,13 @@ class ModelRunner:
+         # buffers. Excluding them here leaves no event between a dummy and the
+         # following real forward, allowing that real forward's CPU writes to
+         # race the dummy's still-pending H2D copies.
++        prof = self._step_profile()
++        if prof is not None:
++            prof.begin(batch)
+         self._advance_forward_vars()
+         self._gate_staging_reuse()
++        if prof is not None:
++            prof.mark("gate")
+         (
+             input_ids,
+             temperatures,
+@@ -4592,7 +4598,11 @@ class ModelRunner:
+         prepare_token_constraints(
+             self, batch, get_forward_context().spec_decode_metadata
+         )
++        if prof is not None:
++            prof.mark("prep")
+         hidden_states = self.run_model(input_ids, batch)
++        if prof is not None:
++            prof.mark("run")
+         # The status this step deferred (`prepare_model`), after the launch.
+         if self.spec_status_deferred:
+             self.tokenID_processor.take_deferred_spec_status()
+@@ -4627,6 +4637,8 @@ class ModelRunner:
+             )
+         # Every KV write of this forward is enqueued; sampling is not needed.
+         self._kv_after_forward()
++        if prof is not None:
++            prof.mark("draft")
+         if pp_non_last or self._is_pure_middle_chunk(batch):
+             # This return skips `postprocess`, hence propose() and the DP
+             # collectives it carries. Run it for those and drop the ids.
+@@ -4648,6 +4660,8 @@ class ModelRunner:
+             # Mark this slot's GPU work (attention consumed its metadata) done.
+             self._record_forward_vars_event()
+             self._record_kv_cache_ready(batch)
++            if prof is not None:
++                prof.end()
+             if not pp_non_last and batch.flush_prev:
+                 # This step samples nothing and a held request's output is
+                 # owed (`ScheduledBatch.flush_prev`): hand back the previous
+@@ -4675,10 +4689,14 @@ class ModelRunner:
+             hidden_states,
+             needs_independent_noise=needs_independent_noise,
+         )
++        if prof is not None:
++            prof.mark("post")
+ 
+         reset_forward_context()
+         self._record_forward_vars_event()
+         self._record_kv_cache_ready(batch)
++        if prof is not None:
++            prof.end()
+         return fwd_output
+ 
+     def _take_prev_output(self) -> ScheduledBatchOutput | None:
+@@ -4720,6 +4738,16 @@ class ModelRunner:
+             is_deferred_out=self.tokenID_processor.is_deferred_out,
+         )
+ 
++    def _step_profile(self) -> RunnerStepProfile | None:
++        """TP rank 0's `ATOM_STEP_PROFILE` forward timer, None when off."""
++        prof = getattr(self, "_step_prof", False)
++        if prof is False:
++            prof = None
++            if envs.ATOM_STEP_PROFILE and getattr(self, "rank", 0) == 0:
++                prof = RunnerStepProfile()
++            self._step_prof = prof
++        return prof
++
+     @staticmethod
+     def _is_pure_middle_chunk(batch) -> bool:
+         return batch is not None and not batch.produces_output()
+diff --git a/atom/model_engine/step_profile.py b/atom/model_engine/step_profile.py
+new file mode 100644
+index 000000000..c4b8aa3fc
+--- /dev/null
++++ b/atom/model_engine/step_profile.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Per-step host and GPU timing for the engine loop and the runner forward.
++
++``ATOM_STEP_PROFILE=1`` turns it on (default off; nothing is timed or logged
++when off). It answers "where does a step's wall time go" without the torch
++profiler, so it can stay on for a whole serving run:
++
++- ``EngineStepProfile`` (engine core): one ``[STEP-PROF]`` line per step with the
++  scheduler, connector-metadata, forward-RPC, KV-progress-poll and postprocess
++  times, the idle time since the previous step ended, the batch size and how
++  many of its requests ran their final chunk (``final``) or finished
++  (``fin``).
++- ``RunnerStepProfile`` (model runner, TP rank 0 only): one ``[FWD-PROF]`` line
++  per forward with the host time of each forward stage, the forward's GPU time
++  and the GPU idle time before it, both from events read back without a host
++  wait (a forward's line is written once its events completed, at a later
++  forward at the latest).
++
++``t`` on every line is ``time.time()``, so engine and runner lines join.
++"""
++
++from __future__ import annotations
++
++import logging
++import time
++from collections import deque
++
++logger = logging.getLogger("atom")
++
++
++def _ms(a: float, b: float) -> float:
++    return (b - a) * 1000.0
++
++
++class EngineStepProfile:
++    """Host phases of one engine step; ``mark`` in order, then ``end``."""
++
++    PHASES = ("sched", "meta", "fwd", "poll", "post")
++
++    def __init__(self) -> None:
++        self.step = 0
++        self._prev_end: float | None = None
++        self._t0 = 0.0
++        self._marks: dict[str, float] = {}
++        self.finished = 0
++
++    def begin(self) -> None:
++        self._t0 = time.monotonic()
++        self._marks = {}
++        self.finished = 0
++
++    def mark(self, phase: str) -> None:
++        self._marks[phase] = time.monotonic()
++
++    def end(self, batch) -> str:
++        now = time.monotonic()
++        prev = self._t0
++        parts = []
++        for phase in self.PHASES:
++            t = self._marks.get(phase)
++            if t is None:
++                parts.append(f"{phase}_ms=0.0")
++                continue
++            parts.append(f"{phase}_ms={_ms(prev, t):.1f}")
++            prev = t
++        gap = 0.0 if self._prev_end is None else _ms(self._prev_end, self._t0)
++        finals = getattr(batch, "is_final_chunk", None)
++        n_final = (
++            sum(1 for f in finals if f)
++            if finals is not None
++            else getattr(batch, "total_seqs_num", 0)
++        )
++        line = (
++            f"[STEP-PROF] t={time.time():.3f} step={self.step} "
++            f"reqs={getattr(batch, 'total_seqs_num', 0)} "
++            f"toks={getattr(batch, 'total_tokens_num', 0)} "
++            f"final={n_final} fin={self.finished} "
++            + " ".join(parts)
++            + f" step_ms={_ms(self._t0, now):.1f} gap_ms={gap:.1f}"
++        )
++        self._prev_end = now
++        self.step += 1
++        logger.info(line)
++        return line
++
++
++class RunnerStepProfile:
++    """Host stage times and event-based GPU times of each runner forward."""
++
++    STAGES = ("gate", "prep", "run", "draft", "post")
++
++    def __init__(self, event_factory=None) -> None:
++        if event_factory is None:
++            import torch
++
++            def event_factory():
++                return torch.cuda.Event(enable_timing=True)
++
++        self._event = event_factory
++        self.fwd = 0
++        self._t0 = 0.0
++        self._marks: dict[str, float] = {}
++        self._start_ev = None
++        self._info: dict = {}
++        # (fwd, host line, start event, end event), oldest first.
++        self._pending: deque = deque()
++        self._prev_end_ev = None
++
++    def begin(self, batch) -> None:
++        self._t0 = time.monotonic()
++        self._marks = {}
++        self._start_ev = self._event()
++        self._start_ev.record()
++        finals = getattr(batch, "is_final_chunk", None)
++        self._info = {
++            "reqs": getattr(batch, "total_seqs_num", 0),
++            "toks": getattr(batch, "total_tokens_num", 0),
++            "final": (
++                sum(1 for f in finals if f)
++                if finals is not None
++                else getattr(batch, "total_seqs_num", 0)
++            ),
++        }
++
++    def mark(self, stage: str) -> None:
++        self._marks[stage] = time.monotonic()
++
++    def end(self) -> None:
++        if self._start_ev is None:
++            return
++        end_ev = self._event()
++        end_ev.record()
++        now = time.monotonic()
++        prev = self._t0
++        parts = []
++        for stage in self.STAGES:
++            t = self._marks.get(stage)
++            if t is None:
++                continue
++            parts.append(f"{stage}_ms={_ms(prev, t):.1f}")
++            prev = t
++        host = (
++            f"t={time.time():.3f} fwd={self.fwd} reqs={self._info['reqs']} "
++            f"toks={self._info['toks']} final={self._info['final']} "
++            + " ".join(parts)
++            + f" host_ms={_ms(self._t0, now):.1f}"
++        )
++        self._pending.append(
++            (self.fwd, host, self._start_ev, end_ev, self._prev_end_ev)
++        )
++        self._prev_end_ev = end_ev
++        self._start_ev = None
++        self.fwd += 1
++        self.flush()
++
++    def flush(self) -> list[str]:
++        """Log every forward whose end event completed; never waits."""
++        lines = []
++        while self._pending:
++            _, host, start_ev, end_ev, prev_end_ev = self._pending[0]
++            if not end_ev.query():
++                break
++            self._pending.popleft()
++            gpu = start_ev.elapsed_time(end_ev)
++            idle = (
++                prev_end_ev.elapsed_time(start_ev) if prev_end_ev is not None else 0.0
++            )
++            line = f"[FWD-PROF] {host} gpu_ms={gpu:.1f} gpu_idle_before_ms={idle:.1f}"
++            logger.info(line)
++            lines.append(line)
++        return lines
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 260520f4c..30f156ecf 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1914,6 +1914,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     ),
+     # Per-transfer offload profiling logs.
+     "OFFLOAD_PROFILE": lambda: _flag_env("OFFLOAD_PROFILE"),
++    # Per-step host phase times of the engine loop ([STEP-PROF]) and per-forward
++    # host stage / GPU times of TP rank 0's runner ([FWD-PROF]); off by default.
++    "ATOM_STEP_PROFILE": lambda: _flag_env("ATOM_STEP_PROFILE"),
+     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
+     # admission; this is how many waiting requests per scheduling pass.
+     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 95b3c35b1..6468a473d 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -597,6 +597,7 @@ derive a bound.
+ | **OFFLOAD_MP_SAVE_SAME_STEP** | bool | 0 | `lmcache_mp`: emit a prefill chunk's save in the step that computes it instead of one step later. The worker fences it right after that step's forward is enqueued and submits it once the forward has finished: with `OFFLOAD_MP_TRANSFER_THREAD` as soon as the fence completes, otherwise after the forward returns. (Submitting mid-forward would make the LMCache server wait on its single copy stream and block every transfer queued behind the save.) Off under pipeline parallelism and for native-state (DSv4) layouts. |
+ | **OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT** | bool | 1 (true) | On by default; set to `0` to always wait for the lookup. Admit a prefill without waiting for its external-tier lookup when the lookup cannot change what is loaded: the HBM prefix leaves fewer than `OFFLOAD_MIN_LOAD_TOKENS` tokens uncached, so every load path would refuse the tier hit. Requires an asynchronous lookup (LMCache MP) and is not applied with joint KV/state offload. The lookup is still sent, because it refreshes the prefix's L1 LRU recency and opens the MP session whose end touches the request's chunks; its answer is not used as a load hit. The save floor starts at the HBM prefix and is lowered to the tier's contiguous hit when the answer arrives (or to 0 if it never does), so chunks the tier evicted are stored again. Read locks are released when the answer arrives; the MP session ends after that, and an unanswered lookup is given up after 120 s, leaving its locks to the read TTL. |
+ | **OFFLOAD_PROFILE** | bool | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` per-transfer records (on the in-process LMCache connectors with GPU-event `pack_ms`, `copy_ms`, `transfer_ms`, `sync_ms` and `queue_ms`, read after each transfer's final fence), and once a minute an `[OFFLOAD-PERF]` line per scheduler with lookup/save/load-skip counters and per-step timings. An empty value reads as off. |
++| **ATOM_STEP_PROFILE** | bool | 0 | Log one `[STEP-PROF]` line per engine step (scheduler, connector-metadata, forward-RPC, KV-progress-poll and postprocess host times, idle time since the previous step, batch size, final chunks and finished requests) and, on TP rank 0, one `[FWD-PROF]` line per runner forward (host time of the staging gate, input preparation, model launch, draft KV and postprocess stages; GPU time and the GPU idle time before the forward, from CUDA events read without a host wait). `t=` is wall time, so the two join. An empty value reads as off. |
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+diff --git a/tests/test_step_profile.py b/tests/test_step_profile.py
+new file mode 100644
+index 000000000..41b2b034a
+--- /dev/null
++++ b/tests/test_step_profile.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: MIT
++# Tests for atom/model_engine/step_profile.py (ATOM_STEP_PROFILE timers).
++
++import logging
++from types import SimpleNamespace
++
++from atom.model_engine.step_profile import EngineStepProfile, RunnerStepProfile
++
++
++class _FakeEvent:
++    """A CUDA event double: `time` is the GPU timestamp (ms) it records,
++    `done` whether the GPU reached it."""
++
++    clock = 0.0
++
++    def __init__(self):
++        self.t = None
++        self.done = False
++
++    def record(self):
++        self.t = _FakeEvent.clock
++
++    def query(self):
++        return self.done
++
++    def elapsed_time(self, other):
++        return other.t - self.t
++
++
++def _batch(reqs, toks, finals):
++    return SimpleNamespace(
++        total_seqs_num=reqs, total_tokens_num=toks, is_final_chunk=finals
++    )
++
++
++def test_flag_defaults_off(monkeypatch):
++    from atom.utils import envs
++
++    monkeypatch.delenv("ATOM_STEP_PROFILE", raising=False)
++    assert envs.ATOM_STEP_PROFILE is False
++    monkeypatch.setenv("ATOM_STEP_PROFILE", "1")
++    assert envs.ATOM_STEP_PROFILE is True
++    monkeypatch.setenv("ATOM_STEP_PROFILE", "")
++    assert envs.ATOM_STEP_PROFILE is False
++
++
++def test_engine_step_line_counts_finals_and_phases(caplog):
++    prof = EngineStepProfile()
++    caplog.set_level(logging.INFO, logger="atom")
++    prof.begin()
++    for phase in ("sched", "meta", "fwd", "poll", "post"):
++        prof.mark(phase)
++    prof.finished = 1
++    line = prof.end(_batch(3, 8192, [False, True, True]))
++    assert line.startswith("[STEP-PROF] ")
++    assert " step=0 reqs=3 toks=8192 final=2 fin=1 " in line
++    for phase in ("sched", "meta", "fwd", "poll", "post"):
++        assert f" {phase}_ms=" in line
++    assert "gap_ms=0.0" in line
++    assert any("[STEP-PROF]" in r.getMessage() for r in caplog.records)
++    # The next step reports the idle time since this one ended and resets.
++    prof.begin()
++    line = prof.end(_batch(1, 10, None))
++    assert " step=1 reqs=1 toks=10 final=1 fin=0 " in line
++    assert " fwd_ms=0.0 " in line
++
++
++def test_runner_lines_wait_for_events_and_report_gpu_idle():
++    prof = RunnerStepProfile(event_factory=_FakeEvent)
++    _FakeEvent.clock = 0.0
++    prof.begin(_batch(1, 8192, [False]))
++    for stage in ("gate", "prep", "run", "draft"):
++        prof.mark(stage)
++    _FakeEvent.clock = 400.0
++    prof.end()
++    first = prof._pending[0]
++    # Not logged until the GPU reached its end event.
++    assert prof.flush() == []
++
++    _FakeEvent.clock = 450.0  # 50 ms of GPU idle before the next forward
++    prof.begin(_batch(2, 4096, [True, True]))
++    prof.mark("post")
++    _FakeEvent.clock = 700.0
++    prof.end()
++    assert len(prof._pending) == 2
++
++    first[3].done = True
++    lines = prof.flush()
++    assert len(lines) == 1
++    assert " fwd=0 reqs=1 toks=8192 final=0 " in lines[0]
++    assert "gpu_ms=400.0 gpu_idle_before_ms=0.0" in lines[0]
++
++    prof._pending[0][3].done = True
++    lines = prof.flush()
++    assert " fwd=1 reqs=2 toks=4096 final=2 " in lines[0]
++    assert "gpu_ms=250.0 gpu_idle_before_ms=50.0" in lines[0]
++    assert " post_ms=" in lines[0]
++    assert not prof._pending
+-- 
+2.43.0
+

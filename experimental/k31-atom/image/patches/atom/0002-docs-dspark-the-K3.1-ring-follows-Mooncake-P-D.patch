@@ -1,0 +1,29 @@
+From 46c2970f6641bcf54628003ac74509a4184555e3 Mon Sep 17 00:00:00 2001
+From: rbrugaro <>
+Date: Fri, 4 Dec 2026 17:25:01 +0000
+Subject: [PATCH 02/42] docs(dspark): the K3.1 ring follows Mooncake P/D
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 519334c0c2981285dc392d189904fcd938476d48)
+---
+ recipes/DSpark.md | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/recipes/DSpark.md b/recipes/DSpark.md
+index 13554a37f..892f6c35c 100644
+--- a/recipes/DSpark.md
++++ b/recipes/DSpark.md
+@@ -25,8 +25,8 @@ them `confidence_schedule` / `ragged` pick no per-request verify length.
+ 
+ The Kimi-K3.1 draft attends in BF16 over its ring and needs a deployment the
+ ring can follow: ReplaySSM (the default under speculative decoding), PAGE
+-state checkpoints, PP=1, PCP=1 and no P/D disaggregation. Anything else is
+-refused at startup.
++state checkpoints, PP=1, PCP=1, and P/D only over Mooncake, which moves the
++ring with the KDA state slot. Anything else is refused at startup.
+ 
+ ## Preparing environment
+ 
+-- 
+2.43.0
+

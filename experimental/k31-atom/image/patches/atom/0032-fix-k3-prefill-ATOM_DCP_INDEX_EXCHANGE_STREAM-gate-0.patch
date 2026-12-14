@@ -1,0 +1,63 @@
+From 43f49444331bee47866a791eced7a6c1465530f8 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Sun, 13 Dec 2026 00:11:53 +0000
+Subject: [PATCH 32/42] fix(k3 prefill): ATOM_DCP_INDEX_EXCHANGE_STREAM gate (0
+ = top-k exchange all-gather on the current stream)
+
+Prefill hang (R13-g1c stall dump): ranks stuck in different collectives on
+two HW queues; the DCP index exchange issues an RCCL all-gather on alt_stream
+concurrently with main-stream collectives.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 184cd1e173b2e4e231811e40d426a51db887f68d)
+---
+ atom/model_ops/indexer/indexer_forward.py | 7 ++++++-
+ atom/utils/envs.py                        | 6 ++++++
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/atom/model_ops/indexer/indexer_forward.py b/atom/model_ops/indexer/indexer_forward.py
+index bb8dfa1e3..4e99a04c2 100644
+--- a/atom/model_ops/indexer/indexer_forward.py
++++ b/atom/model_ops/indexer/indexer_forward.py
+@@ -29,6 +29,7 @@ from atom.model_ops.dcp_ops import (
+     triton_filter_and_convert_dcp_index_prefill,
+ )
+ from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
++from atom.utils import envs
+ from atom.utils.custom_register import direct_register_custom_op
+ from atom.utils.forward_context import get_forward_context
+ from atom.utils.tbo.ubatching import tbo_active
+@@ -515,7 +516,11 @@ def _dcp_prefill_exchange(
+ def _exchange_stream(stream):
+     """Use an eligible DCP prefill's side stream outside graph capture and TBO.
+     The caller excludes decode, DCP=1, packed passes and absent streams."""
+-    if torch.cuda.is_current_stream_capturing() or tbo_active():
++    if (
++        torch.cuda.is_current_stream_capturing()
++        or tbo_active()
++        or not envs.ATOM_DCP_INDEX_EXCHANGE_STREAM
++    ):
+         return None
+     return stream
+ 
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 49996090b..418208e1e 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1406,6 +1406,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_GRAPH_SIDE_STREAMS": lambda: _flag_env(
+         "ATOM_GRAPH_SIDE_STREAMS", _graph_side_streams_default()
+     ),
++    # A DCP prefill's indexer top-k exchange (an all-gather) on the shared alt stream,
++    # overlapping the q path. 0 keeps it on the current stream, so no collective
++    # runs on a second stream concurrently with the main stream's.
++    "ATOM_DCP_INDEX_EXCHANGE_STREAM": lambda: _flag_env(
++        "ATOM_DCP_INDEX_EXCHANGE_STREAM", "1"
++    ),
+     # Dual-stream MoE only when num_tokens <= threshold; 0 disables dual-stream registration.
+     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
+         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
+-- 
+2.43.0
+

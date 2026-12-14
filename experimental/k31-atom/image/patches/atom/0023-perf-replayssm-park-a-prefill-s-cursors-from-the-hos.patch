@@ -1,0 +1,162 @@
+From 679887b52e235523bfd90b9f34ca24ecbc47ce5e Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 12:53:53 +0000
+Subject: [PATCH 23/42] perf(replayssm): park a prefill's cursors from the host
+ slots (ATOM_REPLAYSSM_HOST_PREFILL_PARK, default off)
+
+Every prefill step's GDN/KDA metadata preparation parked its ReplaySSM
+record cursors with `write_pos.index_fill_(0, slot_idx[slot_idx >= 0], -1)`.
+The boolean mask on the device tensor is a `nonzero`: a host sync that
+waits for every forward queued before it. So the host can never prepare
+a prefill step while the previous one runs, the GPU drains at every step,
+and any rank whose host then runs late holds the other ranks at the next
+collective.
+
+Measured on Kimi-K3.1 TP8/DCP8 P/D prefill (torch profiler, 5,105-token
+final chunk at 192K context): `aten::index -> aten::nonzero ->
+hipMemcpyWithStream` 140-144 ms inside `ATOM::prepare_model` on every
+rank, after which one rank's host ran 97 ms late and rank 0 waited
+107 ms in the step's first all-reduce.
+
+With the flag on, the live slots come from this step's host copy (what
+`stage_prefill` uploaded), through pinned memory with a non-blocking copy
+on the same stream. The cursors come out the same, PAD rows and a stale
+tail included.
+
+Tests: tests/test_replayssm_host_prefill_park.py (host vs device result,
+PAD rows, a stale tail, nothing to park, flag default).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 24b4bb8f570f524ec22cb7077faad1568edfdeaf)
+(cherry picked from commit 9f331dfbb53117b76873a6184f91b1d856c9487f)
+---
+ atom/model_ops/attentions/gdn_attn.py     | 13 ++++-
+ atom/utils/envs.py                        |  7 +++
+ docs/environment_variables.md             |  1 +
+ tests/test_replayssm_host_prefill_park.py | 59 +++++++++++++++++++++++
+ 4 files changed, 79 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test_replayssm_host_prefill_park.py
+
+diff --git a/atom/model_ops/attentions/gdn_attn.py b/atom/model_ops/attentions/gdn_attn.py
+index c2a7b8342..774539c46 100644
+--- a/atom/model_ops/attentions/gdn_attn.py
++++ b/atom/model_ops/attentions/gdn_attn.py
+@@ -1764,7 +1764,18 @@ class GDNStateMixin(PoolRowsMixin):
+             # leave stale tail entries in the slice -- and a stale tail from a
+             # decode step is PAD_SLOT_ID. index_fill_ would read that as "from
+             # the end" and park a live, unrelated slot's cursor.
+-            live = slot_idx[slot_idx >= 0].to(torch.int64)
++            if envs.ATOM_REPLAYSSM_HOST_PREFILL_PARK:
++                # The same slots from this step's host copy (what `stage_prefill`
++                # uploaded), through pinned memory: a boolean mask on the device
++                # tensor is a `nonzero`, which waits for every forward queued
++                # before it, so the host could never prepare a prefill step
++                # ahead of the GPU.
++                host = self.non_spec_state_indices_tensor.np[:num_reqs]
++                live = torch.from_numpy(host[host >= 0].astype(np.int64))
++                if write_pos.is_cuda:
++                    live = live.pin_memory().to(write_pos.device, non_blocking=True)
++            else:
++                live = slot_idx[slot_idx >= 0].to(torch.int64)
+             write_pos.index_fill_(0, live, -1)
+             return
+ 
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 1de8584be..e98833d49 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1057,6 +1057,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # Record-buffer depth L.  Must be >= 2*(mtp_k+1); raised automatically if
+     # set too low.  Larger L means fewer checkpoint write-backs but a longer
+     # rebuild each step; upstream measured 8-16 as the sweet spot.
++    # Park a prefill's ReplaySSM cursors (`write_pos`) from the host copy of
++    # its state slots instead of masking the device tensor, whose `nonzero`
++    # waits for every queued forward (a host sync in each prefill step's
++    # metadata preparation). Off by default.
++    "ATOM_REPLAYSSM_HOST_PREFILL_PARK": lambda: _flag_env(
++        "ATOM_REPLAYSSM_HOST_PREFILL_PARK"
++    ),
+     "ATOM_REPLAYSSM_CACHE_LEN": lambda: int(
+         os.getenv("ATOM_REPLAYSSM_CACHE_LEN", "16")
+     ),
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index e005e8b5d..50d41bec0 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -599,6 +599,7 @@ derive a bound.
+ | **OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT** | bool | 1 (true) | On by default; set to `0` to always wait for the lookup. Admit a prefill without waiting for its external-tier lookup when the lookup cannot change what is loaded: the HBM prefix leaves fewer than `OFFLOAD_MIN_LOAD_TOKENS` tokens uncached, so every load path would refuse the tier hit. Requires an asynchronous lookup (LMCache MP) and is not applied with joint KV/state offload. The lookup is still sent, because it refreshes the prefix's L1 LRU recency and opens the MP session whose end touches the request's chunks; its answer is not used as a load hit. The save floor starts at the HBM prefix and is lowered to the tier's contiguous hit when the answer arrives (or to 0 if it never does), so chunks the tier evicted are stored again. Read locks are released when the answer arrives; the MP session ends after that, and an unanswered lookup is given up after 120 s, leaving its locks to the read TTL. |
+ | **OFFLOAD_PROFILE** | bool | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` per-transfer records (on the in-process LMCache connectors with GPU-event `pack_ms`, `copy_ms`, `transfer_ms`, `sync_ms` and `queue_ms`, read after each transfer's final fence), and once a minute an `[OFFLOAD-PERF]` line per scheduler with lookup/save/load-skip counters and per-step timings. An empty value reads as off. |
+ | **ATOM_STEP_PROFILE** | bool | 0 | Log one `[STEP-PROF]` line per engine step (scheduler, connector-metadata, forward-RPC, KV-progress-poll and postprocess host times, idle time since the previous step, batch size, final chunks and finished requests) and, on TP rank 0, one `[FWD-PROF]` line per runner forward (host time of the staging gate, input preparation, model launch, draft KV and postprocess stages; GPU time and the GPU idle time before the forward, from CUDA events read without a host wait). `t=` is wall time, so the two join. An empty value reads as off. |
++| **ATOM_REPLAYSSM_HOST_PREFILL_PARK** | bool | 0 | ReplaySSM (GDN/KDA) prefill: park the state slots' record cursors (`write_pos`) from the host copy of the step's slots, uploaded through pinned memory, instead of masking the device tensor. The mask is a `nonzero`, a host sync that waits for every forward queued before it, so with it off no prefill step's preparation can run ahead of the GPU. Same cursors either way. An empty value reads as off. |
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+diff --git a/tests/test_replayssm_host_prefill_park.py b/tests/test_replayssm_host_prefill_park.py
+new file mode 100644
+index 000000000..12ac6495a
+--- /dev/null
++++ b/tests/test_replayssm_host_prefill_park.py
+@@ -0,0 +1,59 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""ATOM_REPLAYSSM_HOST_PREFILL_PARK: a prefill parks the same ReplaySSM cursors
++from the host copy of its slots as from the device mask, PAD rows and a stale
++tail past the step's requests included."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from atom.model_ops.attentions.gdn_attn import GDNStateMixin
++from atom.utils import envs
++
++
++def _builder(slots, num_slots=8):
++    np_slots = np.array(slots, dtype=np.int32)
++    buf = SimpleNamespace(np=np_slots, gpu=torch.from_numpy(np_slots.copy()))
++    write_pos = torch.arange(num_slots, dtype=torch.int32) + 3
++    b = object.__new__(GDNStateMixin)
++    b.model_runner = SimpleNamespace(
++        forward_vars={"non_spec_state_indices": buf}, replayssm_write_pos=write_pos
++    )
++    b.replayssm_cache_len = 16
++    b.replayssm_route = None
++    b.replayssm_max_query_len = 1
++    b._fork_slots = []
++    return b, write_pos
++
++
++@pytest.mark.parametrize(
++    "slots, num_reqs",
++    [
++        ([3, 0, 5, 2], 4),
++        ([6, -1, 1, -1], 4),  # PAD rows (filtered `per_req_cache_groups`)
++        ([4, 7, -1, 2, 5], 3),  # a stale tail past the step's requests
++        ([-1, -1], 2),  # nothing to park
++    ],
++)
++def test_host_park_matches_the_device_mask(monkeypatch, slots, num_reqs):
++    results = {}
++    for flag in ("0", "1"):
++        monkeypatch.setenv("ATOM_REPLAYSSM_HOST_PREFILL_PARK", flag)
++        assert envs.ATOM_REPLAYSSM_HOST_PREFILL_PARK is (flag == "1")
++        b, write_pos = _builder(slots)
++        md = SimpleNamespace()
++        b._attach_replayssm(md, num_reqs, is_prefill=True)
++        assert md.replayssm and md.write_pos is write_pos
++        results[flag] = write_pos.clone()
++    assert torch.equal(results["0"], results["1"])
++    live = {s for s in slots[:num_reqs] if s >= 0}
++    for slot, pos in enumerate(results["1"].tolist()):
++        assert pos == (-1 if slot in live else slot + 3)
++
++
++def test_flag_defaults_off(monkeypatch):
++    monkeypatch.delenv("ATOM_REPLAYSSM_HOST_PREFILL_PARK", raising=False)
++    assert envs.ATOM_REPLAYSSM_HOST_PREFILL_PARK is False
+-- 
+2.43.0
+

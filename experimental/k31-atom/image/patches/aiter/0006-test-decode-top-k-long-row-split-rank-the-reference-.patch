@@ -1,0 +1,52 @@
+From a1b9a01c8fdb31335e95758f00d9287cd1d8b39d Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Fri, 11 Dec 2026 03:21:34 +0000
+Subject: [PATCH 6/6] test(decode top-k long-row split): rank the reference by
+ the kernels' order key
+
+The host reference ranked by torch.sort, which ties -0.0 with +0.0; the kernels
+rank +0.0 above -0.0 (the stable contract, as test_topk_per_row_stable's
+reference). With rounded logits a k=1024 boundary on a 2047-key row fell on
+zero and the test failed on every kernel alike, the image's one-block and
+single-launch included. The reference now sorts by the same twiddled key.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8cf76c6970abae5ecccda8f4d3cd5885f2023ac0)
+---
+ op_tests/test_topk_per_row_long_row_split.py | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/op_tests/test_topk_per_row_long_row_split.py b/op_tests/test_topk_per_row_long_row_split.py
+index 31d6da9a3..60920e5b0 100644
+--- a/op_tests/test_topk_per_row_long_row_split.py
++++ b/op_tests/test_topk_per_row_long_row_split.py
+@@ -102,8 +102,16 @@ def _plane(lens, width, ties, seed):
+     return x, L
+ 
+ 
++def _order_key(v):
++    """The kernels' rank: ascending key == descending value, -0.0 below +0.0
++    (op_tests/test_topk_per_row_stable.py's twiddle_in)."""
++    bits = v.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
++    return torch.where(bits >> 31 == 1, bits, bits ^ 0x7FFFFFFF)
++
++
+ def _reference(x, lens, k):
+-    """Value descending, smaller index on ties, first k, ascending by index."""
++    """By the kernels' order key, smaller index on ties, first k, ascending by
++    index."""
+     rows = x.shape[0]
+     idx = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
+     val = torch.full((rows, k), float("-inf"), device="cuda")
+@@ -111,7 +119,7 @@ def _reference(x, lens, k):
+         if n == 0:
+             continue
+         v = x[r, :n]
+-        o = torch.sort(v, descending=True, stable=True).indices[: min(k, n)]
++        o = torch.sort(_order_key(v), stable=True).indices[: min(k, n)]
+         o = torch.sort(o).values
+         idx[r, : o.numel()] = o.int()
+         val[r, : o.numel()] = v[o]
+-- 
+2.43.0
+

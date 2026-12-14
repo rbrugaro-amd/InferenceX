@@ -1,0 +1,162 @@
+From 45c5d13e82f9198d76e3b3041fea3014c6358da3 Mon Sep 17 00:00:00 2001
+From: Yi <hyi@amd.com>
+Date: Sun, 6 Dec 2026 19:02:29 +0800
+Subject: [PATCH 07/42] perf(offload): dense codec uploads its block ids and
+ tile table without draining the forward stream
+
+prepare_chunk_major_groups copied its metadata from pageable memory with a
+blocking copy, which returns only once the current stream has run everything
+queued before it: a copy thread working on the forward's stream waited for
+the whole forward step in flight, once per window. Use upload_numpy, which
+returns as soon as the copy is enqueued. The kernels, the layout and the
+bytes moved are unchanged.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2cf25b8ee5414ef6d9454399e3bda91e4b8cb706)
+Upstream: ROCm/ATOM#4258 (open at 12-10, commit 1 of 2), picked verbatim
+(cherry picked from commit 0a80970fb51c3848cc58ead32eee174e75674d37)
+---
+ .../offload/dense/triton_kv_staging.py        | 13 ++--
+ tests/test_dense_bulk_block_ids.py            | 62 ++++++++++---------
+ 2 files changed, 41 insertions(+), 34 deletions(-)
+
+diff --git a/atom/kv_transfer/offload/dense/triton_kv_staging.py b/atom/kv_transfer/offload/dense/triton_kv_staging.py
+index dfbfd754a..156facc8b 100644
+--- a/atom/kv_transfer/offload/dense/triton_kv_staging.py
++++ b/atom/kv_transfer/offload/dense/triton_kv_staging.py
+@@ -8,10 +8,13 @@ from __future__ import annotations
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ 
++import numpy as np
+ import torch
+ import triton
+ import triton.language as tl
+ 
++from atom.utils import upload_numpy
++
+ _BLOCK_BYTES = 1024
+ # 1024 bytes over two wavefronts is 8 bytes per lane. The tile used to be
+ # launched with eight warps, which the rectangular grid hid -- most programs
+@@ -400,10 +403,12 @@ def prepare_chunk_major_groups(
+         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
+     ]
+ 
+-    metadata = torch.tensor(values, dtype=torch.int64).to(
+-        device=device, non_blocking=False
+-    )
+-    tile_table = tile_table.to(device=device, non_blocking=False)
++    # Both uploads only enqueue. A pageable ``.to(device, non_blocking=False)``
++    # returns once the stream has run everything queued before it, so a copy
++    # thread working on the forward's stream waited for the whole forward step
++    # in flight, once per window.
++    metadata = upload_numpy(np.asarray(values, dtype=np.int64), device)
++    tile_table = upload_numpy(tile_table.numpy(), device)
+     return PreparedChunkMajorGroups(
+         device=device,
+         metadata=metadata,
+diff --git a/tests/test_dense_bulk_block_ids.py b/tests/test_dense_bulk_block_ids.py
+index 2c7e762d1..4eb5e3176 100644
+--- a/tests/test_dense_bulk_block_ids.py
++++ b/tests/test_dense_bulk_block_ids.py
+@@ -8,6 +8,7 @@ import sys
+ from pathlib import Path
+ from types import ModuleType, SimpleNamespace
+ 
++import numpy as np
+ import pytest
+ import torch
+ 
+@@ -61,9 +62,10 @@ def staging(monkeypatch):
+     uploads = []
+     launches = []
+ 
+-    def upload(values, *, dtype):
+-        uploads.append(tuple(values))
+-        return _tensor(values, dtype=dtype)
++    def upload(array, device, **kwargs):
++        # The metadata list is the first upload, the tile table the second.
++        uploads.append((array.dtype, tuple(array.tolist())))
++        return torch.from_numpy(array).as_subclass(_CudaTensor)
+ 
+     class Kernel:
+         def __init__(self, direction):
+@@ -75,9 +77,9 @@ def staging(monkeypatch):
+ 
+             return launch
+ 
+-    # Only ``tensor`` is instrumented: it is the metadata upload under test.
+-    # The tile table is built with ordinary CPU tensor ops, which are real here
+-    # so the table's contents can be asserted rather than mocked.
++    # Only ``upload_numpy`` is instrumented: it is the upload under test. The
++    # tile table is built with ordinary CPU tensor ops, which are real here so
++    # the table's contents can be asserted rather than mocked.
+     module.torch = SimpleNamespace(
+         Tensor=torch.Tensor,
+         arange=torch.arange,
+@@ -90,8 +92,8 @@ def staging(monkeypatch):
+         int64=torch.int64,
+         repeat_interleave=torch.repeat_interleave,
+         uint8=torch.uint8,
+-        tensor=upload,
+     )
++    module.upload_numpy = upload
+     module._pack_chunk_major_kernel = Kernel("pack")
+     module._unpack_chunk_major_kernel = Kernel("unpack")
+     return SimpleNamespace(module=module, uploads=uploads, launches=launches)
+@@ -112,29 +114,29 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
+ 
+     assert prepared.group_count == 2
+     assert prepared.upload_count == 1
+-    assert staging.uploads == [
+-        (
+-            segments[0].data_ptr(),
+-            segments[1].data_ptr(),
+-            2,
+-            3,
+-            0,
+-            2,
+-            2,
+-            1,
+-            0,
+-            2,
+-            0,
+-            10,
+-            2,
+-            0,
+-            1,
+-            1,
+-            0,
+-            0,
+-            1,
+-        )
+-    ]
++    metadata_upload, tile_upload = staging.uploads
++    assert metadata_upload[0] == np.int64 and tile_upload[0] == np.int32
++    assert metadata_upload[1] == (
++        segments[0].data_ptr(),
++        segments[1].data_ptr(),
++        2,
++        3,
++        0,
++        2,
++        2,
++        1,
++        0,
++        2,
++        0,
++        10,
++        2,
++        0,
++        1,
++        1,
++        0,
++        0,
++        1,
++    )
+ 
+     device_buf = _tensor(range(15), dtype=torch.uint8)
+     module.fused_pack_chunk_major_prepared(prepared, 0, device_buf)
+-- 
+2.43.0
+

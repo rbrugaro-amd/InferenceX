@@ -1,0 +1,202 @@
+From b0fe4a3545f0a625874c913fd2d13df0003940f1 Mon Sep 17 00:00:00 2001
+From: rbrugaro <>
+Date: Fri, 4 Dec 2026 17:14:30 +0000
+Subject: [PATCH 01/42] feat(kimi-k3.1): carry the DSpark window ring through
+ Mooncake P/D
+
+The released K3.1 DSpark draft keeps its sliding-window KV in the request's
+KDA state slot. Publish the ring's K/V and tag planes as slot regions after
+the KDA state, describe their TP split, keep the ReplaySSM cursor as the
+replicated KDA region by index, and lift the P/D refusal for Mooncake
+(MoRIIO and PP stay refused).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c9d33bc748c9269ab579d0f281d946311e036077)
+---
+ .../model_ops/attentions/kimi_mla_gdn_attn.py | 64 ++++++++++++++---
+ tests/test_dspark_window_ring.py              | 72 +++++++++++++++++++
+ 2 files changed, 125 insertions(+), 11 deletions(-)
+
+diff --git a/atom/model_ops/attentions/kimi_mla_gdn_attn.py b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+index 1658cbbd3..7a71fcb20 100644
+--- a/atom/model_ops/attentions/kimi_mla_gdn_attn.py
++++ b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+@@ -105,7 +105,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         It lives in the committed state slot and travels as a PAGE checkpoint
+         plane, so it needs the PAGE path, one slot per request (a rollback
+         slot set would leave it behind), and neither PP nor PCP, which no ring
+-        path covers. P/D moves `state_slot_regions`, which do not include it.
++        path covers. P/D over Mooncake moves it with the KDA state
++        (`state_slot_regions`); MoRIIO registers its own pools and has no ring.
+         """
+         from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
+ 
+@@ -120,14 +121,15 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             problems.append(f"PP {cfg.pipeline_parallel_size}")
+         if cfg.prefill_context_parallel_size != 1:
+             problems.append(f"PCP {cfg.prefill_context_parallel_size}")
+-        if resolve_pd_backend(cfg.kv_transfer_config) is not None:
+-            problems.append("P/D disaggregation")
++        connector = resolve_pd_backend(cfg.kv_transfer_config)
++        if connector not in (None, "mooncake"):
++            problems.append(f"P/D over {connector}")
+         if problems:
+             raise ValueError(
+                 "the released Kimi-K3.1 DSpark draft keeps its window in the "
+                 "Kimi-K3 KDA state slot, which needs PAGE checkpoints, ReplaySSM "
+-                "(one slot per request), PP=1, PCP=1 and no P/D; this "
+-                "deployment has " + ", ".join(problems)
++                "(one slot per request), PP=1, PCP=1 and P/D only over Mooncake; "
++                "this deployment has " + ", ".join(problems)
+             )
+ 
+     def _stage_ring_slots(self, batch, seqlens_q, rows, running_bs, group) -> None:
+@@ -271,12 +273,16 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             )
+ 
+         tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
+-        tensors.slot_region_tp_segments = self._kda_slot_tp_segments(
+-            len(tensors.slot_regions)
+-        )
+-        tensors.slot_region_tp_replicated = [False] * len(tensors.slot_regions)
+-        if self.replayssm and tensors.slot_regions:
+-            tensors.slot_region_tp_replicated[-1] = True
++        ring_segments = self._ring_slot_tp_segments()
++        num_kda = len(tensors.slot_regions) - len(ring_segments)
++        tensors.slot_region_tp_segments = self._kda_slot_tp_segments(num_kda) + [
++            segments for segments, _ in ring_segments
++        ]
++        tensors.slot_region_tp_replicated = [False] * num_kda + [
++            replicated for _, replicated in ring_segments
++        ]
++        if self.replayssm and num_kda:
++            tensors.slot_region_tp_replicated[num_kda - 1] = True
+         # Only a decode at a larger TP reads the split, but the layout is the
+         # model's and fixed by now: refuse here, on every deployment, rather
+         # than on the first mixed-TP transfer.
+@@ -734,6 +740,42 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         )
+         return out
+ 
++    def state_slot_regions(self):
++        """The KDA state's regions, then the window ring's K/V planes and its
++        tag plane, each `(plane, slot) + unit` like the state caches, so a
++        P/D transfer carries the draft's window with the state it belongs to."""
++        from atom.kv_transfer.disaggregation.types import KVTransferRegion
++
++        regions, num_slots = super().state_slot_regions()
++        if self.window_ring is None:
++            return regions, num_slots
++        for plane in (self.model_runner.dspark_ring_kv, self.model_runner.dspark_ring_tag):
++            assert plane.is_contiguous() and plane.shape[1] == num_slots, (
++                f"DSpark window ring plane {tuple(plane.shape)} does not share the "
++                f"state pool's {num_slots} slots"
++            )
++            unit = math.prod(plane.shape[2:]) * plane.element_size()
++            for layer in range(plane.shape[0]):
++                regions.append(
++                    KVTransferRegion(
++                        base_addr=plane.data_ptr() + layer * num_slots * unit,
++                        total_bytes=num_slots * unit,
++                        unit_bytes=unit,
++                    )
++                )
++        return regions, num_slots
++
++    def _ring_slot_tp_segments(self) -> list[tuple[tuple[int, ...] | None, bool]]:
++        """`(segments, replicated)` of each ring region `state_slot_regions`
++        appends: a K/V unit is `R` rows of this rank's KV heads, split by head
++        blocks like the draft's QKV projection; the tag plane is the same on
++        every rank."""
++        ring = self.window_ring
++        if ring is None:
++            return []
++        row = ring.kv_heads * ring.head_dim * ring.kv_dtype.itemsize
++        return [((row,) * ring.ring_tokens, False)] * (2 * ring.layers) + [(None, True)]
++
+     def relocate_state_slots(self, pairs) -> None:
+         """Move the tail with the KDA state it shares a slot group with.
+ 
+diff --git a/tests/test_dspark_window_ring.py b/tests/test_dspark_window_ring.py
+index dbc736911..e1e3dbf84 100644
+--- a/tests/test_dspark_window_ring.py
++++ b/tests/test_dspark_window_ring.py
+@@ -848,3 +848,75 @@ def test_the_cache_store_lands_each_row_at_its_ring_slot():
+     # Layer 0's planes and the untouched rows stay zero.
+     assert kv[:2].eq(0).all()
+     assert int(kv[2].ne(0).any(-1).any(-1).sum()) == len(pos)
++
++
++# --------------------------------------------------------------------------
++# P/D: the ring rides Mooncake's slot regions with the KDA state
++# --------------------------------------------------------------------------
++
++
++def _pd_builder(monkeypatch, connector="mooncake", slots=5):
++    kimi = gpu_stack_import("atom.model_ops.attentions.kimi_mla_gdn_attn")
++    gdn = gpu_stack_import("atom.model_ops.attentions.gdn_attn")
++    factory = gpu_stack_import("atom.kv_transfer.disaggregation.factory")
++    ring = _ring(window=10, k=4, page=4, kv_heads=2, head_dim=3, layers=2)
++    conv = torch.zeros(3, slots, 4, 6)
++    ssm = torch.zeros(3, slots, 2, 2, 2)
++    monkeypatch.setattr(gdn, "slot_indexed_caches", lambda runner, replayssm: [conv, ssm])
++    monkeypatch.setattr(factory, "resolve_pd_backend", lambda cfg: connector)
++    runner = types.SimpleNamespace(
++        dspark_ring_kv=torch.zeros(2 * ring.layers, slots, ring.ring_tokens, 2, 3),
++        dspark_ring_tag=torch.full((1, slots, ring.ring_tokens), -1, dtype=torch.int32),
++        replayssm_write_pos=torch.zeros(slots, dtype=torch.int32),
++        has_mla_indexer=True,
++        hf_text_config=types.SimpleNamespace(model_type="kimi_linear"),
++        config=types.SimpleNamespace(
++            kv_transfer_config={"kv_connector": connector},
++            pipeline_parallel_size=1,
++            prefill_context_parallel_size=1,
++            hf_config=types.SimpleNamespace(model_type="kimi_linear"),
++        ),
++    )
++    builder = object.__new__(kimi._KimiMLAGDNCommon)
++    builder.model_runner = runner
++    builder.replayssm = True
++    builder.window_ring = ring
++    builder._uses_paged_checkpoints = lambda: True
++    builder.slots_per_req = lambda: 1
++    builder._kda_slot_tp_segments = lambda n: [(7,)] * n
++    return kimi._KimiMLAGDNCommon, builder, ring, runner
++
++
++def test_pd_regions_carry_the_ring_after_the_kda_state(monkeypatch):
++    Common, builder, ring, runner = _pd_builder(monkeypatch)
++    regions, slots = Common.state_slot_regions(builder)
++    # conv and ssm for 3 KDA layers, the ReplaySSM cursor, then 2 K/V planes per
++    # draft layer and the tag plane.
++    assert slots == 5 and len(regions) == 6 + 1 + 2 * ring.layers + 1
++    kv_unit = ring.ring_tokens * 2 * 3 * 4
++    kv = runner.dspark_ring_kv
++    for plane, region in enumerate(regions[7:11]):
++        assert region.unit_bytes == kv_unit
++        assert region.total_bytes == slots * kv_unit
++        assert region.base_addr == kv.data_ptr() + plane * slots * kv_unit
++    tag = regions[11]
++    assert tag.base_addr == runner.dspark_ring_tag.data_ptr()
++    assert tag.unit_bytes == ring.ring_tokens * 4
++
++    tensors = Common._with_kda_disagg_regions(builder, types.SimpleNamespace(block_regions=[]))
++    # The cursor stays the one replicated KDA region though it is no longer last;
++    # K/V split by this rank's KV-head rows, the tags are the same on every rank.
++    assert tensors.slot_region_tp_replicated == [False] * 6 + [True] + [False] * 4 + [True]
++    assert tensors.slot_region_tp_segments[:7] == [(7,)] * 7
++    assert tensors.slot_region_tp_segments[7:11] == [(2 * 3 * 4,) * ring.ring_tokens] * 4
++    assert tensors.slot_region_tp_segments[11] is None
++
++
++def test_the_ring_follows_mooncake_pd_but_not_moriio(monkeypatch):
++    Common, builder, _, _ = _pd_builder(monkeypatch, connector="mooncake")
++    Common._check_window_ring(builder)
++    Common, builder, _, _ = _pd_builder(monkeypatch, connector=None)
++    Common._check_window_ring(builder)
++    Common, builder, _, _ = _pd_builder(monkeypatch, connector="moriio")
++    with pytest.raises(ValueError, match="P/D over moriio"):
++        Common._check_window_ring(builder)
+-- 
+2.43.0
+

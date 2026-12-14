@@ -1,0 +1,475 @@
+From 3d4117dec631770c93eb322e54b28874dc789291 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 09:21:37 +0000
+Subject: [PATCH 18/42] feat(kimi-k3 attn-res): run a site on some rows of a
+ step with the step's launch config (AttnRes.mix_rows)
+
+The attention-residual kernel is one program per token, but its launch config
+(num_warps etc.) is picked by the call's token count, and on the fp8-quant
+path a different warp count changes the fp32 reduction order and so the bits.
+A caller that runs one step's site on a subset of its rows (a TP rank's own
+rows of a row-sharded step) therefore needs the whole step's config to keep
+every row bit-identical.
+
+- `_apply_attn_res_impl` takes `config_tokens` (launch config as for that many
+  tokens) and `prefix_buffer` (a caller-owned [T, H] buffer the folded prefix
+  is written to, e.g. this rank's slice of a full-size tensor).
+- `apply_attn_res_rows`: the non-closing `apply_attn_res` launched directly,
+  for callers already inside an opaque op.
+- `AttnRes.mixes_rows` (static: the site always mixes and never closes a
+  block) and `AttnRes.mix_rows`, forward() on some rows of a step.
+
+No caller yet; behaviour of every existing path is unchanged (the new kwargs
+default to the old behaviour).
+
+Tests: CPU, the dispatch (config_tokens, num_blocks, quant dtype, out norm,
+prefix buffer reach the launch) and the argument checks; GPU
+(test_kimi_k3_attn_res_rows_gpu.py), each of 8 ranks' rows of a 4101/8192/
+8197-token step, bf16 and fp8, matches the whole-step launch byte for byte,
+scales included, and the prefix lands in the caller's buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b6285b49eb78e4518e7e6ee86f890498becaafb7)
+---
+ atom/model_ops/attention_residual.py          |  54 +++++++
+ atom/model_ops/kimi_k3/__init__.py            |   6 +-
+ atom/model_ops/kimi_k3/attention_residual.py  |  69 ++++++++-
+ tests/model_ops/test_kimi_k3_attn_res_rows.py | 137 ++++++++++++++++++
+ .../test_kimi_k3_attn_res_rows_gpu.py         |  91 ++++++++++++
+ 5 files changed, 354 insertions(+), 3 deletions(-)
+ create mode 100644 tests/model_ops/test_kimi_k3_attn_res_rows.py
+ create mode 100644 tests/model_ops/test_kimi_k3_attn_res_rows_gpu.py
+
+diff --git a/atom/model_ops/attention_residual.py b/atom/model_ops/attention_residual.py
+index 17bf2bf65..2fb16f1b2 100644
+--- a/atom/model_ops/attention_residual.py
++++ b/atom/model_ops/attention_residual.py
+@@ -223,6 +223,60 @@ class AttnRes(nn.Module):
+             _, prefix_sum = self.maybe_close_block(prefix_sum, block_residual)
+         return mixed, prefix_sum
+ 
++    @property
++    def mixes_rows(self) -> bool:
++        """Whether every forward() of this site mixes block candidates and
++        none closes a block: the case `mix_rows` covers. Static per site."""
++        closes = self.block_size is not None and self.layer_idx % self.block_size == 0
++        return (
++            self.enabled
++            and self.num_blocks is not None
++            and self.num_blocks > 0
++            and not closes
++        )
++
++    def mix_rows(
++        self,
++        prefix_sum: torch.Tensor,
++        block_residual: torch.Tensor,
++        add_hidden: torch.Tensor | None = None,
++        add_hidden2: torch.Tensor | None = None,
++        *,
++        config_tokens: int,
++        prefix_buffer: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
++        """forward() on some rows of a step of ``config_tokens`` tokens.
++
++        For a caller already inside an opaque op that runs this site on its
++        own rows only (a TP rank's share of a row-sharded step): the kernel is
++        launched directly, with the whole step's launch config, so every row
++        is bit-identical to the whole-step forward(). Only for a site whose
++        forward() always mixes (`mixes_rows`). ``prefix_buffer``, given
++        ``add_hidden``, receives the folded prefix in place of a new tensor.
++        """
++        if not self.mixes_rows:
++            raise ValueError("mix_rows needs a mixing, non-closing AttnRes site")
++        score_weight = self.score_weight
++        if score_weight is None:  # loader hook did not run (plugin hosts)
++            self.process_weights_after_loading()
++            score_weight = self.score_weight
++        from atom.model_ops.kimi_k3 import apply_attn_res_rows
++
++        return apply_attn_res_rows(
++            prefix_sum,
++            block_residual,
++            score_weight,
++            self.eps,
++            add_hidden,
++            None if self.out_norm is None else self.out_norm.weight,
++            self.out_eps,
++            add_hidden2,
++            self.out_quant_dtype,
++            self.num_blocks,
++            config_tokens=config_tokens,
++            prefix_buffer=prefix_buffer,
++        )
++
+     def window(self, block_residual: torch.Tensor | None) -> torch.Tensor | None:
+         """Materialize the candidate view for auxiliary extraction.
+ 
+diff --git a/atom/model_ops/kimi_k3/__init__.py b/atom/model_ops/kimi_k3/__init__.py
+index 72e1f7332..aae469d1c 100644
+--- a/atom/model_ops/kimi_k3/__init__.py
++++ b/atom/model_ops/kimi_k3/__init__.py
+@@ -9,12 +9,16 @@ from atom.model_ops.kimi_k3.activations import (
+     situ_and_mul_maybe_quant,
+     situ_and_mul_quant,
+ )
+-from atom.model_ops.kimi_k3.attention_residual import apply_attn_res
++from atom.model_ops.kimi_k3.attention_residual import (
++    apply_attn_res,
++    apply_attn_res_rows,
++)
+ from atom.model_ops.kimi_k3.kda_state import gather_kda_initial_state
+ from atom.model_ops.kimi_k3.quant import strided_per_token_quant
+ 
+ __all__ = [
+     "apply_attn_res",
++    "apply_attn_res_rows",
+     "gather_kda_initial_state",
+     "rmsnorm_gated",
+     "situ_and_mul",
+diff --git a/atom/model_ops/kimi_k3/attention_residual.py b/atom/model_ops/kimi_k3/attention_residual.py
+index 262d182ba..e707a5e55 100644
+--- a/atom/model_ops/kimi_k3/attention_residual.py
++++ b/atom/model_ops/kimi_k3/attention_residual.py
+@@ -246,6 +246,9 @@ def _apply_attn_res_impl(
+     quant_dtype: torch.dtype | None = None,  # folded: y = per-token quant(y)
+     num_blocks: int | None = None,
+     close_block: bool = False,
++    *,
++    config_tokens: int | None = None,
++    prefix_buffer: torch.Tensor | None = None,
+ ) -> (
+     tuple[torch.Tensor, torch.Tensor | None]
+     | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
+@@ -275,6 +278,14 @@ def _apply_attn_res_impl(
+     well, returning ``(y_quantized, y_scale, prefix_out)`` instead of
+     ``(y, prefix_out)``. It requires ``out_norm_weight``: quantizing an unnormed
+     mix would hand the consumer an activation on the wrong scale entirely.
++
++    ``config_tokens`` picks the launch config as if the step had that many
++    tokens (default: this call's own). A caller that runs one step's site on a
++    subset of its rows passes the step's count, so each row gets the same
++    reduction layout, hence the same bits, as in the whole-step launch.
++    ``prefix_buffer`` is a caller-owned ``[T, H]`` buffer (unit stride in H) the
++    folded prefix is written to instead of a new tensor; it needs
++    ``add_hidden`` and no ``close_block``.
+     """
+     T, B, H = block_residual.shape
+     if num_blocks is not None:
+@@ -314,12 +325,23 @@ def _apply_attn_res_impl(
+     hs = add_hidden.contiguous() if do_add else ps
+     hs2 = add_hidden2.contiguous() if do_add2 else ps
+     write_pref = do_add and not close_block
+-    pref = torch.empty_like(ps) if write_pref else ps
++    if prefix_buffer is not None:
++        if not write_pref:
++            raise ValueError("prefix_buffer needs add_hidden and no close_block")
++        if (
++            prefix_buffer.shape != ps.shape
++            or prefix_buffer.dtype != ps.dtype
++            or prefix_buffer.stride(-1) != 1
++        ):
++            raise ValueError("prefix_buffer must be a [T, H] prefix-dtype buffer")
++        pref = prefix_buffer
++    else:
++        pref = torch.empty_like(ps) if write_pref else ps
+ 
+     nw, ns, bl = (
+         _ATTN_RES_BF16_CONFIG
+         if ps.dtype == torch.bfloat16 and quant_dtype is None
+-        else _pick_attn_res_config(T)
++        else _pick_attn_res_config(T if config_tokens is None else config_tokens)
+     )
+     _attn_res_fused_kernel[(T,)](
+         block_residual,
+@@ -716,3 +738,46 @@ def apply_attn_res(
+         add_hidden2,
+         num_blocks,
+     )
++
++
++def apply_attn_res_rows(
++    prefix_sum: torch.Tensor,
++    block_residual: torch.Tensor,
++    score_weight: torch.Tensor,
++    eps: float,
++    add_hidden: torch.Tensor | None,
++    out_norm_weight: torch.Tensor | None,
++    out_eps: float,
++    add_hidden2: torch.Tensor | None,
++    quant_dtype: torch.dtype | None,
++    num_blocks: int | None,
++    *,
++    config_tokens: int,
++    prefix_buffer: torch.Tensor | None = None,
++) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
++    """`apply_attn_res` (non-closing) on some rows of a step of
++    ``config_tokens`` tokens, launched directly rather than through a custom op.
++
++    For a caller that is already inside an opaque op and runs one step's site
++    on a subset of its rows (a TP rank's own rows): ``config_tokens`` keeps the
++    whole step's launch config, so each row comes out bit for bit as in the
++    whole-step launch. ``prefix_buffer`` receives the folded prefix (see
++    `_apply_attn_res_impl`). Returns what `apply_attn_res` returns."""
++    out = _apply_attn_res_impl(
++        prefix_sum,
++        block_residual,
++        score_weight,
++        eps,
++        add_hidden,
++        out_norm_weight,
++        out_eps,
++        add_hidden2,
++        quant_dtype,
++        num_blocks,
++        config_tokens=config_tokens,
++        prefix_buffer=prefix_buffer,
++    )
++    if quant_dtype is not None:
++        y, y_scale, prefix_out = out
++        return (y, y_scale), prefix_out
++    return out
+diff --git a/tests/model_ops/test_kimi_k3_attn_res_rows.py b/tests/model_ops/test_kimi_k3_attn_res_rows.py
+new file mode 100644
+index 000000000..b11d9ce2f
+--- /dev/null
++++ b/tests/model_ops/test_kimi_k3_attn_res_rows.py
+@@ -0,0 +1,137 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""An attention-residual site run on some rows of a step (`AttnRes.mix_rows`,
++`apply_attn_res_rows`) keeps the whole step's launch config and writes its
++prefix where the caller asks. CPU: the dispatch and the argument checks."""
++
++import inspect
++from types import SimpleNamespace
++
++import pytest
++import torch
++from aiter_stub import atom_without_aiter
++
++
++@pytest.fixture(scope="module")
++def modules():
++    from torch._dynamo.backends.registry import lookup_backend
++
++    lookup_backend("eager")
++    with atom_without_aiter() as load:
++        yield SimpleNamespace(
++            ops=load("atom.model_ops.kimi_k3.attention_residual"),
++            package=load("atom.model_ops.kimi_k3"),
++            AttnRes=load("atom.model_ops.attention_residual").AttnRes,
++        )
++
++
++def _site(modules, layer_idx, block_size=4, enabled=True, out_norm=None):
++    norm = SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
++    proj = SimpleNamespace(weight=torch.ones(1, 8))
++    site = modules.AttnRes(
++        proj if enabled else None,
++        norm if enabled else None,
++        out_norm=out_norm,
++        enabled=enabled,
++        block_size=block_size,
++        layer_idx=layer_idx,
++    )
++    if enabled:
++        site.process_weights_after_loading()
++    return site
++
++
++@pytest.mark.parametrize(
++    "layer_idx,block_size,enabled,mixes",
++    [
++        (5, 4, True, True),  # mid-block, one closed slot
++        (4, 4, True, False),  # closes a block
++        (0, 4, True, False),  # closes, and no candidates yet
++        (3, 4, True, True),
++        (5, None, True, False),  # unbounded site: bank width decides at run time
++        (5, 4, False, False),  # residuals off
++    ],
++)
++def test_mixes_rows_is_the_mixing_non_closing_site(
++    modules, layer_idx, block_size, enabled, mixes
++):
++    site = _site(modules, layer_idx, block_size, enabled)
++    assert site.mixes_rows is mixes
++    if not mixes:
++        with pytest.raises(ValueError, match="mixing, non-closing"):
++            site.mix_rows(torch.ones(2, 8), torch.ones(2, 2, 8), config_tokens=16)
++
++
++@pytest.mark.parametrize("quant", [False, True])
++@pytest.mark.parametrize("add", [False, True])
++def test_mix_rows_launches_with_the_step_config(monkeypatch, modules, quant, add):
++    seen = []
++    signature = inspect.signature(modules.ops._apply_attn_res_impl)
++
++    def implementation(*args, **kwargs):
++        bound = signature.bind(*args, **kwargs)
++        bound.apply_defaults()
++        seen.append(bound.arguments)
++        x = args[0]
++        if quant:
++            return x.to(torch.float8_e4m3fn), x.new_ones(x.shape[0], 1), x + 1
++        return x * 2, x + 1
++
++    monkeypatch.setattr(modules.ops, "_apply_attn_res_impl", implementation)
++    out_norm = SimpleNamespace(weight=torch.full((8,), 2.0), variance_epsilon=1e-5)
++    site = _site(modules, 5, out_norm=out_norm)
++    monkeypatch.setattr(
++        type(site),
++        "out_quant_dtype",
++        property(lambda self: torch.float8_e4m3fn if quant else None),
++    )
++    x, bank = torch.ones(3, 8), torch.ones(3, 2, 8)
++    buffer = torch.empty(3, 8)
++    mixed, prefix = site.mix_rows(
++        x,
++        bank,
++        x if add else None,
++        x if add else None,
++        config_tokens=24,
++        prefix_buffer=buffer if add else None,
++    )
++    (args,) = seen
++    assert args["config_tokens"] == 24 and args["num_blocks"] == 2
++    assert args["prefix_sum"] is x and args["block_residual"] is bank
++    assert args["out_norm_weight"] is out_norm.weight and args["out_eps"] == 1e-5
++    assert args["score_weight"] is site.score_weight
++    assert args["quant_dtype"] == (torch.float8_e4m3fn if quant else None)
++    assert args["prefix_buffer"] is (buffer if add else None)
++    assert args["close_block"] is False
++    if quant:
++        assert mixed[0].dtype == torch.float8_e4m3fn and mixed[1].shape == (3, 1)
++    else:
++        assert torch.equal(mixed, x * 2)
++    assert torch.equal(prefix, x + 1)
++    assert modules.package.apply_attn_res_rows is modules.ops.apply_attn_res_rows
++
++
++def test_prefix_buffer_needs_an_add_and_the_prefix_layout(modules):
++    x, bank, weight = torch.ones(2, 8), torch.ones(2, 3, 8), torch.ones(8)
++    impl = modules.ops._apply_attn_res_impl
++    with pytest.raises(ValueError, match="needs add_hidden"):
++        impl(x, bank, weight, 1e-6, prefix_buffer=torch.empty(2, 8))
++    with pytest.raises(ValueError, match="needs add_hidden"):
++        impl(
++            x,
++            bank,
++            weight,
++            1e-6,
++            add_hidden=x,
++            num_blocks=1,
++            close_block=True,
++            prefix_buffer=torch.empty(2, 8),
++        )
++    for bad in (
++        torch.empty(3, 8),
++        torch.empty(2, 8, dtype=torch.bfloat16),
++        torch.empty(8, 2).t(),
++    ):
++        with pytest.raises(ValueError, match="prefix-dtype buffer"):
++            impl(x, bank, weight, 1e-6, add_hidden=x, prefix_buffer=bad)
+diff --git a/tests/model_ops/test_kimi_k3_attn_res_rows_gpu.py b/tests/model_ops/test_kimi_k3_attn_res_rows_gpu.py
+new file mode 100644
+index 000000000..e7506fd1c
+--- /dev/null
++++ b/tests/model_ops/test_kimi_k3_attn_res_rows_gpu.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""On the GPU: the attention-residual kernel run on each TP rank's rows of a
++step, with the step's launch config (`apply_attn_res_rows`), gives every row
++bit for bit what the whole-step launch gives it; the folded prefix lands in
++the caller's buffer."""
++
++import pytest
++import torch
++
++pytest.importorskip("aiter")
++pytest.importorskip("triton")
++
++from aiter import dtypes
++
++from atom.model_ops.kimi_k3.attention_residual import (
++    _apply_attn_res_impl,
++    apply_attn_res_rows,
++)
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available(), reason="ROCm GPU required"
++)
++
++HIDDEN = 7168
++BANK = 8
++WORLD = 8
++
++
++def _inputs(tokens, seed=7):
++    generator = torch.Generator().manual_seed(seed)
++
++    def randn(*shape, scale=1.0):
++        return (torch.randn(*shape, generator=generator) * scale).bfloat16().cuda()
++
++    return {
++        "bank": randn(tokens, BANK, HIDDEN),
++        "prefix": randn(tokens, HIDDEN),
++        "adds": [randn(tokens, HIDDEN), torch.zeros(tokens, HIDDEN).bfloat16().cuda()],
++        "score_weight": randn(HIDDEN, scale=0.01).float(),
++        "out_norm": randn(HIDDEN),
++    }
++
++
++def _bits(t):
++    return t.contiguous().view(torch.uint8)
++
++
++@pytest.mark.parametrize("quant", [False, True], ids=["bf16", "fp8"])
++@pytest.mark.parametrize("tokens", [4101, 8192, 8197])
++@pytest.mark.parametrize("num_blocks", [1, 5])
++def test_rank_rows_match_the_whole_step(tokens, quant, num_blocks):
++    x = _inputs(tokens)
++    quant_dtype = dtypes.fp8 if quant else None
++    args = (x["score_weight"], 1e-6)
++    full = _apply_attn_res_impl(
++        x["prefix"],
++        x["bank"],
++        *args,
++        add_hidden=x["adds"][0],
++        out_norm_weight=x["out_norm"],
++        add_hidden2=x["adds"][1],
++        quant_dtype=quant_dtype,
++        num_blocks=num_blocks,
++    )
++    y_full, prefix_full = full[0], full[-1]
++    scale_full = full[1] if quant else None
++    chunk = -(-tokens // WORLD)
++    prefix_buffer = torch.full_like(x["prefix"], float("nan"))
++    for rank in range(WORLD):
++        rows = slice(rank * chunk, min((rank + 1) * chunk, tokens))
++        mixed, prefix = apply_attn_res_rows(
++            x["prefix"][rows],
++            x["bank"][rows],
++            *args,
++            x["adds"][0][rows],
++            x["out_norm"],
++            1e-6,
++            x["adds"][1][rows],
++            quant_dtype,
++            num_blocks,
++            config_tokens=tokens,
++            prefix_buffer=prefix_buffer[rows],
++        )
++        assert prefix.data_ptr() == prefix_buffer[rows].data_ptr()
++        y = mixed[0] if quant else mixed
++        assert torch.equal(_bits(y), _bits(y_full[rows])), f"rank {rank} mix"
++        if quant:
++            assert torch.equal(mixed[1], scale_full[rows]), f"rank {rank} scale"
++    assert torch.equal(_bits(prefix_buffer), _bits(prefix_full))
+-- 
+2.43.0
+

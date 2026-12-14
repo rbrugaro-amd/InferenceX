@@ -1,0 +1,54 @@
+From 61b6d6ae455fb5191ba8631aa691e0a0fa2a1029 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 13:00:06 +0000
+Subject: [PATCH 27/42] test(kimi-k3): the host cu_seqlens wiring tests need a
+ GPU to import the model
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit bf1bcad63bd46c8d02cdb6c26a3795292ab93ba4)
+(cherry picked from commit f485b802c828b6c2fc9862f24cefc49245ed5fc8)
+---
+ tests/test_kda_host_cu_seqlens.py | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/tests/test_kda_host_cu_seqlens.py b/tests/test_kda_host_cu_seqlens.py
+index ffaa2df8c..1305caac4 100644
+--- a/tests/test_kda_host_cu_seqlens.py
++++ b/tests/test_kda_host_cu_seqlens.py
+@@ -6,10 +6,16 @@ the step has a host copy, and nothing new otherwise."""
+ import sys
+ import types
+ 
++import pytest
+ import torch
+ 
+ from atom.utils import envs
+ 
++# The Kimi-K3 model module's import probes the GPU arch (aiter Triton helpers).
++requires_gpu = pytest.mark.skipif(
++    not torch.cuda.is_available(), reason="kimi_k3.model needs a GPU to import"
++)
++
+ 
+ def _fake_kernel(monkeypatch):
+     calls = []
+@@ -39,6 +45,7 @@ def _layer():
+     return layer
+ 
+ 
++@requires_gpu
+ def test_run_kda_passes_the_host_copy_only_when_given(monkeypatch):
+     calls = _fake_kernel(monkeypatch)
+     layer = _layer()
+@@ -52,6 +59,7 @@ def test_run_kda_passes_the_host_copy_only_when_given(monkeypatch):
+     assert calls[-1]["cu_seqlens"] is cu
+ 
+ 
++@requires_gpu
+ def test_prefill_kda_hands_the_checkpoint_offsets_over(monkeypatch):
+     calls = _fake_kernel(monkeypatch)
+     layer = _layer()
+-- 
+2.43.0
+

@@ -1,0 +1,5 @@
+M,N,K,q_dtype_w
+256,4096,1536,torch.float8_e4m3fn
+512,4096,1536,torch.float8_e4m3fn
+4096,4096,1536,torch.float8_e4m3fn
+8192,4096,1536,torch.float8_e4m3fn

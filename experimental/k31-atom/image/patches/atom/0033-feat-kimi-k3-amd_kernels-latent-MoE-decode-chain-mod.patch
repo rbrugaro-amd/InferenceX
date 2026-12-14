@@ -1,0 +1,415 @@
+From 42448eded17d1dffe752eb679ae6ee3e9d6d4c6a Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 05:39:41 +0000
+Subject: [PATCH 33/42] feat(kimi-k3): amd_kernels latent-MoE decode chain
+ module (ATOM_K3_AKR_MOE)
+
+atom/models/kimi_k3/akr_moe.py binds one KimiSparseMoeBlock to vLLM's
+"kdamoe" MoE layer entries (Inferact/amd-kernels latent_moe_common +
+gemm.bf16_common, FlyDSL >= 0.5.5): fused router + sigmoid/bias top-16 +
+BM16 sort aux, latent down projection with the MXFP4 quant in its epilogue,
+one routed-experts kernel (stage 1 + act + stage 2, slot sum) with the
+shared experts forked on the block's alt stream, latent all-reduce + RMSNorm
++ this rank's 896-column up-projection shard added into the shared partial,
+and one final all-reduce. No weight copies: the experts are read as views of
+the Mxfp4MoEMethod preshuffled parameters (byte-identical to amd_kernels'
+MoeWeights.from_checkpoint layout, checked by the GPU test), the up
+projection as the rank's row shard. Any bind failure (an entry's blocker,
+GU interleave, a swizzle) keeps the production path, logged once.
+
+Flags (default off): ATOM_K3_AKR_MOE, ATOM_K3_AKR_MOE_MAX_M (192).
+Not wired into the model yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7aa3c617a4ad969f03c674c315d92601c8e66ecc)
+---
+ atom/models/kimi_k3/akr_moe.py       | 260 +++++++++++++++++++++++++++
+ atom/utils/envs.py                   |   9 +
+ docs/environment_variables.md        |   2 +
+ tests/models/test_kimi_k3_akr_moe.py |  73 ++++++++
+ 4 files changed, 344 insertions(+)
+ create mode 100644 atom/models/kimi_k3/akr_moe.py
+ create mode 100644 tests/models/test_kimi_k3_akr_moe.py
+
+diff --git a/atom/models/kimi_k3/akr_moe.py b/atom/models/kimi_k3/akr_moe.py
+new file mode 100644
+index 000000000..41eda73c1
+--- /dev/null
++++ b/atom/models/kimi_k3/akr_moe.py
+@@ -0,0 +1,260 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""Kimi-K3.1 latent-MoE decode chain on the amd_kernels entries (``ATOM_K3_AKR_MOE``,
++default off): vLLM's "kdamoe" MoE layer (``vllm/models/kimi_k3/amd/akr_moe.py``,
++Inferact/amd-kernels ``moe/latent_moe_common`` + ``gemm/bf16_common``, Apache-2.0,
++FlyDSL) on ATOM's production (non-mono) decode path, TP8, up to
++``ATOM_K3_AKR_MOE_MAX_M`` rows:
++
++  router GEMM + sigmoid/bias top-16 + BM16 sort aux, one launch
++     (``router_sigmoid_bias_topk``, ``moe_sort_from_aux``)
++  -> latent down projection with the MXFP4 activation quant in its epilogue
++     (``bf16_latent_down_mxfp4_quant``)
++  -> shared experts fork (ATOM's ``KimiMLP``, TP partial, on ``alt_stream``)
++  -> routed experts, stage 1 + SiTUv2 + stage 2, slot sum (``mxfp4_moe_experts``)
++  -> shared experts join (before the 8-rank tail kernel: nothing may run on
++     another stream while its workgroups spin)
++  -> latent all-reduce + RMSNorm + this rank's 896-column up-projection shard,
++     added in place into the shared partial (``allreduce_latent_rmsnorm_up_proj``)
++  -> one all-reduce of the [M, 7168] sum (ATOM's custom all-reduce).
++
++ATOM's production path instead runs ~12 kernels here (router GEMM, top-k, two
++sorting launches, the down GEMM, the activation quant + sort, the two expert
++stages, the latent all-reduce, RMSNorm, the replicated [7168 x 3584] up
++projection) plus the shared experts' own all-reduce on the alt stream.
++
++Weights: no copies. The router and down-projection weights are read in the
++checkpoint (row) layout, the experts' as views of the aiter-layout parameters
++``FusedMoE`` holds, the up projection as this rank's row shard of the replicated
++weight. A layer whose weights an entry rejects (its ``*_blocker``) keeps the
++production path, logged once. The kernels need gfx950 and FlyDSL >= 0.5.5, and
++``amd_kernels`` importable (a mount of the Inferact/amd-kernels checkout).
++"""
++
++import logging
++import os
++
++import torch
++
++logger = logging.getLogger("atom")
++
++MAX_M = 192
++UP_ROWS = 896  # hidden / TP: the up-projection shard a rank owns
++_LOGGED: set = set()
++
++
++def enabled() -> bool:
++    return os.environ.get("ATOM_K3_AKR_MOE", "0") == "1"
++
++
++def max_rows() -> int:
++    """Rows up to which a layer runs the chain (``ATOM_K3_AKR_MOE_MAX_M``, 1 .. 192;
++    default 192)."""
++    try:
++        return max(1, min(MAX_M, int(os.environ.get("ATOM_K3_AKR_MOE_MAX_M", MAX_M))))
++    except ValueError:
++        return MAX_M
++
++
++def _log_once(key: str, msg: str, *args) -> None:
++    if key not in _LOGGED:
++        _LOGGED.add(key)
++        logger.info(msg, *args)
++
++
++def _lib():
++    from amd_kernels.moe import latent_moe_common
++
++    return latent_moe_common
++
++
++def _gemm():
++    from amd_kernels.gemm import bf16_common
++
++    return bf16_common
++
++
++# device index -> the latent tail communicator (one per rank, collective to build)
++_COMM: dict = {}
++# (device index, rows) -> the router's sort aux (shared by the layers: they run in order)
++_AUX: dict = {}
++# device index -> [MAX_M, H] zeros: the chain's "shared" return (``deferred``)
++_ZEROS: dict = {}
++
++
++def _zeros(device, hidden: int) -> torch.Tensor:
++    z = _ZEROS.get(device.index)
++    if z is None:
++        z = _ZEROS[device.index] = torch.zeros(
++            MAX_M, hidden, dtype=torch.bfloat16, device=device
++        )
++    return z
++
++
++def _comm(device):
++    comm = _COMM.get(device.index)
++    if comm is None:
++        from aiter.dist.parallel_state import get_tp_group
++
++        tp = get_tp_group()
++        comm = _lib().prepare_latent_tail_comm(
++            tp.rank_in_group,
++            tp.cpu_group,
++            device,
++            up_rows=UP_ROWS,
++            latent=3584,
++        )
++        _COMM[device.index] = comm
++    return comm
++
++
++def _aux(gate_w: torch.Tensor, m: int, topk: int) -> dict:
++    key = (gate_w.device.index, m)
++    aux = _AUX.get(key)
++    if aux is None:
++        aux = _AUX[key] = _lib().router_aux(
++            gate_w, m, gate_w.device, topk=topk, zero_moe_buf=False
++        )
++    return aux
++
++
++class LayerChain:
++    """One ``KimiSparseMoeBlock``'s views for the chain, or the reason it cannot
++    run it (``reason``)."""
++
++    def __init__(self, moe) -> None:
++        self.reason = None
++        try:
++            self._bind(moe)
++        except Exception as e:  # noqa: BLE001 - any failure keeps the production path
++            self.reason = f"{type(e).__name__}: {e}"
++
++    def _bind(self, moe) -> None:
++        lib = _lib()
++        if not lib.available():
++            raise RuntimeError("needs gfx950 with FlyDSL")
++        if moe.tp_size != 8 or not moe.use_latent_moe or moe.shared_experts is None:
++            raise RuntimeError("needs TP8 latent MoE with shared experts")
++        if moe.routed_expert_norm is None:
++            raise RuntimeError("needs the latent RMSNorm")
++        ex = moe.experts
++        qm = getattr(ex, "quant_method", None)
++        # the aiter layouts (shuffle_weight / e8m0_shuffle) the entries read:
++        # Mxfp4MoEMethod's FlyDSL-path preshuffle on gfx950, not GUGU rows
++        if type(qm).__name__ != "Mxfp4MoEMethod" or getattr(
++            qm, "is_guinterleave", False
++        ):
++            raise RuntimeError(
++                f"experts {type(qm).__name__}: needs Mxfp4MoEMethod, no GU interleave"
++            )
++        if getattr(ex, "w13_swizzle_layout", None) is not None:
++            raise RuntimeError("experts swizzled for another kernel")
++        w = (ex.w13_weight, ex.w13_weight_scale, ex.w2_weight, ex.w2_weight_scale)
++        self.weights = lib.prepare_moe_weights(*(t.data for t in w))
++        why = self.weights if isinstance(self.weights, str) else None
++        if why:  # the entry's reason
++            raise RuntimeError(why)
++        self.gate_w = moe.gate.weight.data
++        self.bias = moe.gate.e_score_correction_bias.data
++        self.topk = moe.top_k
++        why = lib.router_sigmoid_bias_topk_weight_blocker(
++            self.gate_w, self.bias, topk=self.topk
++        )
++        if why:
++            raise RuntimeError(why)
++        self.down_w = moe.routed_expert_down_proj.weight.data
++        why = _gemm().bf16_latent_down_mxfp4_quant_weight_reason(self.down_w)
++        if why:
++            raise RuntimeError(why)
++        up = moe.routed_expert_up_proj.weight.data
++        if up.dtype != torch.bfloat16 or tuple(up.shape) != (moe.hidden_dim, 3584):
++            raise RuntimeError(
++                f"up_proj {up.dtype} {tuple(up.shape)}, needs bf16 [H, 3584]"
++            )
++        from aiter.dist.parallel_state import get_tp_group
++
++        self.rank = get_tp_group().rank_in_group
++        self.up_w = up[self.rank * UP_ROWS : (self.rank + 1) * UP_ROWS]
++        self.norm_w = moe.routed_expert_norm.weight.data
++        self.eps = float(moe.routed_expert_norm.eps)
++        self.comm = _comm(self.up_w.device)
++        why = self.comm if isinstance(self.comm, str) else None
++        if why:
++            raise RuntimeError(why)
++        self.zeros = _zeros(self.up_w.device, moe.hidden_dim)
++
++    def eligible(self, x: torch.Tensor) -> bool:
++        return (
++            self.reason is None
++            and x.dtype == torch.bfloat16
++            and x.ndim == 2
++            and 1 <= x.shape[0] <= max_rows()
++        )
++
++    def deferred(self, m: int) -> torch.Tensor:
++        """The (all-zero, read-only) second return of a block whose callers take
++        two tensors (``KimiSparseMoeBlock.forward`` -> the next AttnRes's
++        ``add_hidden2``; the post-attention op's schema has no optional): the
++        chain's first return is already the whole output."""
++        return self.zeros[:m]
++
++    def forward(self, moe, x: torch.Tensor) -> torch.Tensor:
++        """The routed + shared output of the layer, [M, H] bf16, all-reduced."""
++        from aiter.dist.communication_op import tensor_model_parallel_all_reduce
++
++        lib, gl = _lib(), _gemm()
++        m = x.shape[0]
++        x = x.contiguous()
++        aux = _aux(self.gate_w, m, self.topk)
++        lib.router_sigmoid_bias_topk(
++            x, self.gate_w, self.bias, 1.0, topk=self.topk, shuffled=False, aux=aux
++        )
++        sort = lib.moe_sort_from_aux(aux, weights=self.weights)
++        codes, scales = gl.bf16_latent_down_mxfp4_quant(x, self.down_w, shuffled=False)
++        # the shared experts fork after the down projection: its placement-
++        # sensitive kernel (and the router) never run beside them (as vLLM)
++        current = torch.cuda.current_stream()
++        alt = moe.alt_stream
++        if alt is not None:
++            alt.wait_stream(current)
++            with torch.cuda.stream(alt):
++                shared = moe.shared_experts(x)
++        else:
++            shared = moe.shared_experts(x)
++        routed = lib.mxfp4_moe_experts(codes, scales, self.weights, sort, reduce=True)
++        if alt is not None:
++            # join before the 8-rank tail kernel spins: no aux-stream kernel may
++            # be in flight beside it (co-residency), and it reads ``shared``
++            current.wait_stream(alt)
++            shared.record_stream(current)
++        lib.allreduce_latent_rmsnorm_up_proj(
++            self.comm,
++            routed,
++            self.norm_w,
++            self.up_w,
++            shared.narrow(1, self.rank * UP_ROWS, UP_ROWS),
++            None,
++            self.eps,
++        )
++        return tensor_model_parallel_all_reduce(shared)
++
++
++def layer_chain(moe) -> LayerChain | None:
++    """The block's chain (bound on first use, collective: every rank reaches a
++    layer's first decode step together), or None when the switch is off."""
++    if not enabled():
++        return None
++    chain = getattr(moe, "_akr_chain", None)
++    if chain is None:
++        chain = moe._akr_chain = LayerChain(moe)
++        if chain.reason is not None:
++            _log_once(
++                "akr:" + chain.reason,
++                "Kimi-K3 akr MoE chain off for %s: %s",
++                moe.prefix,
++                chain.reason,
++            )
++        else:
++            _log_once("akr:on", "Kimi-K3 akr MoE chain on (up to %d rows)", max_rows())
++    return chain
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 418208e1e..62d3aa69a 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -846,6 +846,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # Fused decode for measured model/deployment/step geometries. Unsupported
+     # configurations and forwards keep the production path. 0 disables it.
+     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
++    # Kimi-K3.1 TP8 latent-MoE decode on the amd_kernels chain
++    # (`kimi_k3/akr_moe.py`, vLLM's "kdamoe" MoE layer): fused router + top-16 +
++    # sort, latent down projection + MXFP4 quant, one routed-experts kernel with
++    # the shared experts on the alt stream, latent all-reduce + RMSNorm +
++    # up-projection shard, one final all-reduce. Needs `amd_kernels` importable
++    # (Inferact/amd-kernels) and FlyDSL >= 0.5.5. Off (default): production MoE.
++    "ATOM_K3_AKR_MOE": lambda: os.getenv("ATOM_K3_AKR_MOE", "0") == "1",
++    # With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes, 1 .. 192.
++    "ATOM_K3_AKR_MOE_MAX_M": lambda: int(os.getenv("ATOM_K3_AKR_MOE_MAX_M", "192")),
+     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
+     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
+     # with with_indexer=True), which does index Q/K/W projection, paged FP8
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index f29cc0aa9..561da1f56 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -254,6 +254,8 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
+ | **ATOM_MONO_ENABLE** | bool | 1 (true) | Enable fused decode for supported GLM-5.2, Kimi-K3, MiniMax-M3, DeepSeek-V4.1, and Qwen3.8-Flash-Next deployments and step geometries, and the shared mono LM head (`atom/mono/lm_head`) on a drafted model's verify steps. Unsupported configurations and forwards keep the production path; `0` disables every Mono runner and the shared head (the verify then picks with ATOM's Triton head). Qwen3.8-Flash-Next (Quark MXFP4, TP1, MTP3) runs either GDN verify (ReplaySSM by default, or classic with `ATOM_ENABLE_REPLAYSSM=0`); see `recipes/Qwen3.8-Flash-Next-Mono-Program.md`. |
+ | **ATOM_MONO_MLA_POST** | bool | 1 (true) | Kimi-K3 only. On each full-attention (MLA) layer whose K2 runs, the v-up BMM, `g_proj`, `sigmoid` and `mul` (four kernels between the MLA decode and K2) become K2's first stage: 96 tasks of 16 core columns (on the AttnRes CTAs, the CTAs with one o_proj task and those with no router / shared-expert GEMV), handed to every CTA's o_proj through one tagged mailbox pair per task. No new launch, no grid barrier. Steps up to 16 rows; wider steps keep the unfused path. Needs `g_proj` and `kv_b_proj` in the FP8 online quant (per-token FP8 `g_proj`, the FP8 v-up BMM) and the plain TP8 / DCP-1 non-sparse decode path; a layer that does not fit (a DSA layer, say) keeps its unfused tail. The two GEMMs sum the same FP8 products in a different order than the production kernels, so the result is **not** bit-identical (the sigmoid and the roundings are). `0` turns it off and builds K2 exactly as the unfused path does. Any value but `0` / `1` fails the load. |
+ | **ATOM_MONO_MLA_PREP** | bool | 1 (true) | Kimi-K3 only. On each full-attention (MLA) layer M whose previous layer runs K2, layer M's prep runs as tail stages of K2(M-1), reading layer M-1's output from K2's own final all-reduce: the attention seam -- the prefix update, the AttnRes mix, `input_layernorm` and its per-token FP8 activation (`_attn_res_fused_kernel`), on the AttnRes CTAs; `fused_qkv_a_proj` (an FP8 GEMV on 132 CTAs) and its q_a / kv_a RMSNorm + per-token q quant (aiter's kernel operation for operation); `q_b_proj` (FP8 GEMV), the absorb BMM (triton's per-token prequant), the rope and the FP8 KV-cache row and `q_out` writes (aiter's rope kernel bit for bit given its inputs). The MLA decode then starts from the stage's `q_out`. Steps up to 16 rows; wider steps, steps whose seam sums do not fit K2's LDS (16 rows on a seam of 7+ blocks), and layers the stages cannot reproduce (a seam that does not fold the per-token FP8 quant, a DSA layer, a non-FP8 KV cache or `q_out`), keep the production prep. Needs the plain DCP-1 non-sparse FP8 MLA path. Not bit-identical: the seam's row reductions are split differently (as in every mono seam) and the three GEMMs sum in another order; the norms, the rope and the KV rows match their production kernels given equal inputs. It changes the step's graph-pool layout inside the attention (the production q_a / kv_a / q_b temporaries are not allocated). `0` turns it off. Any value but `0` / `1` fails the load. |
++| **ATOM_K3_AKR_MOE** | bool | 0 | Kimi-K3.1 TP8 decode: run each latent-MoE layer of a step up to ATOM_K3_AKR_MOE_MAX_M rows on the amd_kernels (Inferact/amd-kernels, FlyDSL) chain vLLM uses: fused router + top-16 + sort, latent down projection with the MXFP4 quant fused, one routed-experts kernel with the shared experts on the alt stream, latent all-reduce + RMSNorm + this rank's up-projection shard, then one all-reduce. Needs `amd_kernels` importable and FlyDSL >= 0.5.5; a layer an entry rejects keeps the production path (logged once). |
++| **ATOM_K3_AKR_MOE_MAX_M** | int | 192 | With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes (1 .. 192). |
+ 
+ ### MiniMax-M3
+ 
+diff --git a/tests/models/test_kimi_k3_akr_moe.py b/tests/models/test_kimi_k3_akr_moe.py
+new file mode 100644
+index 000000000..b30b033e3
+--- /dev/null
++++ b/tests/models/test_kimi_k3_akr_moe.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""``ATOM_K3_AKR_MOE`` (kimi_k3/akr_moe.py): off by default, its row cap, and --
++on a gfx950 GPU with amd_kernels importable -- that the routed experts' weights
++ATOM's Mxfp4MoEMethod preshuffles are byte for byte the layout the amd_kernels
++experts entry reads (its own ``MoeWeights.from_checkpoint`` shuffles)."""
++
++import pytest
++import torch
++
++from atom.models.kimi_k3 import akr_moe
++
++
++def test_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_K3_AKR_MOE", raising=False)
++    assert not akr_moe.enabled()
++
++    class Block:
++        prefix = "model.layers.3.block_sparse_moe"
++
++    assert akr_moe.layer_chain(Block()) is None
++
++
++@pytest.mark.parametrize(
++    ("raw", "rows"), [(None, 192), ("128", 128), ("0", 1), ("500", 192), ("x", 192)]
++)
++def test_max_rows(monkeypatch, raw, rows):
++    if raw is None:
++        monkeypatch.delenv("ATOM_K3_AKR_MOE_MAX_M", raising=False)
++    else:
++        monkeypatch.setenv("ATOM_K3_AKR_MOE_MAX_M", raw)
++    assert akr_moe.max_rows() == rows
++
++
++def _gpu_with_amd_kernels():
++    if not torch.cuda.is_available():
++        return False
++    if "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
++        return False
++    try:
++        import amd_kernels.moe.mxfp4_h3584_i3072_e896_top16  # noqa: F401
++    except ImportError:
++        return False
++    return True
++
++
++@pytest.mark.skipif(not _gpu_with_amd_kernels(), reason="gfx950 + amd_kernels")
++def test_atom_mxfp4_preshuffle_is_the_amd_kernels_layout():
++    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
++    from amd_kernels.moe.mxfp4_h3584_i3072_e896_top16.host import MoeWeights
++
++    E, I2, H = 896, 768, 3584
++    g = torch.Generator(device="cuda").manual_seed(0)
++
++    def u8(*shape, lo=0, hi=256):
++        return torch.randint(
++            lo, hi, shape, generator=g, dtype=torch.uint8, device="cuda"
++        )
++
++    w13, s13 = u8(E, I2, H // 2), u8(E, I2, H // 32, lo=118, hi=124)
++    w2, s2 = u8(E, H, I2 // 4), u8(E, H, 12, lo=118, hi=124)
++    ref = MoeWeights.from_checkpoint(w13, s13, w2, s2)
++    fp4 = torch.float4_e2m1fn_x2
++    # Mxfp4MoEMethod.process_weights_after_loading, the FlyDSL fused_moe path
++    flat = {"experts_cnt": E, "is_guinterleave": False}
++    a13 = moe_shuffle_weight(w13.view(fp4), gate_up=True, **flat)
++    a2 = moe_shuffle_weight(w2.view(fp4), gate_up=False, **flat)
++    as13 = moe_shuffle_scale(s13.reshape(-1, s13.shape[-1]), E, False, gate_up=True)
++    as2 = moe_shuffle_scale(s2.reshape(-1, s2.shape[-1]), E, False, gate_up=False)
++    got = MoeWeights.from_shuffled(a13, as13, a2, as2)
++    for name in ("w13", "s13", "w2", "s2"):
++        assert torch.equal(getattr(ref, name), getattr(got, name)), name
+-- 
+2.43.0
+

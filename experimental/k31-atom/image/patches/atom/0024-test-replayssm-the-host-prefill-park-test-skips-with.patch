@@ -1,0 +1,39 @@
+From ff10e464fd83be83378f1500a4b2d955e6c0ca04 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 12:58:05 +0000
+Subject: [PATCH 24/42] test(replayssm): the host prefill park test skips
+ without a GPU, as the other GDN tests
+
+gdn_attn's import probes the GPU arch through aiter's Triton helpers, so the
+module cannot be collected in a CPU-only container.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2afd5ac7cfcbea932dd4c0d77c2a7a077c7119a7)
+(cherry picked from commit 8293a04da40094bd4664f9275370a4f42bc13483)
+---
+ tests/test_replayssm_host_prefill_park.py | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/tests/test_replayssm_host_prefill_park.py b/tests/test_replayssm_host_prefill_park.py
+index 12ac6495a..0f5bc8ea4 100644
+--- a/tests/test_replayssm_host_prefill_park.py
++++ b/tests/test_replayssm_host_prefill_park.py
+@@ -10,8 +10,12 @@ import numpy as np
+ import pytest
+ import torch
+ 
+-from atom.model_ops.attentions.gdn_attn import GDNStateMixin
+-from atom.utils import envs
++if not torch.cuda.is_available():
++    # gdn_attn's import probes the GPU arch (aiter Triton), as the other GDN tests.
++    pytest.skip("gdn_attn needs a GPU to import", allow_module_level=True)
++
++from atom.model_ops.attentions.gdn_attn import GDNStateMixin  # noqa: E402
++from atom.utils import envs  # noqa: E402
+ 
+ 
+ def _builder(slots, num_slots=8):
+-- 
+2.43.0
+

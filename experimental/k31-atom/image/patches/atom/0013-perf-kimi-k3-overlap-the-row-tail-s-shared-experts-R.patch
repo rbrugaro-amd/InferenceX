@@ -1,0 +1,222 @@
+From 27cd79dd885a2c037c13942f213ada72fdcddbb7 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 05:40:02 +0000
+Subject: [PATCH 13/42] perf(kimi-k3): overlap the row tail's shared experts +
+ RS on the alt stream (ATOM_K3_ROW_TAIL_SHARED_OVERLAP, default off)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In the TP8 row-sharded prefill tail every MoE layer runs, serially on the
+compute stream: router gate -> latent down -> routed experts -> routed RS ->
+routed norm/up -> shared experts -> shared RS. The shared branch (fp8 GEMMs
+plus a 117 MB reduce-scatter at 8K tokens) does not depend on the routed one.
+
+With ATOM_K3_ROW_TAIL_SHARED_OVERLAP=1, `row_sharded_moe` forks the shared
+experts and their reduce-scatter onto the MoE alt stream (the one dual-stream
+MoE already uses) and runs router -> down -> routed experts on the main
+stream meanwhile. The shared reduce-scatter is issued before the routed one
+on every rank and the main stream waits for it before its own, so the TP
+communicator never carries two collectives at once (this holds for NCCL and
+for every ATOM_K3_ROW_TAIL_COMM backend). Same kernels on the same inputs: the
+layer output is unchanged. Needs the alt stream and experts that allow a
+concurrent shared stream (`allows_concurrent_shared_stream`); the row tail is
+never graph-captured.
+
+Profile basis (notes/TP8_DCP8_PREFILL_PROFILE_AND_TUNING_2026-12-10.md §4 #1a):
+about 0.47 of 1.14 ms per layer can hide, -8 to -10% per 8K step on NCCL;
+less once the collectives themselves are faster.
+
+Tests (CPU): the layer with the overlap on matches it off bit for bit, with
+the stream waits and the collective order checked; the constructor flag.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit cf934a6838f0931d9235fdf56a971d6bfc51737a)
+---
+ atom/models/kimi_k3/model.py          | 32 +++++++++-
+ atom/utils/envs.py                    |  5 ++
+ docs/environment_variables.md         |  1 +
+ tests/models/test_kimi_k3_row_tail.py | 84 +++++++++++++++++++++++++++
+ 4 files changed, 120 insertions(+), 2 deletions(-)
+
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index c7a435e12..2e75cde3f 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -507,6 +507,14 @@ class KimiSparseMoeBlock(nn.Module):
+             and self.tp_size == _MOE_ROW_SHARD_TP_SIZE
+             and not tbo_enabled
+         )
++        # Row tail: shared experts and their reduce-scatter on alt_stream,
++        # overlapped with router -> latent down -> routed experts.
++        self._row_tail_shared_overlap = (
++            self.row_shardable
++            and self.alt_stream is not None
++            and envs.ATOM_K3_ROW_TAIL_SHARED_OVERLAP
++            and self.experts.allows_concurrent_shared_stream
++        )
+         if self._use_dual_stream:
+             # Register self so `maybe_dual_stream_split_forward` can look this module up
+             # by prefix from static_forward_context (the op is Dynamo-opaque).
+@@ -651,12 +659,32 @@ class KimiSparseMoeBlock(nn.Module):
+         prefix_rows: torch.Tensor,
+     ) -> torch.Tensor:
+         """Scatter routed/shared partials, normalize and project local rows,
+-        fold prefix/routed/shared in FP32, then cast once and gather."""
++        fold prefix/routed/shared in FP32, then cast once and gather.
++
++        With `_row_tail_shared_overlap` the shared experts and their
++        reduce-scatter run on `alt_stream` while the main stream runs the
++        router, latent down-projection and routed experts. The shared
++        reduce-scatter is then issued before the routed one on every rank,
++        and the main stream waits for it before its own, so collectives on
++        the TP communicator never run concurrently. Same kernels, same
++        inputs: the result is unchanged."""
++        overlap = getattr(self, "_row_tail_shared_overlap", False)
++        if overlap:
++            current = torch.cuda.current_stream()
++            alt = self.alt_stream
++            alt.wait_stream(current)
++            with torch.cuda.stream(alt):
++                shared_output = rows.scatter(self.shared_experts(hidden_states))
+         router_logits = self.gate(hidden_states)
+         routed_input = self.routed_expert_down_proj(hidden_states)
+         routed_output = self.experts(routed_input, router_logits)
++        if overlap:
++            # hidden_states (read on alt) is freed on `current`, after this.
++            current.wait_stream(alt)
++            shared_output.record_stream(current)
+         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
+-        shared_output = rows.scatter(self.shared_experts(hidden_states))
++        if not overlap:
++            shared_output = rows.scatter(self.shared_experts(hidden_states))
+         # Match apply_attn_res's order without mutating the caller's prefix.
+         output = prefix_rows.to(dtype=torch.float32, copy=True)
+         output.add_(routed_output)
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index bd42e0026..ca3b69279 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1406,6 +1406,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_K3_ROW_TAIL_MAX_BYTES": lambda: _nonnegative_int_env(
+         "ATOM_K3_ROW_TAIL_MAX_BYTES", 256 << 20
+     ),
++    # Kimi-K3 row tail: run the shared experts and their reduce-scatter on the
++    # MoE alt stream, overlapped with router -> latent down -> routed experts.
++    "ATOM_K3_ROW_TAIL_SHARED_OVERLAP": lambda: _flag_env(
++        "ATOM_K3_ROW_TAIL_SHARED_OVERLAP", "0"
++    ),
+     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
+     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
+     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index ea4e9f16a..432d5d8e0 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -356,6 +356,7 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
+ | **ATOM_K3_ROW_TAIL_FLY_LEVEL** | str | fp | `ATOM_K3_ROW_TAIL_COMM=fly`: wire level of the reduce-scatters: `fp` (exact bf16, fp32 sum in rank order), `int8`, `int6` or `int4` (groups of 16, lossy). |
+ | **ATOM_K3_ROW_TAIL_FLY_AG_QUANT** | bool | 0 (false) | `ATOM_K3_ROW_TAIL_COMM=fly` with a quantized level: also quantize the all-gather of the normalized MoE input. The residual all-gather is always exact. |
+ | **ATOM_K3_ROW_TAIL_MAX_BYTES** | int | 268435456 | `ATOM_K3_ROW_TAIL_COMM=fly`: largest full tensor (reduce-scatter input, all-gather output) the FlyDSL path takes; larger calls fall back. An 8192 x 7168 bf16 step is 117 MB. |
++| **ATOM_K3_ROW_TAIL_SHARED_OVERLAP** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: run the shared experts and their reduce-scatter on the MoE alt stream while the main stream runs the router, latent down-projection and routed experts. The shared reduce-scatter is issued before the routed one and the main stream waits for it first, so the TP collectives stay serialized; the output is unchanged. Needs the alt stream and experts that allow a concurrent shared stream; whichever `ATOM_K3_ROW_TAIL_COMM` backend is set carries the reduce-scatter. |
+ | **ATOM_GRAPH_SIDE_STREAMS** | bool | 1 (true); 0 when `GPU_MAX_HW_QUEUES` > 4 on MI355X (gfx950) | `0` records every CUDA graph on one stream: in a graph window (the capture loop, its warmup forward included, or any other stream capture) the dual-stream MoE fork (shared experts on `alt_stream`), DeepSeek-V4's compressor forks (`alt_stream`, `indexer_stream`), the Engram lookup (`EngramStaging`'s side stream) and every `side_stream` region (DeepSeek-V4.1's compressor and indexer in a whole-forward graph) run inline on the capture stream. Eager forwards keep their side streams, and so do a token graph's eager regions, which run between its segments rather than in them. HIP replays each recorded branch on a parallel stream bound to one of `GPU_MAX_HW_QUEUES` hardware queues; on MI355X, a branch whose queue shares a command-processor pipe with the launch queue (queue ids four apart, so a fifth queue is the first to) ran its kernels several times slower. Without branches nothing is bound, at the cost of the side branches' overlap in every graph. Unset, it is `0` where `GPU_MAX_HW_QUEUES` is above 4 (HIP's default) on MI355X (gfx950), the one generation measured, and `1` otherwise; set it to override either way. |
+ 
+ ### DSpark block sampling
+diff --git a/tests/models/test_kimi_k3_row_tail.py b/tests/models/test_kimi_k3_row_tail.py
+index e8c63ee36..4ed2e0afb 100644
+--- a/tests/models/test_kimi_k3_row_tail.py
++++ b/tests/models/test_kimi_k3_row_tail.py
+@@ -632,6 +632,90 @@ def test_row_tail_comm_backend_keeps_the_layer_bit_for_bit(
+     )
+ 
+ 
++class _FakeStream:
++    """A CPU stand-in for a CUDA stream that logs its waits."""
++
++    def __init__(self, name):
++        self.name = name
++
++    def wait_stream(self, other):
++        _events.log.append(("wait", self.name, other.name))
++
++
++@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
++@pytest.mark.parametrize("tokens", [4096, 4101])
++def test_row_tail_shared_overlap_keeps_the_layer_bit_for_bit(
++    logged, monkeypatch, tokens, layer_num
++):
++    """ATOM_K3_ROW_TAIL_SHARED_OVERLAP: shared experts and their
++    reduce-scatter on alt, issued before the routed reduce-scatter, which
++    waits for them; same output."""
++    import contextlib
++
++    layers = _layers(layer_num)
++    inputs = _inputs(tokens)
++    plain = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
++
++    main = _FakeStream("main")
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: main)
++
++    @contextlib.contextmanager
++    def on_stream(stream):
++        _events.log.append(("enter", stream.name))
++        yield
++        _events.log.append(("exit", stream.name))
++
++    monkeypatch.setattr(torch.cuda, "stream", on_stream)
++    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: None)
++    for layer in layers:
++        moe = layer.block_sparse_moe
++        moe.alt_stream = _FakeStream("alt")
++        moe._row_tail_shared_overlap = True
++    overlapped = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
++
++    chunk = -(-tokens // WORLD)
++    padded = chunk * WORLD
++    for (want, _), (got, log) in zip(plain, overlapped):
++        assert all(torch.equal(a, b) for a, b in zip(got, want))
++        tail = log[log.index(("all_gather", chunk)) :]
++        assert tail == [
++            ("all_gather", chunk),
++            ("wait", "alt", "main"),
++            ("enter", "alt"),
++            ("shared_experts", tokens),
++            ("reduce_scatter", padded),
++            ("exit", "alt"),
++            ("gate", tokens),
++            ("routed_expert_down_proj", tokens),
++            ("experts", tokens),
++            ("wait", "main", "alt"),
++            ("reduce_scatter", padded),
++            ("routed_expert_norm", chunk),
++            ("routed_expert_up_proj", chunk),
++            ("all_gather", chunk),
++        ]
++
++
++@pytest.mark.parametrize(
++    "flag,alt,eligible",
++    [("1", True, True), ("0", True, False), ("1", False, False), (None, True, False)],
++)
++def test_row_tail_shared_overlap_flag_at_construction(
++    monkeypatch, stub_block_parts, flag, alt, eligible
++):
++    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
++    if flag is None:
++        monkeypatch.delenv("ATOM_K3_ROW_TAIL_SHARED_OVERLAP", raising=False)
++    else:
++        monkeypatch.setenv("ATOM_K3_ROW_TAIL_SHARED_OVERLAP", flag)
++    config = _block(_weights(), 0, []).config
++    block = kimi.KimiSparseMoeBlock(
++        config, prefix="scope", alt_stream=object() if alt else None
++    )
++    assert block.row_shardable
++    assert block._row_tail_shared_overlap is eligible
++
++
+ @pytest.mark.parametrize(
+     "threshold,capturing,tbo_step",
+     [("4096", False, False), ("4", True, False), ("4", False, True)],
+-- 
+2.43.0
+

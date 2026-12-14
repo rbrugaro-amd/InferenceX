@@ -1,0 +1,291 @@
+From 224d28e7a95dde0792daff4f13b7b5dba367e036 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 12:58:06 +0000
+Subject: [PATCH 25/42] perf(kimi-k3): KDA prefill plans from a host cu_seqlens
+ (ATOM_KDA_HOST_CU_SEQLENS, default off)
+
+`chunk_kimi_delta_attn` plans its chunks from `cu_seqlens`. Given only the
+device tensor it reads it back (`tolist()` under aiter's tensor cache) at
+the first KDA layer of every prefill step: a host sync that waits for the
+work queued ahead of it. A checkpointing step (a state checkpoint inside
+the chunk, which a request's final chunk usually has) passes a fresh
+device `kda_cu`, so it always pays it.
+
+Measured on Kimi-K3.1 TP8/DCP8 P/D prefill (torch profiler, final chunks at
+~180-190K context): `aiter::kda_attention_with_output -> aten::_to_copy ->
+hipMemcpyWithStream` 74-139 ms on the ranks that waited, 105 ms on rank 0
+of a 5,105-token final chunk.
+
+With the flag on, both the prefill's GDN metadata
+(`non_spec_query_start_loc_cpu`, from the host `cu_seqlens_q`) and the
+checkpoint targets (`kda_cu_cpu`, from the host head-range offsets) carry
+a CPU copy, and `_run_kda` passes it as `cu_seqlens_cpu`. Off, or with no
+copy, the call is unchanged (the argument is not passed).
+
+Tests: tests/test_kda_host_cu_seqlens.py (the kernel gets the copy only
+when given, `_prefill_kda` hands over the checkpoint offsets, flag default).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 194e8e6671b6936cc15ce61ab0cac712aedefc25)
+(cherry picked from commit 9e899b2c451dc82a2919a7ff212e631faf46cde5)
+---
+ atom/model_ops/attentions/gdn_attn.py         | 11 +++
+ .../model_ops/attentions/kimi_mla_gdn_attn.py |  9 ++-
+ atom/models/kimi_k3/model.py                  | 20 ++++-
+ atom/utils/envs.py                            |  5 ++
+ docs/environment_variables.md                 |  1 +
+ tests/test_kda_host_cu_seqlens.py             | 81 +++++++++++++++++++
+ 6 files changed, 124 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test_kda_host_cu_seqlens.py
+
+diff --git a/atom/model_ops/attentions/gdn_attn.py b/atom/model_ops/attentions/gdn_attn.py
+index 774539c46..aa9a6a585 100644
+--- a/atom/model_ops/attentions/gdn_attn.py
++++ b/atom/model_ops/attentions/gdn_attn.py
+@@ -146,6 +146,10 @@ class GDNAttentionMetadata:
+     non_spec_query_start_loc: torch.Tensor | None = (
+         None  # shape: [batch - num_spec_decodes + 1,]
+     )
++    # Host copy of `non_spec_query_start_loc` for a prefill, under
++    # ATOM_KDA_HOST_CU_SEQLENS: the KDA chunk kernel plans from it instead of
++    # reading the device tensor back (a host sync at the first KDA layer).
++    non_spec_query_start_loc_cpu: torch.Tensor | None = None
+ 
+     spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
+     # Optional read-side mapping: a state fork's source in column 0 (or, in the
+@@ -1604,6 +1608,7 @@ class GDNStateMixin(PoolRowsMixin):
+         query_start_loc = attn_metadata.cu_seqlens_q
+         if is_prefill:
+             query_start_loc = query_start_loc[: num_prefills + 1]
++        query_start_loc_cpu = None
+         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
+ 
+         def state_indices(buffer):
+@@ -1626,6 +1631,11 @@ class GDNStateMixin(PoolRowsMixin):
+             )
+             spec_query_start_loc = None
+             non_spec_query_start_loc = query_start_loc
++            if is_prefill and envs.ATOM_KDA_HOST_CU_SEQLENS:
++                host_cu = self.model_runner.forward_vars["cu_seqlens_q"].np
++                query_start_loc_cpu = torch.from_numpy(
++                    np.ascontiguousarray(host_cu[: num_prefills + 1])
++                )
+             num_accepted_tokens = None
+             spec_sequence_masks = None
+             num_spec_decodes = 0
+@@ -1711,6 +1721,7 @@ class GDNStateMixin(PoolRowsMixin):
+             has_initial_state=has_initial_state,
+             spec_query_start_loc=spec_query_start_loc,
+             non_spec_query_start_loc=non_spec_query_start_loc,
++            non_spec_query_start_loc_cpu=query_start_loc_cpu,
+             spec_state_indices_tensor=spec_state_indices_tensor,
+             spec_state_indices_in_tensor=spec_state_indices_in_tensor,
+             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+diff --git a/atom/model_ops/attentions/kimi_mla_gdn_attn.py b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+index 7a71fcb20..8a82bc4e8 100644
+--- a/atom/model_ops/attentions/kimi_mla_gdn_attn.py
++++ b/atom/model_ops/attentions/kimi_mla_gdn_attn.py
+@@ -537,6 +537,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+             self.ring_planner.plan_checkpoints(found)
+         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
+         head_ranges = rows.pop("head_ranges", ())
++        kda_cu_host = rows.get("kda_cu") if envs.ATOM_KDA_HOST_CU_SEQLENS else None
+         # One small metadata transfer; token-sized ranges are built on the device.
+         packed = torch.tensor(
+             [value for values in rows.values() for value in values],
+@@ -547,6 +548,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         for name, values in rows.items():
+             result[name] = packed[offset : offset + len(values)]
+             offset += len(values)
++        if kda_cu_host is not None:
++            # The KDA call's `cu_seqlens_cpu` (ATOM_KDA_HOST_CU_SEQLENS).
++            result["kda_cu_cpu"] = torch.tensor(kda_cu_host, dtype=torch.int32)
+         if head_ranges:
+             result["kda_tokens"] = torch.cat(
+                 [torch.arange(sum(batch.num_scheduled_tokens), device=self.device)]
+@@ -749,7 +753,10 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
+         regions, num_slots = super().state_slot_regions()
+         if self.window_ring is None:
+             return regions, num_slots
+-        for plane in (self.model_runner.dspark_ring_kv, self.model_runner.dspark_ring_tag):
++        for plane in (
++            self.model_runner.dspark_ring_kv,
++            self.model_runner.dspark_ring_tag,
++        ):
+             assert plane.is_contiguous() and plane.shape[1] == num_slots, (
+                 f"DSpark window ring plane {tuple(plane.shape)} does not share the "
+                 f"state pool's {num_slots} slots"
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index d061b3a36..7857af010 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -1609,9 +1609,14 @@ class KimiKDAAttention(nn.Module):
+         initial_state: torch.Tensor | None,
+         cu_seqlens: torch.Tensor | None,
+         output_final_state: bool,
++        cu_cpu: torch.Tensor | None = None,
+     ):
+         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+ 
++        # A host copy of `cu_seqlens` lets the kernel plan without reading the
++        # device tensor back (ATOM_KDA_HOST_CU_SEQLENS); passed only when set,
++        # for an aiter without the argument.
++        extra = {} if cu_cpu is None else {"cu_seqlens_cpu": cu_cpu}
+         return chunk_kimi_delta_attn(
+             q=q,
+             k=k,
+@@ -1638,6 +1643,7 @@ class KimiKDAAttention(nn.Module):
+             # fused decode kernel writes. Without it the state comes back
+             # K-first and decode reads it transposed.
+             state_v_first=True,
++            **extra,
+         )
+ 
+     def _prefill_kda(self, q, k, v, gate, beta, initial, ckpt):
+@@ -1651,7 +1657,9 @@ class KimiKDAAttention(nn.Module):
+         tokens, cu = ckpt["kda_tokens"], ckpt["kda_cu"]
+         q, k, v, gate, beta = (x.index_select(1, tokens) for x in (q, k, v, gate, beta))
+         initial = initial.index_select(0, ckpt["kda_rows"])
+-        out, state = self._run_kda(q, k, v, gate, beta, initial, cu, True)
++        out, state = self._run_kda(
++            q, k, v, gate, beta, initial, cu, True, cu_cpu=ckpt.get("kda_cu_cpu")
++        )
+         return out[:, :num_tokens], state[:num_rows], state[num_rows:]
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+@@ -1816,7 +1824,15 @@ class KimiKDAAttention(nn.Module):
+                 )
+             else:
+                 kda_out, last_state = self._run_kda(
+-                    q, k, v, gate, beta, initial, query_start_loc, True
++                    q,
++                    k,
++                    v,
++                    gate,
++                    beta,
++                    initial,
++                    query_start_loc,
++                    True,
++                    cu_cpu=getattr(kda_metadata, "non_spec_query_start_loc_cpu", None),
+                 )
+                 head_states = last_state
+             # last_state already has ssm_state's dtype (fla preserves the
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index e98833d49..d2901b3ff 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1061,6 +1061,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # its state slots instead of masking the device tensor, whose `nonzero`
+     # waits for every queued forward (a host sync in each prefill step's
+     # metadata preparation). Off by default.
++    # Hand the KDA prefill chunk kernel a host copy of its `cu_seqlens` (the
++    # step's query start offsets; a checkpointing step's head ranges too), so
++    # it plans without reading the device tensor back: a host sync at the
++    # first KDA layer of every prefill step. Off by default.
++    "ATOM_KDA_HOST_CU_SEQLENS": lambda: _flag_env("ATOM_KDA_HOST_CU_SEQLENS"),
+     "ATOM_REPLAYSSM_HOST_PREFILL_PARK": lambda: _flag_env(
+         "ATOM_REPLAYSSM_HOST_PREFILL_PARK"
+     ),
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 50d41bec0..ce978880e 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -600,6 +600,7 @@ derive a bound.
+ | **OFFLOAD_PROFILE** | bool | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` per-transfer records (on the in-process LMCache connectors with GPU-event `pack_ms`, `copy_ms`, `transfer_ms`, `sync_ms` and `queue_ms`, read after each transfer's final fence), and once a minute an `[OFFLOAD-PERF]` line per scheduler with lookup/save/load-skip counters and per-step timings. An empty value reads as off. |
+ | **ATOM_STEP_PROFILE** | bool | 0 | Log one `[STEP-PROF]` line per engine step (scheduler, connector-metadata, forward-RPC, KV-progress-poll and postprocess host times, idle time since the previous step, batch size, final chunks and finished requests) and, on TP rank 0, one `[FWD-PROF]` line per runner forward (host time of the staging gate, input preparation, model launch, draft KV and postprocess stages; GPU time and the GPU idle time before the forward, from CUDA events read without a host wait). `t=` is wall time, so the two join. An empty value reads as off. |
+ | **ATOM_REPLAYSSM_HOST_PREFILL_PARK** | bool | 0 | ReplaySSM (GDN/KDA) prefill: park the state slots' record cursors (`write_pos`) from the host copy of the step's slots, uploaded through pinned memory, instead of masking the device tensor. The mask is a `nonzero`, a host sync that waits for every forward queued before it, so with it off no prefill step's preparation can run ahead of the GPU. Same cursors either way. An empty value reads as off. |
++| **ATOM_KDA_HOST_CU_SEQLENS** | bool | 0 | Kimi-K3 KDA prefill: pass the chunk kernel (`chunk_kimi_delta_attn`) a CPU copy of its `cu_seqlens` (`cu_seqlens_cpu`): the step's query start offsets from the host buffer, or a checkpointing step's head-range offsets. The FlashKDA path then plans from it instead of reading the device tensor back, a host sync at the first KDA layer of every prefill step that waits for the work queued ahead of it. Needs an aiter whose `chunk_kimi_delta_attn` takes `cu_seqlens_cpu`. An empty value reads as off. |
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+diff --git a/tests/test_kda_host_cu_seqlens.py b/tests/test_kda_host_cu_seqlens.py
+new file mode 100644
+index 000000000..ffaa2df8c
+--- /dev/null
++++ b/tests/test_kda_host_cu_seqlens.py
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""ATOM_KDA_HOST_CU_SEQLENS: the KDA prefill call carries `cu_seqlens_cpu` when
++the step has a host copy, and nothing new otherwise."""
++
++import sys
++import types
++
++import torch
++
++from atom.utils import envs
++
++
++def _fake_kernel(monkeypatch):
++    calls = []
++
++    def chunk_kimi_delta_attn(**kw):
++        calls.append(kw)
++        return "out", "state"
++
++    mod = types.ModuleType("aiter.ops.triton.kimi_delta_attn")
++    mod.chunk_kimi_delta_attn = chunk_kimi_delta_attn
++    monkeypatch.setitem(sys.modules, "aiter.ops.triton.kimi_delta_attn", mod)
++    return calls
++
++
++def _layer():
++    from atom.models.kimi_k3 import model as kimi
++
++    cls = next(
++        c
++        for c in vars(kimi).values()
++        if isinstance(c, type) and "_run_kda" in vars(c) and "_prefill_kda" in vars(c)
++    )
++    layer = object.__new__(cls)
++    layer.A_log = torch.zeros(1)
++    layer.dt_bias = torch.zeros(1)
++    layer._kda_gate_lower_bound = None
++    return layer
++
++
++def test_run_kda_passes_the_host_copy_only_when_given(monkeypatch):
++    calls = _fake_kernel(monkeypatch)
++    layer = _layer()
++    x = torch.zeros(1, 4, 1, 2)
++    cu = torch.tensor([0, 4], dtype=torch.int32)
++    layer._run_kda(x, x, x, x, x, None, cu, True)
++    assert "cu_seqlens_cpu" not in calls[-1]
++    cpu = torch.tensor([0, 4], dtype=torch.int32)
++    layer._run_kda(x, x, x, x, x, None, cu, True, cu_cpu=cpu)
++    assert calls[-1]["cu_seqlens_cpu"] is cpu
++    assert calls[-1]["cu_seqlens"] is cu
++
++
++def test_prefill_kda_hands_the_checkpoint_offsets_over(monkeypatch):
++    calls = _fake_kernel(monkeypatch)
++    layer = _layer()
++
++    def run(q, k, v, g, b, initial, cu, final, cu_cpu=None):
++        calls.append({"cu": cu, "cu_cpu": cu_cpu})
++        return torch.zeros(1, q.shape[1], 1, 2), torch.zeros(3, 2)
++
++    layer._run_kda = run
++    x = torch.zeros(1, 4, 1, 2)
++    ckpt = {
++        "kda_tokens": torch.tensor([0, 1, 2, 3, 0, 1]),
++        "kda_cu": torch.tensor([0, 4, 6], dtype=torch.int32),
++        "kda_rows": torch.tensor([0, 0]),
++    }
++    layer._prefill_kda(x, x, x, x, x, torch.zeros(1, 2), ckpt)
++    assert calls[-1]["cu_cpu"] is None
++    ckpt["kda_cu_cpu"] = torch.tensor([0, 4, 6], dtype=torch.int32)
++    layer._prefill_kda(x, x, x, x, x, torch.zeros(1, 2), ckpt)
++    assert calls[-1]["cu_cpu"] is ckpt["kda_cu_cpu"]
++
++
++def test_flag_defaults_off(monkeypatch):
++    monkeypatch.delenv("ATOM_KDA_HOST_CU_SEQLENS", raising=False)
++    assert envs.ATOM_KDA_HOST_CU_SEQLENS is False
++    monkeypatch.setenv("ATOM_KDA_HOST_CU_SEQLENS", "1")
++    assert envs.ATOM_KDA_HOST_CU_SEQLENS is True
+-- 
+2.43.0
+

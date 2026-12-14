@@ -1,0 +1,199 @@
+From 2b17277fffc0909e2e8aff73abfd6bc1289ccfad Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Fri, 11 Dec 2026 02:03:51 +0000
+Subject: [PATCH 5/6] [FlyDSL] decode top-k gate:
+ AITER_TOPK_DECODE_LONG_ROW_SPLIT (off by default)
+
+With the flag set, the decode gate sends gfx950 planes 65,536 to 262,144 wide,
+up to 128 rows, k 512 to 4096, to the long-row split kernel (single_split)
+instead of the single-launch bands or the one-block kernel. The adaptive bands
+keep their shapes (checked first); every other shape and arch keeps its kernel.
+Unset (the default), the gate answers exactly as before.
+
+Why a flag and not a band: the shape alone does not say whether a plane holds a
+few long rows among short ones, and the split costs ~3 us on a plane of short
+rows (80 rows of 16K keys: 18 -> 21 us), while a DCP decode with one ~752K
+request among ~131K ones saves ~2.9 ms a step on Kimi-K3.1 TP8/DCP8 (24 indexer
+layers, the local top-k 204 -> 82 us in the server). The caller that knows its
+traffic turns it on.
+
+Tests: the flag is off unless set; off, no shape answers single_split; on, the
+band and its edges, other k / arches untouched, adaptive bands kept, and the
+public top_k_per_row_decode reaching the split kernel with the same output.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 043645ab51c2b73683f9c32d69607b44625214b5)
+---
+ aiter/ops/topk_decode_gate.py                | 35 +++++++++
+ op_tests/test_topk_per_row_long_row_split.py | 75 +++++++++++++++++++-
+ 2 files changed, 108 insertions(+), 2 deletions(-)
+
+diff --git a/aiter/ops/topk_decode_gate.py b/aiter/ops/topk_decode_gate.py
+index 945ef8ac9..eeb8cd25b 100644
+--- a/aiter/ops/topk_decode_gate.py
++++ b/aiter/ops/topk_decode_gate.py
+@@ -50,6 +50,27 @@ _FLYDSL_TOPK_DECODE_GATES = {
+ }
+ _FLYDSL_TOPK_DECODE_KS = (512, 1024, 2048, 4096)
+ 
++# Long-row split, off by default: AITER_TOPK_DECODE_LONG_ROW_SPLIT=1 sends the
++# planes below to the long-row split kernel (`topk_per_row_decode`'s
++# `launch_topk_per_row_decode_long_row_split`: rows + a few extra CTAs that take
++# the further parts of the long rows), not to the one-block kernel. For callers
++# whose rows are mostly short with an occasional long one: a DCP rank's local
++# decode logits (max_model_len / world wide) when one request of the batch holds
++# a far longer context than the rest. The one-block kernel runs a row a block,
++# so that one row sets the whole launch's time. The single-launch bands above
++# were fitted on full buffers and decline these shapes. (min width, max width,
++# max rows), inclusive; measured on gfx950 at k=2048, stable, 131072 wide.
++_LONG_ROW_SPLIT = os.environ.get("AITER_TOPK_DECODE_LONG_ROW_SPLIT", "0") in (
++    "1",
++    "true",
++    "True",
++    "yes",
++    "YES",
++)
++_LONG_ROW_SPLIT_GATES = {
++    "gfx950": (65_536, 262_144, 128),
++}
++
+ # What the gate answers. `default` names no kernel: the call keeps its entry
+ # point's own dispatch, which runs the FlyDSL one-block kernel where that is
+ # enabled and the C++ one-block kernel elsewhere.
+@@ -232,9 +253,14 @@ def _decode_backend(
+     k: int,
+     indices_only: bool,
+     adaptive_width: int | None,
++    long_row_split: bool = False,
+ ) -> str:
+     """Which of the four decode kernels is fastest for this shape.
+ 
++    `long_row_split` (the AITER_TOPK_DECODE_LONG_ROW_SPLIT flag) admits
++    `_LONG_ROW_SPLIT_GATES` ahead of the single-launch bands; the adaptive
++    bands keep their shapes.
++
+     The two tables read different lengths and must keep doing so. The adaptive
+     bands read `adaptive_width`, the caller's bound rounded up to a measured
+     width, because that kernel is configured from it; `None` means no bound
+@@ -250,6 +276,14 @@ def _decode_backend(
+         per_k = _ADAPTIVE_BANDS.get((arch, cu_count), {}).get(stable, {})
+         if _in_bands(per_k.get(k, ()), adaptive_width, num_rows):
+             return BACKEND_ADAPTIVE
++    split = _LONG_ROW_SPLIT_GATES.get(arch) if long_row_split else None
++    if (
++        split is not None
++        and k in _FLYDSL_TOPK_DECODE_KS
++        and split[0] <= width <= split[1]
++        and num_rows <= split[2]
++    ):
++        return BACKEND_SINGLE_SPLIT
+     if (
+         arch in _FLYDSL_TOPK_DECODE_GATES
+         and k in _FLYDSL_TOPK_DECODE_KS
+@@ -362,4 +396,5 @@ def decode_backend_for_shape(
+             if max_row_len is None or max_row_len < 1 or seq_lens is None
+             else decode_adaptive_gate_width(width, max_row_len)
+         ),
++        _LONG_ROW_SPLIT,
+     )
+diff --git a/op_tests/test_topk_per_row_long_row_split.py b/op_tests/test_topk_per_row_long_row_split.py
+index 98dba20da..31d6da9a3 100644
+--- a/op_tests/test_topk_per_row_long_row_split.py
++++ b/op_tests/test_topk_per_row_long_row_split.py
+@@ -1,9 +1,12 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+ 
+-"""Decode top-k long-row split kernel (backend `single_split`).
++"""Decode top-k long-row split (AITER_TOPK_DECODE_LONG_ROW_SPLIT, off by default).
+ 
+-On planes of mostly short rows with a few long ones (a DCP rank's
++The gate: off unless the flag is set; set, it admits only its own band on its
++own arches, and leaves the adaptive bands and every other shape alone.
++
++The kernel: on planes of mostly short rows with a few long ones (a DCP rank's
+ local decode logits when one request holds a far longer context), the split
+ kernel must select what the one-block kernel selects. Stable: the same indices
+ in the same (ascending) order and the same values, ties to the smaller index.
+@@ -34,6 +37,57 @@ needs_gfx950 = pytest.mark.skipif(
+ )
+ 
+ 
++# ---------------------------------------------------------------------- gate
++
++
++def test_flag_off_by_default(monkeypatch):
++    monkeypatch.delenv("AITER_TOPK_DECODE_LONG_ROW_SPLIT", raising=False)
++    import importlib
++
++    fresh = importlib.reload(gate)
++    try:
++        assert fresh._LONG_ROW_SPLIT is False
++    finally:
++        importlib.reload(gate)
++
++
++@pytest.mark.parametrize("stable", [True, False])
++def test_gate_off_keeps_todays_answer(stable):
++    for width in (65_536, 131_072, 262_144):
++        for rows in (1, 32, 60, 80, 120, 128):
++            off = gate._decode_backend(
++                "gfx950", 256, stable, width, rows, 2048, False, None, False
++            )
++            assert off != gate.BACKEND_SINGLE_SPLIT
++
++
++@pytest.mark.parametrize("stable", [True, False])
++def test_gate_on_band(stable):
++    def on(width, rows, k=2048, arch="gfx950", indices_only=False, aw=None):
++        return gate._decode_backend(
++            arch, 256, stable, width, rows, k, indices_only, aw, True
++        )
++
++    split = gate.BACKEND_SINGLE_SPLIT
++    for width in (65_536, 131_072, 200_000, 262_144):
++        for rows in (1, 5, 60, 80, 100, 120, 128):
++            for k in (512, 1024, 2048, 4096):
++                assert on(width, rows, k) == split, (width, rows, k)
++    # outside the band: today's answer
++    for width, rows in ((65_535, 80), (262_145, 80), (131_072, 129)):
++        assert on(width, rows) == gate._decode_backend(
++            "gfx950", 256, stable, width, rows, 2048, False, None, False
++        )
++    assert on(131_072, 80, k=256) != split
++    assert on(131_072, 80, arch="gfx942") != split
++    # an adaptive band keeps its shape (indices only, bounded)
++    if stable:
++        got = on(262_144, 8, k=4096, indices_only=True, aw=262_144)
++    else:
++        got = on(262_144, 2, k=2048, indices_only=True, aw=262_144)
++    assert got == gate.BACKEND_ADAPTIVE
++
++
+ # -------------------------------------------------------------------- kernel
+ 
+ 
+@@ -186,3 +240,20 @@ def test_split_graph_replay(stable):
+         torch.cuda.synchronize()
+         ridx, rval = _reference(x, lens, k)
+         _check(idx, val, ridx, rval, x, lens, k, stable)
++
++
++@needs_gfx950
++def test_public_entry_point_under_flag(monkeypatch):
++    """With the flag set, `top_k_per_row_decode` reaches the split kernel on a
++    DCP-shaped call and returns what it returned without the flag."""
++    width, rows, k = 131_072, 80, 2048
++    lens = _mixed_lens(rows, width, 96_256, seed=9)
++    x, L = _plane(lens, width, False, seed=9)
++    off = _run(x, L, k, True, True, split=False)
++    monkeypatch.setattr(gate, "_LONG_ROW_SPLIT", True)
++    idx = torch.empty((rows, k), dtype=torch.int32, device="cuda")
++    val = torch.empty((rows, k), device="cuda")
++    call = (x, 1, L, idx, rows, x.stride(0), x.stride(1), k, True, val)
++    assert topk.decode_backend_for_call(*call) == gate.BACKEND_SINGLE_SPLIT
++    on = _run(x, L, k, True, True, split=False)
++    assert torch.equal(on[0], off[0]) and torch.equal(on[1], off[1])
+-- 
+2.43.0
+

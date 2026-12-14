@@ -1,0 +1,60 @@
+From 6dbc379ada743ad0005895bace6fb903509924b5 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 05:39:41 +0000
+Subject: [PATCH 34/42] feat(kimi-k3): run the decode MoE on the akr chain
+ under ATOM_K3_AKR_MOE
+
+KimiSparseMoeBlock.forward takes the akr_moe chain for a bf16 step of 1 ..
+ATOM_K3_AKR_MOE_MAX_M rows (not under torch.compile) and returns its
+all-reduced output plus a read-only zero second tensor (the post-attention
+op's schema takes two; a None fails it). Everything else, and the flag off,
+runs the production path unchanged.
+
+TP8/DCP8 standalone decode, mono off, AgentX-like 100-140K prompts (node 177):
+per-layer MoE block 267.3/291.7/304.1 -> 234.2/261.1/274.5 us at 80/100/120
+rows; step time B=16 37.17 -> 34.13 ms (B=4..24: -0.96 .. -3.04 ms);
+GSM8K 0.9900 (baseline 0.9925), n=400.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit bc37fea0682d81959b9bb5eceafb56a45c05f0ba)
+---
+ atom/models/kimi_k3/model.py | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index 425d4b169..1177aacf9 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -78,6 +78,7 @@ from atom.models.deepseek_v2 import (
+     Indexer,
+     indexer_projection_fusable,
+ )
++from atom.models.kimi_k3 import akr_moe
+ from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
+ from atom.models.utils import (
+     IntermediateTensors,
+@@ -691,6 +692,20 @@ class KimiSparseMoeBlock(nn.Module):
+         therefore treat ``first`` as the whole result and not as a routed
+         partial that is still owed a shared add.
+         """
++        # ATOM_K3_AKR_MOE: the amd_kernels latent-MoE decode chain (akr_moe), off
++        # by default; a step it does not take (rows, dtype, a rejected layer)
++        # runs the production path below
++        chain = akr_moe.layer_chain(self)
++        if (
++            chain is not None
++            and chain.eligible(hidden_states)
++            and not torch.compiler.is_compiling()
++        ):
++            # a second (zero) tensor: the deferral callers (the post-attention
++            # op) take two; the first is the whole output
++            return chain.forward(self, hidden_states), chain.deferred(
++                hidden_states.shape[0]
++            )
+         if self._use_dual_stream:
+             if self._defer_shared_add:
+                 # maybe_dual_stream_split_forward hands both branches back unsummed,
+-- 
+2.43.0
+

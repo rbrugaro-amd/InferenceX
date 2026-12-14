@@ -1,0 +1,464 @@
+From dda361116182c173b77239725da867b4d3af2340 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 07:11:18 +0000
+Subject: [PATCH 35/42] feat(kimi-k3): DSA decode indexer exchange on the alt
+ stream (ATOM_K3_DSA_INDEXER_STREAM)
+
+A DCP decode's DSA candidate exchange (index logits, top-k, score
+all-gather, merge, pack: ~100 us a layer at 80 rows) ran on the main stream
+ahead of the MLA query/KV prologue (q_b, W_UK, RoPE + KV write) and g_proj,
+which do not read it. With the flag the indexer op forks the exchange onto
+the layer's alt stream after its key write (everything the side stream
+reads is made in the op or persistent, so no buffer of the compiled graph
+around the op is read past its return), records index_exchange_done, and
+the layer's sparse MLA joins it at the top of _dcp_decode (before the query
+gather, so two cross-rank kernels never overlap) and, as a guard, in
+_forward_decode. KimiFullAttention computes g_proj ahead of the attention
+call so it runs beside the exchange. vLLM's Kimi-K3.1 DSA decode overlaps
+the same two halves (its MLA prologue on the aux stream instead).
+
+Default off; not under TBO. Graph-safe: fork and join are both inside the
+captured step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit eeab27bc6dc3405057b9ba3990a0a3af8acb577d)
+---
+ atom/model_ops/attention_mla.py           |  18 ++++
+ atom/model_ops/indexer/indexer_forward.py | 121 +++++++++++++++++++---
+ atom/models/deepseek_v2.py                |   3 +
+ atom/models/kimi_k3/model.py              |  26 ++++-
+ atom/utils/envs.py                        |   7 ++
+ docs/environment_variables.md             |   1 +
+ tests/models/test_kimi_k3_dsa_stream.py   |  95 +++++++++++++++++
+ tests/test_mla_prefill_wiring.py          |   4 +
+ 8 files changed, 256 insertions(+), 19 deletions(-)
+ create mode 100644 tests/models/test_kimi_k3_dsa_stream.py
+
+diff --git a/atom/model_ops/attention_mla.py b/atom/model_ops/attention_mla.py
+index 947e0a073..4ef4a37df 100644
+--- a/atom/model_ops/attention_mla.py
++++ b/atom/model_ops/attention_mla.py
+@@ -601,6 +601,16 @@ fused_gemm_afp4wfp4_preshuffle_split_cat = None
+ fused_gemm_a8w8_blockscale_preshuffle_split_cat = None
+ 
+ 
++def _join_index_exchange(attn_metadata) -> None:
++    """Make the current stream wait for this layer's indexer exchange when it
++    ran on a side stream (a decode under ATOM_K3_DSA_INDEXER_STREAM, a "q"
++    prefill), then clear it: each sparse layer forks and joins its own."""
++    done = getattr(attn_metadata, "index_exchange_done", None)
++    if done is not None:
++        torch.cuda.current_stream().wait_event(done)
++        attn_metadata.index_exchange_done = None
++
++
+ def qrep_tp_override(tp_size: int) -> dict:
+     """Effective-TP kwargs for the query projection under QREP, or ``{}`` if off.
+ 
+@@ -1917,6 +1927,11 @@ class MLAAttention(nn.Module):
+         """
+         from atom.model_ops.dcp_ops import dcp_all_gather_query_heads
+ 
++        # The indexer's side-stream exchange (ATOM_K3_DSA_INDEXER_STREAM) ran
++        # beside the prologue above; join it before the query gather, so two
++        # cross-rank kernels never run at once, and before the decode reads
++        # the selection.
++        _join_index_exchange(attn_metadata)
+         if not use_qrep:
+             q_out = dcp_all_gather_query_heads(self.dcp_group, q_out)
+         o, lse = self._forward_decode(q_out, kv_cache, attn_metadata, return_lse=True)
+@@ -3199,6 +3214,9 @@ class MLAAttention(nn.Module):
+         causal = attn_metadata.causal
+         assert kv_c_and_k_pe_cache.numel() > 0
+         assert attn_metadata is not None
++        # Any decode reading a side-stream selection waits for it (a no-op once
++        # `_dcp_decode` has joined it).
++        _join_index_exchange(attn_metadata)
+         B = q.shape[0]
+ 
+         if q_prepadded:
+diff --git a/atom/model_ops/indexer/indexer_forward.py b/atom/model_ops/indexer/indexer_forward.py
+index 4e99a04c2..f78cb0953 100644
+--- a/atom/model_ops/indexer/indexer_forward.py
++++ b/atom/model_ops/indexer/indexer_forward.py
+@@ -31,7 +31,10 @@ from atom.model_ops.dcp_ops import (
+ from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
+ from atom.utils import envs
+ from atom.utils.custom_register import direct_register_custom_op
+-from atom.utils.forward_context import get_forward_context
++from atom.utils.forward_context import (
++    get_forward_context,
++    graph_records_single_stream,
++)
+ from atom.utils.tbo.ubatching import tbo_active
+ 
+ from .layout import MFMA, PRESHUFFLE
+@@ -139,6 +142,9 @@ def sparse_attn_indexer(
+     # (`triton_filter_and_convert_dcp_index_prefill`) sizes its grid from
+     # `num_tokens`, `sparse_kv_indptr`'s rows, not from this tensor.
+     _dcp_gather_slack = max(get_dcp_world_size() - 1, 0)
++    # The compiled graph's own buffers, which a side stream must not read past
++    # this op's return (the graph may reuse them): see the decode fork below.
++    graph_inputs = (q_input.data_ptr(), weights.data_ptr())
+     topk_indices = torch.empty(
+         hidden_states.shape[0] + _dcp_gather_slack,
+         topk_tokens,
+@@ -322,29 +328,56 @@ def sparse_attn_indexer(
+         # slots it owns -- ownership filter, slot localize and compaction all
+         # inside the op -- straight into the forward's selection and its DCP
+         # compact offsets, so nothing below is left to do.
+-        dcp_decode_candidate_exchange_fused(
++        side = _decode_exchange_stream(indexer_module.decode_exchange_stream)
++        if side is not None and (
++            q_quant.data_ptr() in graph_inputs or weights_mqa.data_ptr() in graph_inputs
++        ):
++            # A key-write path that scores the graph's own q / weights (no
++            # fused writer): stay on this stream.
++            side = None
++        if side is not None:
++            # Fork after the key write: everything the side stream reads was
++            # made in this op (q_quant, weights_mqa, the FP4 q scales) or is
++            # persistent (the index cache, the metadata buffers), so no buffer
++            # of the compiled graph around the op is read past its return.
++            side.wait_stream(torch.cuda.current_stream())
++            for t in (q_quant, weights_mqa, q_fp4_scale):
++                if t is not None:
++                    t.record_stream(side)
++            with torch.cuda.stream(side):
++                _dcp_decode_exchange(
++                    attn_metadata,
++                    context,
++                    indexer_module,
++                    indexer_fp4,
++                    q_quant,
++                    q_fp4_scale,
++                    kv_cache,
++                    weights_mqa,
++                    topk_tokens,
++                    max_model_len,
++                    runner_block_size,
++                    stable_topk,
++                    cp_kv_cache_interleave_size,
++                    weights_scale,
++                )
++            attn_metadata.index_exchange_done = side.record_event()
++            return
++        _dcp_decode_exchange(
+             attn_metadata,
+-            # The running rows, padding included: every DCP rank exchanges the
+-            # same shape, an idle one too.
+-            q_quant[: context.running_tokens].reshape(
+-                context.running_bs, -1, *q_quant.shape[1:]
+-            ),
+-            kv_cache if indexer_fp4 else kv_cache.unsqueeze(-2),
++            context,
++            indexer_module,
++            indexer_fp4,
++            q_quant,
++            q_fp4_scale,
++            kv_cache,
+             weights_mqa,
+-            get_dcp_rank(),
+-            context.running_tokens,
+             topk_tokens,
+             max_model_len,
+             runner_block_size,
+             stable_topk,
+             cp_kv_cache_interleave_size,
+-            out_kv_indices=attn_metadata.sparse_kv_indices,
+-            out_kv_indptr=attn_metadata.dcp_sparse_kv_indptr,
+-            owned_counts=attn_metadata.dcp_owned_counts,
+-            q_scale=q_fp4_scale,
+-            kv_scale=indexer_module.k_cache.kv_cache_scale if indexer_fp4 else None,
+-            weights_scale=weights_scale,
+-            cache_layout=indexer_module._index_cache_layout,
++            weights_scale,
+         )
+         return
+     rows = attn_metadata.index_rows
+@@ -513,6 +546,60 @@ def _dcp_prefill_exchange(
+     metadata.index_exchange_done = exchange.record_event()
+ 
+ 
++def _dcp_decode_exchange(
++    attn_metadata,
++    context,
++    indexer_module,
++    indexer_fp4,
++    q_quant,
++    q_fp4_scale,
++    kv_cache,
++    weights_mqa,
++    topk_tokens,
++    max_model_len,
++    runner_block_size,
++    stable_topk,
++    cp_kv_cache_interleave_size,
++    weights_scale,
++):
++    """A DCP decode's fused candidate exchange, on the current stream."""
++    dcp_decode_candidate_exchange_fused(
++        attn_metadata,
++        # The running rows, padding included: every DCP rank exchanges the
++        # same shape, an idle one too.
++        q_quant[: context.running_tokens].reshape(
++            context.running_bs, -1, *q_quant.shape[1:]
++        ),
++        kv_cache if indexer_fp4 else kv_cache.unsqueeze(-2),
++        weights_mqa,
++        get_dcp_rank(),
++        context.running_tokens,
++        topk_tokens,
++        max_model_len,
++        runner_block_size,
++        stable_topk,
++        cp_kv_cache_interleave_size,
++        out_kv_indices=attn_metadata.sparse_kv_indices,
++        out_kv_indptr=attn_metadata.dcp_sparse_kv_indptr,
++        owned_counts=attn_metadata.dcp_owned_counts,
++        q_scale=q_fp4_scale,
++        kv_scale=indexer_module.k_cache.kv_cache_scale if indexer_fp4 else None,
++        weights_scale=weights_scale,
++        cache_layout=indexer_module._index_cache_layout,
++    )
++
++
++def _decode_exchange_stream(stream):
++    """The side stream a DCP decode's exchange runs on (ATOM_K3_DSA_INDEXER_STREAM),
++    or None: unset, under TBO (whose micro-batches already own the streams), or
++    in a graph window ATOM_GRAPH_SIDE_STREAMS keeps on one stream. Graph capture
++    is fine otherwise: the fork and its join (`MLAAttention._dcp_decode`) are
++    both inside the captured step."""
++    if stream is None or tbo_active() or graph_records_single_stream():
++        return None
++    return stream
++
++
+ def _exchange_stream(stream):
+     """Use an eligible DCP prefill's side stream outside graph capture and TBO.
+     The caller excludes decode, DCP=1, packed passes and absent streams."""
+diff --git a/atom/models/deepseek_v2.py b/atom/models/deepseek_v2.py
+index 7c0dbf80c..7b839be65 100644
+--- a/atom/models/deepseek_v2.py
++++ b/atom/models/deepseek_v2.py
+@@ -1633,6 +1633,9 @@ class Indexer(nn.Module):
+         # fused q norm + quant for q_b_proj); set by the owning attention
+         self.quantized_q = False
+         self.exchange_stream = None
++        # A DCP decode's candidate exchange runs here when set (the owner's
++        # ATOM_K3_DSA_INDEXER_STREAM); the layer's sparse MLA joins it.
++        self.decode_exchange_stream = None
+         if external_k_weights and pcp_is_enabled():
+             raise ValueError(
+                 "External indexer projections require PCP1: the PCP op "
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index 1177aacf9..e63b6fede 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -27,6 +27,7 @@ from einops import rearrange
+ from torch import nn
+ 
+ from atom.config import Config, QuantizationConfig, get_current_atom_config
++from atom.distributed.dcp_utils import get_dcp_world_size
+ from atom.distributed.tp_row_comm import (
+     SITE_MOE_FRONT,
+     SITE_MOE_INPUT,
+@@ -1183,6 +1184,17 @@ class KimiFullAttention(nn.Module):
+             # A DCP prefill's top-k exchange runs there while `self.attn`
+             # projects q (`sparse_attn_indexer`).
+             self.indexer.exchange_stream = alt_stream
++        # ATOM_K3_DSA_INDEXER_STREAM: a DCP decode's candidate exchange runs on
++        # the alt stream too, while the main stream runs g_proj and the MLA
++        # query/KV prologue; the layer's sparse MLA joins it.
++        self.dsa_indexer_stream = (
++            self.indexer is not None
++            and alt_stream is not None
++            and get_dcp_world_size() > 1
++            and envs.ATOM_K3_DSA_INDEXER_STREAM
++        )
++        if self.dsa_indexer_stream:
++            self.indexer.decode_exchange_stream = alt_stream
+         mla_modules = MLAModules(
+             q_lora_rank=self.q_lora_rank,
+             kv_lora_rank=self.kv_lora_rank,
+@@ -1321,6 +1333,14 @@ class KimiFullAttention(nn.Module):
+         hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
+             positions, hidden_states
+         )
++        if self.dsa_indexer_stream:
++            # g_proj ahead of the attention, so it runs beside the indexer's
++            # side-stream exchange rather than after the sparse MLA's join.
++            gate = self.g_proj(hidden_states, hidden_states_scale)
++            attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
++            return self._gate(
++                attn_out, hidden_states, hidden_states_scale, fuse_o_quant, gate=gate
++            )
+         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
+         return self._gate(attn_out, hidden_states, hidden_states_scale, fuse_o_quant)
+ 
+@@ -1330,11 +1350,13 @@ class KimiFullAttention(nn.Module):
+         x: torch.Tensor,
+         x_scale: torch.Tensor | None,
+         fuse_o_quant: bool = True,
++        gate: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """sigmoid(g_proj(``x``)) * ``attn_out`` and its activation scale when
+         ``o_proj`` runs fp8 and ``fuse_o_quant`` (else None, with the core in
+-        bf16)."""
+-        gate = self.g_proj(x, x_scale)
++        bf16). ``gate``: g_proj(``x``) when the caller already ran it."""
++        if gate is None:
++            gate = self.g_proj(x, x_scale)
+         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
+         # runs FP8, the same helper also folds in its activation quantization.
+         return fused_sigmoid_mul_maybe_quant(
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 62d3aa69a..7dd22140e 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -855,6 +855,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_K3_AKR_MOE": lambda: os.getenv("ATOM_K3_AKR_MOE", "0") == "1",
+     # With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes, 1 .. 192.
+     "ATOM_K3_AKR_MOE_MAX_M": lambda: int(os.getenv("ATOM_K3_AKR_MOE_MAX_M", "192")),
++    # Kimi-K3.1 TP8/DCP8 decode: run each DSA layer's DCP candidate exchange
++    # (index logits, top-k, score all-gather, merge, pack) on the layer's alt
++    # stream while the main stream runs the MLA query/KV prologue (q_b, W_UK,
++    # RoPE + KV write) and g_proj; sparse MLA waits for it. Off (default): one
++    # stream, as before.
++    "ATOM_K3_DSA_INDEXER_STREAM": lambda: os.getenv("ATOM_K3_DSA_INDEXER_STREAM", "0")
++    == "1",
+     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
+     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
+     # with with_indexer=True), which does index Q/K/W projection, paged FP8
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 561da1f56..76bd3404f 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -256,6 +256,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
+ | **ATOM_MONO_MLA_PREP** | bool | 1 (true) | Kimi-K3 only. On each full-attention (MLA) layer M whose previous layer runs K2, layer M's prep runs as tail stages of K2(M-1), reading layer M-1's output from K2's own final all-reduce: the attention seam -- the prefix update, the AttnRes mix, `input_layernorm` and its per-token FP8 activation (`_attn_res_fused_kernel`), on the AttnRes CTAs; `fused_qkv_a_proj` (an FP8 GEMV on 132 CTAs) and its q_a / kv_a RMSNorm + per-token q quant (aiter's kernel operation for operation); `q_b_proj` (FP8 GEMV), the absorb BMM (triton's per-token prequant), the rope and the FP8 KV-cache row and `q_out` writes (aiter's rope kernel bit for bit given its inputs). The MLA decode then starts from the stage's `q_out`. Steps up to 16 rows; wider steps, steps whose seam sums do not fit K2's LDS (16 rows on a seam of 7+ blocks), and layers the stages cannot reproduce (a seam that does not fold the per-token FP8 quant, a DSA layer, a non-FP8 KV cache or `q_out`), keep the production prep. Needs the plain DCP-1 non-sparse FP8 MLA path. Not bit-identical: the seam's row reductions are split differently (as in every mono seam) and the three GEMMs sum in another order; the norms, the rope and the KV rows match their production kernels given equal inputs. It changes the step's graph-pool layout inside the attention (the production q_a / kv_a / q_b temporaries are not allocated). `0` turns it off. Any value but `0` / `1` fails the load. |
+ | **ATOM_K3_AKR_MOE** | bool | 0 | Kimi-K3.1 TP8 decode: run each latent-MoE layer of a step up to ATOM_K3_AKR_MOE_MAX_M rows on the amd_kernels (Inferact/amd-kernels, FlyDSL) chain vLLM uses: fused router + top-16 + sort, latent down projection with the MXFP4 quant fused, one routed-experts kernel with the shared experts on the alt stream, latent all-reduce + RMSNorm + this rank's up-projection shard, then one all-reduce. Needs `amd_kernels` importable and FlyDSL >= 0.5.5; a layer an entry rejects keeps the production path (logged once). |
+ | **ATOM_K3_AKR_MOE_MAX_M** | int | 192 | With ATOM_K3_AKR_MOE: the widest step (rows) the chain takes (1 .. 192). |
++| **ATOM_K3_DSA_INDEXER_STREAM** | bool | 0 | Kimi-K3.1 DCP decode: each DSA layer runs its candidate exchange (index logits, top-k, score all-gather, merge, pack) on the layer's alt stream, beside the MLA query/KV prologue and `g_proj` on the main stream; the layer's sparse MLA waits for it. Graph-safe (fork and join inside the step); not under TBO. Off: one stream. |
+ 
+ ### MiniMax-M3
+ 
+diff --git a/tests/models/test_kimi_k3_dsa_stream.py b/tests/models/test_kimi_k3_dsa_stream.py
+new file mode 100644
+index 000000000..02e97b381
+--- /dev/null
++++ b/tests/models/test_kimi_k3_dsa_stream.py
+@@ -0,0 +1,95 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""``ATOM_K3_DSA_INDEXER_STREAM``: off by default; the side stream a DCP decode's
++indexer exchange takes; and the sparse MLA's join, which waits once and clears."""
++
++import types
++
++import pytest
++import torch
++
++from atom.model_ops import attention_mla
++from atom.model_ops.indexer import indexer_forward
++from atom.utils import envs
++
++
++def test_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_K3_DSA_INDEXER_STREAM", raising=False)
++    assert not envs.ATOM_K3_DSA_INDEXER_STREAM
++    monkeypatch.setenv("ATOM_K3_DSA_INDEXER_STREAM", "1")
++    assert envs.ATOM_K3_DSA_INDEXER_STREAM
++
++
++def test_decode_exchange_stream(monkeypatch):
++    side = object()
++    monkeypatch.setattr(indexer_forward, "tbo_active", lambda: False)
++    monkeypatch.setattr(indexer_forward, "graph_records_single_stream", lambda: False)
++    assert indexer_forward._decode_exchange_stream(None) is None
++    assert indexer_forward._decode_exchange_stream(side) is side
++    # TBO's micro-batches own the streams: stay on the current one
++    monkeypatch.setattr(indexer_forward, "tbo_active", lambda: True)
++    assert indexer_forward._decode_exchange_stream(side) is None
++    # a graph window ATOM_GRAPH_SIDE_STREAMS keeps on one stream
++    monkeypatch.setattr(indexer_forward, "tbo_active", lambda: False)
++    monkeypatch.setattr(indexer_forward, "graph_records_single_stream", lambda: True)
++    assert indexer_forward._decode_exchange_stream(side) is None
++
++
++def test_indexer_has_no_decode_stream_by_default():
++    import inspect
++
++    from atom.models import deepseek_v2
++
++    # set to None in `Indexer.__init__`; only KimiFullAttention arms it (flag on)
++    assert "self.decode_exchange_stream = None" in inspect.getsource(deepseek_v2)
++
++
++class _Stream:
++    def __init__(self):
++        self.waited = []
++
++    def wait_event(self, event):
++        self.waited.append(event)
++
++
++def test_join_waits_once_and_clears(monkeypatch):
++    stream = _Stream()
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: stream)
++    done = object()
++    meta = types.SimpleNamespace(index_exchange_done=done)
++    attention_mla._join_index_exchange(meta)
++    assert stream.waited == [done]
++    assert meta.index_exchange_done is None
++    attention_mla._join_index_exchange(meta)  # joined already: no second wait
++    assert stream.waited == [done]
++
++
++def test_join_without_exchange_is_a_noop(monkeypatch):
++    stream = _Stream()
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: stream)
++    attention_mla._join_index_exchange(types.SimpleNamespace(index_exchange_done=None))
++    attention_mla._join_index_exchange(types.SimpleNamespace())
++    assert stream.waited == []
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
++def test_fork_join_orders_a_captured_graph():
++    """The fork/join shape the indexer op and the sparse MLA use, inside a CUDA
++    graph: the side stream's write is visible to the main stream after the join."""
++    side = torch.cuda.Stream()
++    x = torch.zeros(1 << 20, device="cuda")
++    out = torch.empty_like(x)
++    meta = types.SimpleNamespace(index_exchange_done=None)
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        side.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(side):
++            x.add_(1.0)
++        meta.index_exchange_done = side.record_event()
++        attention_mla._join_index_exchange(meta)
++        out.copy_(x)
++    for i in range(3):
++        g.replay()
++        torch.cuda.synchronize()
++        assert torch.all(out == float(i + 1))
+diff --git a/tests/test_mla_prefill_wiring.py b/tests/test_mla_prefill_wiring.py
+index b66e7a2e2..306893642 100644
+--- a/tests/test_mla_prefill_wiring.py
++++ b/tests/test_mla_prefill_wiring.py
+@@ -128,6 +128,10 @@ def test_full_attention_assigns_the_stream_to_its_indexer(has_indexer):
+             "prefix": "layer",
+             "alt_stream": stream,
+             "has_indexer": has_indexer,
++            # ATOM_K3_DSA_INDEXER_STREAM's decode wiring sits in the same span;
++            # at DCP 1 it stays off and leaves the prefill stream alone.
++            "get_dcp_world_size": lambda: 1,
++            "envs": SimpleNamespace(ATOM_K3_DSA_INDEXER_STREAM=False),
+         },
+     )
+     assert (
+-- 
+2.43.0
+

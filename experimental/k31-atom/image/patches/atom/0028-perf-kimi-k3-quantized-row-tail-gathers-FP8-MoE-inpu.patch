@@ -1,0 +1,693 @@
+From a96e87fa087fd589fc993ab829103e1f3211e0ba Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 18:03:42 +0000
+Subject: [PATCH 28/42] perf(kimi-k3): quantized row-tail gathers: FP8 MoE
+ input, owner-routed MXFP4 wire, grouped gathers (default off)
+
+With ATOM_K3_ROW_TAIL_LOCAL_FRONT, the row tail's two remaining large gathers
+move what their consumer takes instead of bf16:
+
+- ATOM_K3_ROW_TAIL_MOE_INPUT_FP8: the MoE-input gather (it feeds only the
+  shared experts) moves gate_up's per-token FP8 input + scales, quantized on
+  the owner by gate_up's own quant (LinearBase.quantize_input). Same bytes
+  reach the a8w8 GEMM.
+- ATOM_K3_ROW_TAIL_ROUTED_WIRE: the owner routes its rows and quantizes the
+  latent to the experts' MXFP4 (FusedMoE.route_rows /
+  quantize_rows_for_experts); one gather moves fp4 + top-k weights/ids + e8m0
+  scales (2,032 instead of 8,960 B a row) and FusedMoE.forward_routed_rows
+  runs the experts on them. FusedMoE.routed_wire_refusal declines it for
+  experts that cannot take it (logged once, plain front).
+- ATOM_K3_ROW_TAIL_AG_GROUPED: TpRowShard.gather_parts / RowComm.
+  all_gather_parts move several per-row tensors in one ca all_gatherv launch
+  (also the LOCAL_ATTN_RES fp8 mix + scales).
+- ATOM_K3_ROW_TAIL_WIRE_CHECK (debug): run the plain path too and log
+  whether the outputs are bit-identical.
+
+pad_rows pads 1-byte dtypes as bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2f2c61192f250a180e222e4cd550a71aa3a0c1cc)
+---
+ atom/distributed/tp_row_comm.py |  68 +++++++++-
+ atom/distributed/tp_rows.py     |  26 +++-
+ atom/model_ops/linear.py        |  21 +++
+ atom/model_ops/moe.py           |  83 ++++++++++++
+ atom/models/kimi_k3/model.py    | 231 +++++++++++++++++++++++++++++---
+ atom/utils/envs.py              |  24 ++++
+ docs/environment_variables.md   |   4 +
+ 7 files changed, 432 insertions(+), 25 deletions(-)
+
+diff --git a/atom/distributed/tp_row_comm.py b/atom/distributed/tp_row_comm.py
+index 86ba7b0ab..44ee6cd9e 100644
+--- a/atom/distributed/tp_row_comm.py
++++ b/atom/distributed/tp_row_comm.py
+@@ -56,13 +56,22 @@ FLY_LEVELS = ("fp", "int8", "int6", "int4")
+ SITE_MOE_INPUT = "moe_input"
+ SITE_RESIDUAL = "residual"
+ SITE_MOE_FRONT = "moe_front"
++# Exact by contract: what `all_gather_parts` gathers (bytes of fp8 / fp4
++# data, their scales, top-k ids) must arrive unchanged on every backend.
++SITE_EXACT = "exact"
+ 
+ 
+ def pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
+-    """`x` with `missing` zero rows appended on dim 0, for any rank."""
++    """`x` with `missing` zero rows appended on dim 0, for any rank. A tensor
++    torch cannot pad in its own dtype (fp8, fp4x2, e8m0) is padded as bytes."""
+     if not missing:
+         return x
+-    return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
++    if x.is_floating_point() and x.element_size() >= 2:
++        return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
++    raw = nn.functional.pad(
++        _as_2d(x.contiguous()).view(torch.uint8), (0, 0, 0, missing)
++    )
++    return raw.view(x.dtype).view((x.shape[0] + missing,) + tuple(x.shape[1:]))
+ 
+ 
+ def _nbytes(t: torch.Tensor) -> int:
+@@ -73,6 +82,31 @@ def _as_2d(t: torch.Tensor) -> torch.Tensor:
+     return t.reshape(t.shape[0], -1)
+ 
+ 
++def _as_bytes(t: torch.Tensor) -> torch.Tensor:
++    """`t`'s rows as their uint8 bytes, `[S, row_bytes]` (a view)."""
++    return _as_2d(t).view(torch.uint8)
++
++
++def as_words(t: torch.Tensor) -> torch.Tensor:
++    """`t` as a tensor every gather backend copies verbatim: 2-byte dtypes as
++    they are; a 1- or 4-byte tensor (fp8 / fp4 data, e8m0 or fp32 scales,
++    int32 ids) as bf16 words when its rows have an even byte count, else as
++    uint8. A view; `from_words` undoes it on the gathered rows."""
++    if t.element_size() == 2:
++        return t
++    raw = _as_bytes(t)
++    return raw.view(torch.bfloat16) if raw.shape[1] % 2 == 0 else raw
++
++
++def from_words(gathered: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
++    """`as_words`'s gathered rows back in `like`'s dtype and row shape."""
++    if like.element_size() == 2:
++        return gathered
++    return (
++        gathered.view(torch.uint8).view(like.dtype).view((-1,) + tuple(like.shape[1:]))
++    )
++
++
+ def _cpu_vote(group, ok: bool) -> bool:
+     """True iff every rank of `group` (a GroupCoordinator) says ok."""
+     import torch.distributed as dist
+@@ -125,6 +159,7 @@ class RowComm:
+         fly_level: str = "fp",
+         fly_ag_quant: bool = False,
+         fly_ag_ca: bool = False,
++        grouped: bool = False,
+         max_bytes: int = 256 << 20,
+         vote: Callable[[Any, bool], bool] = _cpu_vote,
+     ) -> None:
+@@ -139,6 +174,8 @@ class RowComm:
+         self.fly_ag_quant = fly_ag_quant and fly_level != "fp"
+         # fly: exact (RAW) gathers take ca where it accepts them.
+         self.fly_ag_ca = fly_ag_ca
++        # `all_gather_parts`: several tensors in one ca `all_gatherv` launch.
++        self.grouped = grouped
+         self.max_bytes = int(max_bytes)
+         self._vote = vote
+         self.built = backend == "nccl"
+@@ -331,6 +368,29 @@ class RowComm:
+         self._took("all_gather", "ca" if use_ca else "nccl", x)
+         return out
+ 
++    def all_gather_parts(self, parts: list[torch.Tensor]) -> list[torch.Tensor]:
++        """Several tensors of this rank's `[S, ...]` rows (fp8 data and its
++        scales, a routed wire) -> each one's `[W*S, ...]`, bytes unchanged.
++
++        With `grouped`, the custom all-reduce communicator's `all_gatherv`
++        moves them in one launch where it takes them (it copies bytes
++        whatever the dtype; a part goes as its uint8 bytes). Otherwise, or
++        when it declines, each part takes `all_gather` at the exact site:
++        these bytes are never quantized."""
++        self.ensure_built()
++        parts = [p.contiguous() for p in parts]
++        if self.grouped and self.ca is not None and len(parts) > 1:
++            gatherv = getattr(self.ca, "custom_all_gatherv", None)
++            if gatherv is not None:
++                outs = gatherv([_as_bytes(p) for p in parts])
++                if outs is not None:
++                    self._took("all_gather_parts", "ca_v", parts[0])
++                    return [
++                        o.view(p.dtype).view((-1,) + tuple(p.shape[1:]))
++                        for o, p in zip(outs, parts)
++                    ]
++        return [from_words(self.all_gather(as_words(p), SITE_EXACT), p) for p in parts]
++
+     def close(self) -> None:
+         if self.fly is not None:
+             self.fly.close()
+@@ -350,7 +410,8 @@ def row_tail_comm(group) -> RowComm | None:
+     ag_quant = envs.ATOM_K3_ROW_TAIL_FLY_AG_QUANT
+     ag_ca = envs.ATOM_K3_ROW_TAIL_FLY_AG_CA
+     max_bytes = envs.ATOM_K3_ROW_TAIL_MAX_BYTES
+-    key = (backend, level, ag_quant, ag_ca, max_bytes)
++    grouped = envs.ATOM_K3_ROW_TAIL_AG_GROUPED
++    key = (backend, level, ag_quant, ag_ca, max_bytes, grouped)
+     cache = getattr(group, "_atom_row_tail_comms", None)
+     if cache is None:
+         cache = {}
+@@ -363,6 +424,7 @@ def row_tail_comm(group) -> RowComm | None:
+             fly_level=level,
+             fly_ag_quant=ag_quant,
+             fly_ag_ca=ag_ca,
++            grouped=grouped,
+             max_bytes=max_bytes,
+         )
+     return comm
+diff --git a/atom/distributed/tp_rows.py b/atom/distributed/tp_rows.py
+index 23d9c1b5f..1a6e78805 100644
+--- a/atom/distributed/tp_rows.py
++++ b/atom/distributed/tp_rows.py
+@@ -7,7 +7,13 @@
+ import torch
+ from aiter.dist.parallel_state import get_tp_group
+ 
+-from atom.distributed.tp_row_comm import SITE_RESIDUAL, pad_rows, row_tail_comm
++from atom.distributed.tp_row_comm import (
++    SITE_RESIDUAL,
++    as_words,
++    from_words,
++    pad_rows,
++    row_tail_comm,
++)
+ 
+ # Kept under its old name for the callers that import it from here.
+ _pad_rows = pad_rows
+@@ -64,6 +70,24 @@ class TpRowShard:
+             out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
+         return out[: self.num_tokens] if self.pad else out
+ 
++    def gather_parts(self, parts: list[torch.Tensor]) -> list[torch.Tensor]:
++        """This rank's `[chunk, ...]` rows of several tensors (fp8 data and
++        its scales, a routed wire) -> each one's `[T, ...]` rows, bytes
++        unchanged: never quantized, on any backend."""
++        if self.comm is not None:
++            outs = self.comm.all_gather_parts(parts)
++        else:
++            outs = [
++                from_words(
++                    self.group.all_gather(
++                        as_words(p.contiguous()), use_custom=False, dim=0
++                    ),
++                    p,
++                )
++                for p in parts
++            ]
++        return [o[: self.num_tokens] for o in outs] if self.pad else outs
++
+     def scatter(self, x: torch.Tensor) -> torch.Tensor:
+         """Per-rank partial sums over all `[T, ...]` rows -> summed local rows."""
+         if self.comm is not None:
+diff --git a/atom/model_ops/linear.py b/atom/model_ops/linear.py
+index 51b8ec4ad..44c7562d7 100644
+--- a/atom/model_ops/linear.py
++++ b/atom/model_ops/linear.py
+@@ -1743,6 +1743,27 @@ class LinearBase(nn.Module):
+             envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+         )
+ 
++    def per_token_fp8_input(self) -> bool:
++        """Whether `forward` quantizes a bf16 `x` itself, per token to FP8
++        (dynamic, no static input scale), before an a8w8 GEMM; then
++        `quantize_input` gives the bytes it would. Read at run time: online
++        quantization sets the quant type after loading."""
++        return (
++            not self.runs_bf16
++            and self.native_a8_group_rows is None
++            and self.quant_type.value == QuantType.per_Token.value
++            and self.params_dtype == dtypes.fp8
++            and getattr(self, "input_scale", None) is None
++        )
++
++    def quantize_input(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        """`(x_q, x_scale)` exactly as `forward` quantizes a 2-D bf16 `x` on
++        a `per_token_fp8_input` layer: per token, so the rows of a subset
++        are the same bytes as those rows of the whole, and
++        `forward(x_q, x_scale)` equals `forward(x)`."""
++        assert self.per_token_fp8_input(), "not a per-token FP8 input layer"
++        return self.quant_func(x, quant_dtype=self.params_dtype, scale=None)
++
+     @mark_trace
+     def forward(
+         self,
+diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
+index 0d105760c..aa8fd428f 100644
+--- a/atom/model_ops/moe.py
++++ b/atom/model_ops/moe.py
+@@ -6113,6 +6113,89 @@ class FusedMoE(torch.nn.Module):
+             False,
+         )
+ 
++    # ---- routed rows built on their owner (a TP row-sharded tail) ----------
++    #
++    # A model that holds each row on one TP rank (Kimi-K3's row tail) can route
++    # the row there and move only what the experts take: top-k weights and
++    # ids, and the activation already in the experts' MXFP4 with its e8m0
++    # scales, rather than the router logits and the bf16 activation.
++    # `routed_wire_refusal` says whether this layer's experts take it;
++    # `route_rows` and `quantize_rows_for_experts` run on the owner;
++    # `forward_routed_rows` runs the experts on the gathered rows.
++
++    def routed_wire_refusal(self, rows: int) -> str | None:
++        """Why the routed experts cannot take owner-routed MXFP4 rows on a
++        `rows`-row step, or None when they can: `forward(x, logits)` and
++        `forward_routed_rows` over `route_rows` / `quantize_rows_for_experts`
++        of the same rows then run the same routing and the same fused MoE
++        on the same bytes. Asked at run time (online quant and the backends
++        are set after construction); every input is the same on every rank."""
++        qm = self.quant_method
++        if type(qm) is not Mxfp4MoEMethod:
++            return f"experts are {type(qm).__name__}, not Mxfp4MoEMethod"
++        if qm.fused_experts is not None:
++            return "a modular kernel runs the experts"
++        if qm.use_triton or qm.use_triton_ep:
++            return "Triton experts"
++        if qm.use_flydsl_herd:
++            return "HERD routing"
++        if qm.routed_rows_wire is not None:
++            return "the method moves rows in its own wire"
++        if qm.quant_type != QuantType.per_1x32 or self.w13_weight.dtype != dtypes.fp4x2:
++            return "weights are not per-1x32 MXFP4"
++        if qm.activation_dtype(self, rows) != dtypes.fp4x2:
++            return "fused_moe does not quantize the activations to MXFP4"
++        if getattr(self, "w13_input_scale", None) is not None:
++            return "static activation scales"
++        if self.sp_mega_moe is not None or self._comm_fused_moe is not None:
++            return "SP MegaMoE / comm-fused MoE"
++        parallel = self.moe_parallel_config
++        if get_dp_group().world_size > 1 or parallel.dp_logical_ratio > 1:
++            return "DP gathers the routed rows"
++        if parallel.pcp_merge:
++            return "the PCP merge gathers the routed rows"
++        if self.balance_router_logits is not None:
++            return "fake-EPLB balanced logits"
++        if self.fused_route is not None:
++            return "a fused route places the step"
++        if self.num_fused_shared_experts:
++            return "fused shared experts"
++        return None
++
++    def route_rows(
++        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """`(topk_weights, topk_ids)` of some rows of a step, logical, as
++        `forward` routes those rows (per row; `routed_wire_refusal` is None)."""
++        return self.quant_method.select_experts(self, hidden_states, router_logits)
++
++    def quantize_rows_for_experts(
++        self, hidden_states: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """`(x_fp4, e8m0_scale [rows, K / 32])` of some rows: the per-1x32
++        MXFP4 quant fused_moe runs on a prefill step's activations before it
++        sorts the scales (aiter's split path; per row, so a subset's rows are
++        the bytes of those rows of the whole)."""
++        return get_hip_quant(QuantType.per_1x32)(
++            hidden_states, quant_dtype=dtypes.fp4x2, shuffle=False
++        )
++
++    def forward_routed_rows(
++        self,
++        x: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++        x_scale: torch.Tensor,
++    ) -> torch.Tensor:
++        """The routed experts on every row of a step from owner-built
++        routes and MXFP4 rows (`route_rows`, `quantize_rows_for_experts`,
++        then a gather): `forward_impl`'s TP path with the routing done.
++        Eager only; the caller is inside an opaque op."""
++        output = self._run_experts(x, topk_weights, topk_ids, x_scale)
++        if self.reduce_results and (self.tp_size > 1 or self.ep_size > 1):
++            output = get_tp_group().all_reduce(output, ca_fp8_quant=False)
++        return output
++
+     def _route(
+         self,
+         hidden_states: torch.Tensor,
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index 7857af010..425d4b169 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -12,7 +12,7 @@ import itertools
+ import logging
+ import weakref
+ from functools import lru_cache
+-from typing import ClassVar
++from typing import ClassVar, NamedTuple
+ 
+ import torch
+ from aiter import ActivationType, QuantType, dtypes
+@@ -162,6 +162,54 @@ def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
+         )
+ 
+ 
++class RoutedRows(NamedTuple):
++    """Every row of a row-tail step as the routed experts take it, routed
++    and quantized on the rows' owner (`row_local_routed_front`):
++    `FusedMoE.forward_routed_rows(*rows)`."""
++
++    x: torch.Tensor  # [T, latent / 2] MXFP4 (fp4x2)
++    topk_weights: torch.Tensor  # [T, top_k]
++    topk_ids: torch.Tensor  # [T, top_k]
++    x_scale: torch.Tensor  # [T, latent / 32] e8m0
++
++
++_routed_front_logged = False
++
++
++def row_local_routed_front(
++    gate: nn.Module,
++    down_proj: nn.Module,
++    experts: FusedMoE,
++    hidden_rows: torch.Tensor,
++    rows,
++) -> RoutedRows:
++    """`row_local_front` that moves what the routed experts take instead of
++    the router logits and the bf16 latent (ATOM_K3_ROW_TAIL_ROUTED_WIRE).
++
++    The owner runs the gate and the latent down-projection on its rows as
++    `row_local_front` does, then routes them (`FusedMoE.route_rows`: the
++    per-row top-k `forward` runs) and quantizes the latent to the experts'
++    MXFP4 (`quantize_rows_for_experts`: the per-row quant fused_moe runs
++    first). One gather then moves fp4 data, top-k weights and ids and e8m0
++    scales, 2,032 instead of 8,960 bytes a row at K3.1's 896 experts and
++    3,584 latent. Every step is per row, so the experts see the bytes
++    `row_local_front` + `forward` would hand them."""
++    global _routed_front_logged
++    if not _routed_front_logged:
++        _routed_front_logged = True
++        logger.info(
++            "Kimi-K3 row tail: routing + MXFP4 latent on local rows (%d rows per "
++            "rank of %d), then all-gathered as top-k + fp4 + scales",
++            hidden_rows.shape[0],
++            rows.num_tokens,
++        )
++    router_logits = gate(hidden_rows)
++    latent = down_proj(hidden_rows)
++    topk_weights, topk_ids = experts.route_rows(latent, router_logits)
++    x, x_scale = experts.quantize_rows_for_experts(latent)
++    return RoutedRows(*rows.gather_parts([x, topk_weights, topk_ids, x_scale]))
++
++
+ def _text_config(config):
+     return getattr(config, "text_config", config)
+ 
+@@ -558,6 +606,25 @@ class KimiSparseMoeBlock(nn.Module):
+         self.row_tail_local_front = (
+             self.row_shardable and envs.ATOM_K3_ROW_TAIL_LOCAL_FRONT
+         )
++        # With the local front: route and quantize the latent on the owner
++        # and gather what the experts take (`row_local_routed_front`), and
++        # gather the shared experts' FP8 input instead of the bf16 MoE input
++        # (`row_tail_moe_input`). Both ask the experts / gate_up at the first
++        # row-tail step whether they take it (`_routed_wire_takes`,
++        # `_moe_input_fp8_takes`); a refusal is logged once and runs the
++        # plain path.
++        self.row_tail_routed_wire = (
++            self.row_tail_local_front and envs.ATOM_K3_ROW_TAIL_ROUTED_WIRE
++        )
++        self.row_tail_moe_input_fp8 = (
++            self.row_tail_local_front and envs.ATOM_K3_ROW_TAIL_MOE_INPUT_FP8
++        )
++        self._row_tail_wire_check = envs.ATOM_K3_ROW_TAIL_WIRE_CHECK and (
++            self.row_tail_routed_wire or self.row_tail_moe_input_fp8
++        )
++        self._routed_wire_by_rows: dict[int, bool] = {}
++        self._moe_input_fp8_ok: bool | None = None
++        self._wire_checks: dict[str, list[int]] = {}
+         if self._use_dual_stream:
+             # Register self so `maybe_dual_stream_split_forward` can look this module up
+             # by prefix from static_forward_context (the op is Dynamo-opaque).
+@@ -695,12 +762,103 @@ class KimiSparseMoeBlock(nn.Module):
+             and not tbo_active()
+         )
+ 
++    def _routed_wire_takes(self, num_tokens: int) -> bool:
++        """Whether this `num_tokens` row-tail step takes the routed wire
++        (ATOM_K3_ROW_TAIL_ROUTED_WIRE and the experts accept it)."""
++        if not self.row_tail_routed_wire:
++            return False
++        ok = self._routed_wire_by_rows.get(num_tokens)
++        if ok is None:
++            reason = self.experts.routed_wire_refusal(num_tokens)
++            ok = reason is None
++            if len(self._routed_wire_by_rows) < 4096:
++                self._routed_wire_by_rows[num_tokens] = ok
++            if not ok and not getattr(self, "_routed_wire_refusal_logged", False):
++                self._routed_wire_refusal_logged = True
++                logger.warning(
++                    "%s: ATOM_K3_ROW_TAIL_ROUTED_WIRE declined at %d rows (%s); "
++                    "gathering logits and the bf16 latent",
++                    self.prefix,
++                    num_tokens,
++                    reason,
++                )
++        return ok
++
++    def _moe_input_fp8_takes(self) -> bool:
++        """Whether the row tail gathers the shared experts' FP8 input
++        (ATOM_K3_ROW_TAIL_MOE_INPUT_FP8 and gate_up quantizes per token)."""
++        if not self.row_tail_moe_input_fp8:
++            return False
++        if self._moe_input_fp8_ok is None:
++            gate_up = self.shared_experts.gate_up_proj
++            self._moe_input_fp8_ok = bool(gate_up.per_token_fp8_input())
++            if not self._moe_input_fp8_ok:
++                logger.warning(
++                    "%s: ATOM_K3_ROW_TAIL_MOE_INPUT_FP8 declined: the shared "
++                    "gate_up is not a per-token FP8 input layer (%s, %s)",
++                    self.prefix,
++                    gate_up.quant_type,
++                    gate_up.params_dtype,
++                )
++        return self._moe_input_fp8_ok
++
++    def row_tail_front(self, hidden_rows: torch.Tensor, rows):
++        """The routed experts' input of every row of a row-tail step built
++        on the rows' owner: `RoutedRows` under the routed wire, else
++        `(router_logits, routed_input)` (`row_local_front`); None without
++        ATOM_K3_ROW_TAIL_LOCAL_FRONT."""
++        if not self.row_tail_local_front:
++            return None
++        if self._routed_wire_takes(rows.num_tokens):
++            return row_local_routed_front(
++                self.gate,
++                self.routed_expert_down_proj,
++                self.experts,
++                hidden_rows,
++                rows,
++            )
++        return row_local_front(
++            self.gate, self.routed_expert_down_proj, hidden_rows, rows
++        )
++
++    def row_tail_moe_input(self, hidden_rows: torch.Tensor, rows, front):
++        """The gathered MoE input for `row_sharded_moe`: the shared experts'
++        `(fp8, scale)` input when the front feeds the routed experts and
++        gate_up takes it (ATOM_K3_ROW_TAIL_MOE_INPUT_FP8), quantized here
++        on the owner by gate_up's own per-token quant; else bf16 rows."""
++        if front is None or not self._moe_input_fp8_takes():
++            return rows.gather(hidden_rows, SITE_MOE_INPUT)
++        q, scale = self.shared_experts.gate_up_proj.quantize_input(hidden_rows)
++        return tuple(rows.gather_parts([q, scale]))
++
++    def _wire_check(self, what: str, got: torch.Tensor, want: torch.Tensor) -> None:
++        """ATOM_K3_ROW_TAIL_WIRE_CHECK: count and log whether a wire path's
++        output equals the plain path's, bit for bit (debug only: syncs)."""
++        same = torch.equal(got, want)
++        diff = (got.float() - want.float()).abs().max().item() if not same else 0.0
++        counts = self._wire_checks.setdefault(what, [0, 0])
++        counts[0] += 1
++        counts[1] += int(not same)
++        if counts[0] in (1, 2, 10, 100, 1000) or (not same and counts[1] <= 3):
++            logger.info(
++                "Kimi-K3 row tail wire check %s %s rows=%d: bitwise=%s max_abs_diff=%.3e "
++                "(%d of %d checks differ)",
++                self.prefix,
++                what,
++                got.shape[0],
++                same,
++                diff,
++                counts[1],
++                counts[0],
++            )
++
+     def row_sharded_moe(
+         self,
+-        hidden_states: torch.Tensor,
++        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+         rows,
+         prefix_rows: torch.Tensor,
+-        front: tuple[torch.Tensor, torch.Tensor] | None = None,
++        front: tuple[torch.Tensor, torch.Tensor] | RoutedRows | None = None,
++        check: tuple | None = None,
+     ) -> torch.Tensor:
+         """Scatter routed/shared partials, normalize and project local rows,
+         fold prefix/routed/shared in FP32, then cast once and gather.
+@@ -714,9 +872,14 @@ class KimiSparseMoeBlock(nn.Module):
+         inputs: the result is unchanged.
+ 
+         `front`: `(router_logits, routed_input)` of every row, already
+-        gathered (`row_local_front`); `hidden_states` then feeds only the
+-        shared experts. The caller gathers it before this method, so before
+-        the alt stream forks."""
++        gathered (`row_local_front`), or the routed experts' own input
++        (`RoutedRows`, `row_local_routed_front`); `hidden_states` then feeds
++        only the shared experts, and may be their `(fp8, scale)` input
++        (`row_tail_moe_input`). The caller gathers it before this method, so
++        before the alt stream forks.
++
++        `check` (ATOM_K3_ROW_TAIL_WIRE_CHECK, debug): `(bf16 hidden,
++        plain front)`; the plain path also runs and is compared."""
+         overlap = getattr(self, "_row_tail_shared_overlap", False)
+         if overlap:
+             current = torch.cuda.current_stream()
+@@ -724,12 +887,29 @@ class KimiSparseMoeBlock(nn.Module):
+             alt.wait_stream(current)
+             with torch.cuda.stream(alt):
+                 shared_output = rows.scatter(self.shared_experts(hidden_states))
+-        if front is None:
+-            router_logits = self.gate(hidden_states)
+-            routed_input = self.routed_expert_down_proj(hidden_states)
++        if isinstance(front, RoutedRows):
++            routed_output = self.experts.forward_routed_rows(*front)
+         else:
+-            router_logits, routed_input = front
+-        routed_output = self.experts(routed_input, router_logits)
++            if front is None:
++                router_logits = self.gate(hidden_states)
++                routed_input = self.routed_expert_down_proj(hidden_states)
++            else:
++                router_logits, routed_input = front
++            routed_output = self.experts(routed_input, router_logits)
++        if check is not None:
++            check_hidden, check_front = check
++            if isinstance(front, RoutedRows):
++                self._wire_check(
++                    "routed",
++                    routed_output,
++                    self.experts(check_front[1], check_front[0]),
++                )
++            if isinstance(hidden_states, tuple):
++                self._wire_check(
++                    "shared",
++                    self.shared_experts(hidden_states),
++                    self.shared_experts(check_hidden),
++                )
+         if overlap:
+             # hidden_states (read on alt) is freed on `current`, after this.
+             current.wait_stream(alt)
+@@ -2601,11 +2781,15 @@ class KimiDecoderLayer(nn.Module):
+             None if window is None else rows.shard(window),
+             rows.scatter(attn_partial),
+         )
+-        front = (
+-            row_local_front(moe.gate, moe.routed_expert_down_proj, hidden_rows, rows)
+-            if moe.row_tail_local_front
+-            else None
+-        )
++        front = moe.row_tail_front(hidden_rows, rows)
++        check = None
++        if moe._row_tail_wire_check and front is not None:
++            check = (
++                rows.gather(hidden_rows, SITE_MOE_INPUT),
++                row_local_front(
++                    moe.gate, moe.routed_expert_down_proj, hidden_rows, rows
++                ),
++            )
+         # Handing off on local rows, the residual is placed, not gathered: the
+         # next layer's `attn_res_rows_forward` reads only this rank's rows.
+         tail_rows = (
+@@ -2614,7 +2798,11 @@ class KimiDecoderLayer(nn.Module):
+             else rows
+         )
+         residual = moe.row_sharded_moe(
+-            rows.gather(hidden_rows, SITE_MOE_INPUT), tail_rows, prefix_rows, front
++            moe.row_tail_moe_input(hidden_rows, rows, front),
++            tail_rows,
++            prefix_rows,
++            front,
++            check,
+         )
+         return residual, torch.zeros_like(residual), torch.zeros_like(residual)
+ 
+@@ -2688,11 +2876,12 @@ class KimiDecoderLayer(nn.Module):
+         if add_hidden is None:
+             prefix[own].copy_(prefix_sum[own])
+         if isinstance(mixed, tuple):
+-            return (
+-                _gather_rows_exact(rows, mixed[0]),
+-                _gather_rows_exact(rows, mixed[1]),
+-                prefix,
++            # fp8 data and scales in one call: one launch under
++            # ATOM_K3_ROW_TAIL_AG_GROUPED, else one exact gather each.
++            data, scale = rows.gather_parts(
++                [pad_rows(t, rows.chunk - t.shape[0]) for t in mixed]
+             )
++            return data, scale, prefix
+         return (
+             _gather_rows_exact(rows, mixed),
+             mixed.new_empty((1,), dtype=torch.float32),
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index d2901b3ff..eea7e9ffb 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1440,6 +1440,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES": lambda: _flag_env(
+         "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES", "0"
+     ),
++    # Kimi-K3 row tail with ATOM_K3_ROW_TAIL_LOCAL_FRONT: the MoE-input
++    # all-gather (which then feeds only the shared experts) moves the shared
++    # gate_up's per-token FP8 activation and scales, quantized on the owning
++    # rank by gate_up's own quant, instead of bf16. Same bytes reach the GEMM.
++    "ATOM_K3_ROW_TAIL_MOE_INPUT_FP8": lambda: _flag_env(
++        "ATOM_K3_ROW_TAIL_MOE_INPUT_FP8", "0"
++    ),
++    # Kimi-K3 row tail with ATOM_K3_ROW_TAIL_LOCAL_FRONT: route on the owning
++    # rank and all-gather top-k weights / ids and the latent in the experts'
++    # MXFP4 (+ e8m0 scales) instead of the router logits and the bf16 latent.
++    "ATOM_K3_ROW_TAIL_ROUTED_WIRE": lambda: _flag_env(
++        "ATOM_K3_ROW_TAIL_ROUTED_WIRE", "0"
++    ),
++    # Kimi-K3 row tail: a gather of several per-row tensors (fp8 + scales,
++    # the routed wire) takes one custom all-reduce `all_gatherv` launch where
++    # it accepts them, instead of one gather per tensor.
++    "ATOM_K3_ROW_TAIL_AG_GROUPED": lambda: _flag_env(
++        "ATOM_K3_ROW_TAIL_AG_GROUPED", "0"
++    ),
++    # Debug: with ATOM_K3_ROW_TAIL_ROUTED_WIRE / _MOE_INPUT_FP8, also run the
++    # plain path on every row-tail step and log whether the outputs match.
++    "ATOM_K3_ROW_TAIL_WIRE_CHECK": lambda: _flag_env(
++        "ATOM_K3_ROW_TAIL_WIRE_CHECK", "0"
++    ),
+     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
+     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
+     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index ce978880e..4baf438fb 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -360,6 +360,10 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
+ | **ATOM_K3_ROW_TAIL_SHARED_OVERLAP** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: run the shared experts and their reduce-scatter on the MoE alt stream while the main stream runs the router, latent down-projection and routed experts. The shared reduce-scatter is issued before the routed one and the main stream waits for it first, so the TP collectives stay serialized; the output is unchanged. Needs the alt stream and experts that allow a concurrent shared stream; whichever `ATOM_K3_ROW_TAIL_COMM` backend is set carries the reduce-scatter. |
+ | **ATOM_K3_ROW_TAIL_LOCAL_FRONT** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: compute the MoE router gate (hidden -> experts) and the latent down-projection (hidden -> `routed_expert_hidden_size`), both replicated BF16 GEMMs, on this rank's own rows (1/8 of the step) and all-gather the logits and the latent (8192 x (896 + 3584) bf16 = 73 MB at 8K tokens), instead of running both on all rows on every rank. The gathered MoE input then only feeds the shared experts. The two gathers are exact on every `ATOM_K3_ROW_TAIL_COMM` backend (never quantized, `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` included); the GEMMs see the same rows, so routing and the latent match the replicated path up to the GEMM kernel the smaller row count selects. Composes with `ATOM_K3_ROW_TAIL_SHARED_OVERLAP` (the gathers are issued before the alt stream forks). |
+ | **ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: between two consecutive row-tail layers, keep the residual on each rank's own rows instead of all-gathering it, run the next layer's attention-input attention-residual mix (`self_attention_attn_res`, with its norm and per-token fp8 quant) on those rows only, and all-gather the mix's output instead (fp8 bytes + scales where the attention input is fp8, else bf16). Bit-identical: the mix is per token and keeps the whole step's launch config. Hand-offs into a block-closing layer, out of the last layer of the stage, and those of a layer the drafter taps (forward hooks) stay full. Takes whichever `ATOM_K3_ROW_TAIL_COMM` backend is set, always exact. |
++| **ATOM_K3_ROW_TAIL_MOE_INPUT_FP8** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail with `ATOM_K3_ROW_TAIL_LOCAL_FRONT`: the all-gather of the normalized MoE input, which then feeds only the shared experts, moves their `gate_up_proj`'s per-token FP8 input (data + fp32 scales, 7,172 instead of 14,336 bytes a row at hidden 7168) instead of bf16. Each rank quantizes its own rows with `gate_up_proj`'s own quant (`LinearBase.quantize_input`), so the GEMM reads the bytes it would have produced: bit-identical. Needs `gate_up_proj` to quantize its input per token to FP8 at run time (e.g. `ptpc_fp8` online quant); otherwise logged once and gathered in bf16. |
++| **ATOM_K3_ROW_TAIL_ROUTED_WIRE** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail with `ATOM_K3_ROW_TAIL_LOCAL_FRONT`: each rank also routes its own rows (`FusedMoE.route_rows`, the per-row top-k `forward` runs) and quantizes their latent to the routed experts' MXFP4 (`quantize_rows_for_experts`, the per-1x32 quant fused_moe runs before sorting the scales), then one gather moves fp4 data, top-k weights, top-k ids and e8m0 scales (2,032 instead of 8,960 bytes a row at 896 experts, latent 3584) and the experts run on them (`FusedMoE.forward_routed_rows`). Only where the experts take it (`FusedMoE.routed_wire_refusal`: direct MXFP4 `fused_moe`, no Triton / HERD / DP / PCP / fused route); otherwise logged once and the logits and bf16 latent are gathered. |
++| **ATOM_K3_ROW_TAIL_AG_GROUPED** | bool | 0 (false) | Kimi-K3 row tail on an `ATOM_K3_ROW_TAIL_COMM` backend: a gather of several per-row tensors (FP8 data + scales of `ATOM_K3_ROW_TAIL_MOE_INPUT_FP8` and of the `ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES` mix, the routed wire) takes one custom all-reduce `all_gatherv` launch where it accepts them (up to 4 tensors, 2 MiB x group size a rank), instead of one gather per tensor. Byte copies either way. |
++| **ATOM_K3_ROW_TAIL_WIRE_CHECK** | bool | 0 (false) | Debug, with `ATOM_K3_ROW_TAIL_ROUTED_WIRE` or `ATOM_K3_ROW_TAIL_MOE_INPUT_FP8`: every row-tail step also runs the plain path (bf16 gathers) and logs whether the routed-expert / shared-expert outputs are bit-identical (`Kimi-K3 row tail wire check ...`). Adds gathers and host syncs; not for serving. |
+ | **ATOM_GRAPH_SIDE_STREAMS** | bool | 1 (true); 0 when `GPU_MAX_HW_QUEUES` > 4 on MI355X (gfx950) | `0` records every CUDA graph on one stream: in a graph window (the capture loop, its warmup forward included, or any other stream capture) the dual-stream MoE fork (shared experts on `alt_stream`), DeepSeek-V4's compressor forks (`alt_stream`, `indexer_stream`), the Engram lookup (`EngramStaging`'s side stream) and every `side_stream` region (DeepSeek-V4.1's compressor and indexer in a whole-forward graph) run inline on the capture stream. Eager forwards keep their side streams, and so do a token graph's eager regions, which run between its segments rather than in them. HIP replays each recorded branch on a parallel stream bound to one of `GPU_MAX_HW_QUEUES` hardware queues; on MI355X, a branch whose queue shares a command-processor pipe with the launch queue (queue ids four apart, so a fifth queue is the first to) ran its kernels several times slower. Without branches nothing is bound, at the cost of the side branches' overlap in every graph. Unset, it is `0` where `GPU_MAX_HW_QUEUES` is above 4 (HIP's default) on MI355X (gfx950), the one generation measured, and `1` otherwise; set it to override either way. |
+ 
+ ### DSpark block sampling
+-- 
+2.43.0
+

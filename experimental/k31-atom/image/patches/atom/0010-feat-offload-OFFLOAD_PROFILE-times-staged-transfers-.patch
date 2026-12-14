@@ -1,0 +1,593 @@
+From ae850ac9ac23c672a3d87b891cc2543779d3d537 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Wed, 9 Dec 2026 23:11:35 +0000
+Subject: [PATCH 10/42] feat(offload): OFFLOAD_PROFILE times staged transfers
+ with GPU events
+
+[OFFLOAD-SAVE-PROF] / [OFFLOAD-LOAD-PROF] have always printed pack_ms,
+copy_ms, sync_ms, transfer_ms and effective_gbps, but the staged
+BlockGPUConnector path never filled them, so they read 0 on every line and
+a slow save could not be split into waiting to start, packing and copying.
+
+Under OFFLOAD_PROFILE=1, on a CUDA/HIP device, each staged save and load now
+records timing events: one at its first work (after the producer wait, before
+the block-ID upload), one pair around each staging group's pack kernel and
+host copy, and one right before the final fence. The events are read only
+after that fence returned (every one of them precedes it in stream order), so
+profiling adds no host synchronization; without OFFLOAD_PROFILE no event is
+recorded and the pipeline is unchanged. Reported per transfer:
+
+  pack_ms / copy_ms  GPU time of the pack kernels / host copies, summed
+                     over staging groups
+  transfer_ms        GPU span, first work to last
+  effective_gbps     bytes over transfer_ms
+  sync_ms            host wait in the final fence
+  queue_ms (new)     host span from the first work's enqueue to the fence's
+                     return, minus transfer_ms: how long the transfer waited
+                     before the GPU started it
+
+A save that waits behind queued forward work shows a large queue_ms with
+small pack/copy; CU starvation shows as a large pack_ms; a slow D2H path as a
+large copy_ms. The dense connector logs queue_ms after effective_gbps.
+
+Tests: tests/test_offload_transfer_timing.py (fake events and host clock:
+exact per-leg/span/sync/queue values for saves and loads, no timer without
+OFFLOAD_PROFILE or off device, no event recorded when unprofiled, empty
+summary before the fence; a ROCm test on real side streams).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4341db7db12ce46892846968d5b67d4b81bd64f3)
+Port note: from infx/k31-offload-stream-priority (rbrugaro-amd/ATOM). Conflict: atom/kv_transfer/offload/README.md
+env table only (this tree's ATOM_STORE_ASYNC_RENEW row carries an extra Kimi-K3 state-tier sentence);
+resolved by keeping this tree's ATOM_STORE_ASYNC_RENEW row and taking the commit's OFFLOAD_PROFILE row.
+Code, docs/environment_variables.md and tests auto-merged with hunks identical to 4341db7db.
+(cherry picked from commit d229aad8756f19891c083c3d63fabf6755c90727)
+---
+ atom/kv_transfer/offload/README.md            |   2 +-
+ .../offload/_block_gpu_connector.py           |  43 +++-
+ .../offload/atom_lmcache_staging.py           |  88 ++++++-
+ atom/kv_transfer/offload/dense/connector.py   |   6 +-
+ docs/environment_variables.md                 |   2 +-
+ tests/test_offload_transfer_timing.py         | 217 ++++++++++++++++++
+ 6 files changed, 350 insertions(+), 8 deletions(-)
+ create mode 100644 tests/test_offload_transfer_timing.py
+
+diff --git a/atom/kv_transfer/offload/README.md b/atom/kv_transfer/offload/README.md
+index 5566c2bb7..3964e0495 100644
+--- a/atom/kv_transfer/offload/README.md
++++ b/atom/kv_transfer/offload/README.md
+@@ -1773,7 +1773,7 @@ Connector-specific tuning (env):
+ | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
+ | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
+ | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
+-| `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
++| `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. On the staged (`BlockGPUConnector`) path it also times each transfer with GPU events: `pack_ms` / `copy_ms` (GPU time of the pack kernels and host copies, summed over staging groups), `transfer_ms` (GPU span from the transfer's first work to its last), `effective_gbps` (bytes over that span), `sync_ms` (host wait in the final fence) and `queue_ms` (host span minus GPU span: how long the transfer's first work waited before the GPU started it). Events are read only after the transfer's own final fence; with profiling off no events are recorded. |
+ 
+ Pinned-host asynchronous copies and one batched PAGE block-ID upload per
+ transfer are the built-in `BlockGPUConnector` fast path; there are no feature
+diff --git a/atom/kv_transfer/offload/_block_gpu_connector.py b/atom/kv_transfer/offload/_block_gpu_connector.py
+index 0a6486965..a9e4d3e5c 100644
+--- a/atom/kv_transfer/offload/_block_gpu_connector.py
++++ b/atom/kv_transfer/offload/_block_gpu_connector.py
+@@ -25,6 +25,7 @@ import torch
+ 
+ from atom.kv_transfer.disaggregation.types import SaveOperationId, SaveSourceGroupId
+ from atom.kv_transfer.offload.atom_lmcache_staging import (
++    StagingTimer,
+     _PipelineStage,
+     _StagingBuffer,
+     _ThreadTransferState,
+@@ -369,9 +370,11 @@ class BlockGPUConnector:
+     def last_transfer_stats(self) -> dict[str, int]:
+         """Return counts and fast-path evidence for this thread's last transfer.
+ 
+-        This intentionally contains no phase or GPU-event timings.  It exists
+-        so serving logs and the hardware probe can distinguish a real zero-byte
+-        operation from unavailable instrumentation and verify which path ran.
++        It exists so serving logs and the hardware probe can distinguish a real
++        zero-byte operation from unavailable instrumentation and verify which
++        path ran. Phase timings (``pack_ms``, ``copy_ms``, ``transfer_ms``,
++        ``sync_ms``, ``queue_ms``, ``effective_gbps``) are present only for a
++        successful CUDA transfer under ``OFFLOAD_PROFILE``; see `StagingTimer`.
+         """
+         stats = getattr(self._tls, "last_transfer_stats", None)
+         return dict(stats) if stats is not None else self._unavailable_transfer_stats()
+@@ -432,6 +435,13 @@ class BlockGPUConnector:
+     def _use_cuda(self) -> bool:
+         return self.device.type == "cuda"
+ 
++    def _transfer_timer(self) -> StagingTimer | None:
++        """A timer for the next transfer: only under ``OFFLOAD_PROFILE`` on a
++        CUDA device, so an unprofiled transfer records no extra events."""
++        if envs.OFFLOAD_PROFILE and self._use_cuda():
++            return StagingTimer()
++        return None
++
+     def _thread_state(self) -> _ThreadTransferState:
+         states = getattr(self._tls, "states", None)
+         if states is None:
+@@ -880,6 +890,7 @@ class BlockGPUConnector:
+         stage_b: _PipelineStage,
+         stage_b_enqueued: Callable[[_TransferGroup, Any], None] | None = None,
+         block_id_owner: Any | None = None,
++        timer: StagingTimer | None = None,
+     ) -> None:
+         """Drive an event-synced two-stage staging pipeline.
+ 
+@@ -913,6 +924,7 @@ class BlockGPUConnector:
+             release_buffer=self._release_staging_buffer_if_requested,
+             recover_buffer=recover,
+             stage_b_enqueued=stage_b_enqueued,
++            timer=timer,
+         )
+ 
+     def from_gpu(self, memory_obj: Any, start: int, end: int, **kwargs) -> None:
+@@ -953,6 +965,12 @@ class BlockGPUConnector:
+                 # below and every stage-A pack inherit the dependency.
+                 self._wait_for_save_source(state, producer_event)
+                 stats["producer_fenced"] = 1
++            timer = self._transfer_timer()
++            if timer is not None:
++                # After the producer wait is enqueued. The dense save has
++                # already host-waited that producer, so queue_ms is then the
++                # time this transfer's first work waited to start on the GPU.
++                timer.begin(state.pack_stream)
+             pack_stage, block_id_owner, prepared_ids_active = (
+                 self._prepare_block_id_stage(
+                     state, groups, "gpu_to_chunk_major_device_buffer"
+@@ -973,7 +991,15 @@ class BlockGPUConnector:
+                 ),
+                 stage_b_enqueued=self._queue_source_safe_group,
+                 block_id_owner=block_id_owner,
++                timer=timer,
+             )
++            if timer is not None:
++                stats.update(
++                    timer.summary(
++                        stats["total_bytes"],
++                        leg_names={"a": "pack_ms", "b": "copy_ms"},
++                    )
++                )
+ 
+     def batched_to_gpu(
+         self,
+@@ -990,6 +1016,9 @@ class BlockGPUConnector:
+                 return
+             state, groups = prepared
+             self._record_transfer_shape(stats, groups)
++            timer = self._transfer_timer()
++            if timer is not None:
++                timer.begin(state.pack_stream)
+             pack_stage, block_id_owner, prepared_ids_active = (
+                 self._prepare_block_id_stage(
+                     state, groups, "chunk_major_device_buffer_to_gpu"
+@@ -1009,4 +1038,12 @@ class BlockGPUConnector:
+                 ),
+                 stage_b=pack_stage,
+                 block_id_owner=block_id_owner,
++                timer=timer,
+             )
++            if timer is not None:
++                stats.update(
++                    timer.summary(
++                        stats["total_bytes"],
++                        leg_names={"a": "copy_ms", "b": "pack_ms"},
++                    )
++                )
+diff --git a/atom/kv_transfer/offload/atom_lmcache_staging.py b/atom/kv_transfer/offload/atom_lmcache_staging.py
+index 01a5355d9..2ee954ae1 100644
+--- a/atom/kv_transfer/offload/atom_lmcache_staging.py
++++ b/atom/kv_transfer/offload/atom_lmcache_staging.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import time
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ from typing import Any
+@@ -115,6 +116,79 @@ class _PipelineStage:
+     run: Callable[[Any, torch.Tensor], None]
+ 
+ 
++class StagingTimer:
++    """GPU-event timing of one staged transfer, for ``OFFLOAD_PROFILE``.
++
++    Only records events while the transfer is enqueued and reads them in
++    `summary`, which the caller invokes after the transfer's final host fence:
++    every event was recorded before that fence's completion event on a stream
++    the fence orders after, so reading them never waits. A transfer without a
++    timer records nothing.
++
++    ``begin`` marks the first work of the transfer on its first stream (after
++    any producer wait is enqueued, before the block-ID upload); ``end`` the last
++    work, right before the final fence. Per staging group, ``stage`` brackets
++    each leg's GPU work. The host side times the final fence wait and the span
++    from ``begin`` to the fence's return, so the time the first work sat queued
++    before the GPU started it is that span minus the GPU span.
++    """
++
++    def __init__(self) -> None:
++        self._begin = None
++        self._end = None
++        self._legs: dict[str, list[tuple[Any, Any]]] = {"a": [], "b": []}
++        self._t_begin = 0.0
++        self._t_fence0 = 0.0
++        self._t_fence1 = 0.0
++
++    @staticmethod
++    def _event(stream):
++        event = torch.cuda.Event(enable_timing=True)
++        event.record(stream)
++        return event
++
++    def begin(self, stream) -> None:
++        self._t_begin = time.perf_counter()
++        self._begin = self._event(stream)
++
++    def stage_start(self, stream):
++        return self._event(stream)
++
++    def stage_end(self, leg: str, stream, start) -> None:
++        self._legs[leg].append((start, self._event(stream)))
++
++    def end(self, stream) -> None:
++        if self._begin is None:
++            self.begin(stream)
++        self._end = self._event(stream)
++        self._t_fence0 = time.perf_counter()
++
++    def fenced(self) -> None:
++        self._t_fence1 = time.perf_counter()
++
++    def summary(self, total_bytes: int, *, leg_names: dict[str, str]) -> dict:
++        """Milliseconds per leg (summed over groups, keyed by ``leg_names``),
++        the GPU span, the final fence wait and the queue wait. Call only after
++        the final fence returned."""
++        if self._begin is None or self._end is None or not self._t_fence1:
++            return {}
++        out = {
++            leg_names[leg]: sum(start.elapsed_time(stop) for start, stop in pairs)
++            for leg, pairs in self._legs.items()
++        }
++        transfer_ms = self._begin.elapsed_time(self._end)
++        wall_ms = (self._t_fence1 - self._t_begin) * 1000
++        out.update(
++            transfer_ms=transfer_ms,
++            sync_ms=(self._t_fence1 - self._t_fence0) * 1000,
++            queue_ms=max(0.0, wall_ms - transfer_ms),
++            effective_gbps=(
++                total_bytes / (transfer_ms * 1e6) if transfer_ms > 0 else 0.0
++            ),
++        )
++        return out
++
++
+ def fence_submitted_work(stream) -> None:
+     """Wait for this submission point without draining later forward work.
+ 
+@@ -139,12 +213,14 @@ def run_staged_pipeline(
+         Callable[[_StagingBuffer, _PipelineStage, _PipelineStage], bool] | None
+     ) = None,
+     stage_b_enqueued: Callable[[Any, Any], None] | None = None,
++    timer: StagingTimer | None = None,
+ ) -> None:
+     """Drive a two-stream staging pipeline with explicit recovery ownership.
+ 
+     ``recover_buffer`` runs after any stage error and returns whether both
+     streams were fenced successfully. An unfenced buffer is never released;
+-    the caller can quarantine it from the recovery callback.
++    the caller can quarantine it from the recovery callback. ``timer``, if
++    given, gets each leg's GPU events and the final fence's host time.
+     """
+ 
+     staging_buffer = state.staging_buffer
+@@ -169,12 +245,18 @@ def run_staged_pipeline(
+                 # running and then let this side stream overwrite it early.
+                 device_buf = ensure_buffer(staging_buffer, group_nbytes(group))
+                 used_buffer = True
++                start = None if timer is None else timer.stage_start(stage_a.stream)
+                 stage_a.run(group, device_buf)
++                if timer is not None:
++                    timer.stage_end("a", stage_a.stream, start)
+             if fenced:
+                 staging_buffer.ready_event.record(stage_a.stream)
+                 stage_b.stream.wait_event(staging_buffer.ready_event)
+             with state.stream_ctx(stage_b.stream):
++                start = None if timer is None else timer.stage_start(stage_b.stream)
+                 stage_b.run(group, device_buf)
++                if timer is not None:
++                    timer.stage_end("b", stage_b.stream, start)
+             if fenced:
+                 staging_buffer.free_event.record(stage_b.stream)
+                 # Only ever true when an event was actually recorded: a stale
+@@ -182,7 +264,11 @@ def run_staged_pipeline(
+                 staging_buffer.free_event_valid = True
+             if stage_b_enqueued is not None:
+                 stage_b_enqueued(group, stage_b.stream)
++        if timer is not None:
++            timer.end(stage_b.stream)
+         fence_submitted_work(stage_b.stream)
++        if timer is not None:
++            timer.fenced()
+     except Exception:
+         buffer_safe_to_release = bool(
+             recover_buffer is not None
+diff --git a/atom/kv_transfer/offload/dense/connector.py b/atom/kv_transfer/offload/dense/connector.py
+index bcfe117a2..d83312d2f 100644
+--- a/atom/kv_transfer/offload/dense/connector.py
++++ b/atom/kv_transfer/offload/dense/connector.py
+@@ -365,7 +365,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
+                 "gpu_staging_chunk_bytes=%d gpu_staging_buffer_chunks=%d "
+                 "gpu_staging_buffer_bytes=%d total_bytes=%d "
+                 "pack_ms=%.2f copy_ms=%.2f sync_ms=%.2f "
+-                "transfer_ms=%.2f effective_gbps=%.2f "
++                "transfer_ms=%.2f effective_gbps=%.2f queue_ms=%.2f "
+                 "retrieve_ms=%.2f total_ms=%.2f",
+                 getattr(self, "_rank", "?"),
+                 req.req_id,
+@@ -386,6 +386,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
+                 float(transfer_stats.get("sync_ms", 0.0)),
+                 float(transfer_stats.get("transfer_ms", 0.0)),
+                 float(transfer_stats.get("effective_gbps", 0.0)),
++                float(transfer_stats.get("queue_ms", 0.0)),
+                 retrieve_ms,
+                 total_ms,
+             )
+@@ -443,7 +444,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
+                 "gpu_staging_buffer_chunks=%d gpu_staging_buffer_bytes=%d "
+                 "total_bytes=%d producer_fenced=%d pack_ms=%.2f copy_ms=%.2f "
+                 "sync_ms=%.2f transfer_ms=%.2f effective_gbps=%.2f "
+-                "store_ms=%.2f total_ms=%.2f",
++                "queue_ms=%.2f store_ms=%.2f total_ms=%.2f",
+                 getattr(self, "_rank", "?"),
+                 req.req_id,
+                 len(toks),
+@@ -462,6 +463,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
+                 float(transfer_stats.get("sync_ms", 0.0)),
+                 float(transfer_stats.get("transfer_ms", 0.0)),
+                 float(transfer_stats.get("effective_gbps", 0.0)),
++                float(transfer_stats.get("queue_ms", 0.0)),
+                 store_ms,
+                 total_ms,
+             )
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 64bf637b6..efe5b3458 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -589,7 +589,7 @@ derive a bound.
+ | **OFFLOAD_MP_TRANSFER_THREAD** | bool | 0 | `lmcache_mp`: TP workers submit stores and retrieves from a thread instead of the forward thread, fenced by reused interprocess events recorded on the forward thread. An LMCache adapter that records its own pooled producer events must accept `producer_event_recorded`, or the worker keeps submitting inline. |
+ | **OFFLOAD_MP_SAVE_SAME_STEP** | bool | 0 | `lmcache_mp`: emit a prefill chunk's save in the step that computes it instead of one step later. The worker fences it right after that step's forward is enqueued and submits it once the forward has finished: with `OFFLOAD_MP_TRANSFER_THREAD` as soon as the fence completes, otherwise after the forward returns. (Submitting mid-forward would make the LMCache server wait on its single copy stream and block every transfer queued behind the save.) Off under pipeline parallelism and for native-state (DSv4) layouts. |
+ | **OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT** | bool | 1 (true) | On by default; set to `0` to always wait for the lookup. Admit a prefill without waiting for its external-tier lookup when the lookup cannot change what is loaded: the HBM prefix leaves fewer than `OFFLOAD_MIN_LOAD_TOKENS` tokens uncached, so every load path would refuse the tier hit. Requires an asynchronous lookup (LMCache MP) and is not applied with joint KV/state offload. The lookup is still sent, because it refreshes the prefix's L1 LRU recency and opens the MP session whose end touches the request's chunks; its answer is not used as a load hit. The save floor starts at the HBM prefix and is lowered to the tier's contiguous hit when the answer arrives (or to 0 if it never does), so chunks the tier evicted are stored again. Read locks are released when the answer arrives; the MP session ends after that, and an unanswered lookup is given up after 120 s, leaving its locks to the read TTL. |
+-| **OFFLOAD_PROFILE** | bool | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` per-transfer records, and once a minute an `[OFFLOAD-PERF]` line per scheduler with lookup/save/load-skip counters and per-step timings. An empty value reads as off. |
++| **OFFLOAD_PROFILE** | bool | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` per-transfer records (on the in-process LMCache connectors with GPU-event `pack_ms`, `copy_ms`, `transfer_ms`, `sync_ms` and `queue_ms`, read after each transfer's final fence), and once a minute an `[OFFLOAD-PERF]` line per scheduler with lookup/save/load-skip counters and per-step timings. An empty value reads as off. |
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+diff --git a/tests/test_offload_transfer_timing.py b/tests/test_offload_transfer_timing.py
+new file mode 100644
+index 000000000..736af51e4
+--- /dev/null
++++ b/tests/test_offload_transfer_timing.py
+@@ -0,0 +1,217 @@
++# SPDX-License-Identifier: MIT
++"""OFFLOAD_PROFILE GPU-event timing of staged offload transfers."""
++
++from contextlib import contextmanager
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from atom.kv_transfer.offload import atom_lmcache_staging as staging
++from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
++
++
++class _GpuClock:
++    """Fake device time: an event records the clock when it is recorded."""
++
++    now = 0.0
++
++
++class _FakeEvent:
++    def __init__(self, enable_timing=False, blocking=False):
++        self.enable_timing = enable_timing
++        self.t = None
++
++    def record(self, _stream=None):
++        self.t = _GpuClock.now
++
++    def synchronize(self):
++        pass
++
++    def elapsed_time(self, end):
++        assert self.enable_timing and end.enable_timing
++        return end.t - self.t
++
++
++class _FakeStream:
++    def wait_event(self, _event):
++        pass
++
++    def synchronize(self):
++        pass
++
++
++def _host_clock(monkeypatch, *values):
++    ticks = iter(values)
++    monkeypatch.setattr(
++        staging, "time", SimpleNamespace(perf_counter=lambda: next(ticks))
++    )
++
++
++@pytest.fixture
++def fake_cuda_events(monkeypatch):
++    _GpuClock.now = 0.0
++    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
++    # Fake streams complete on synchronize(); the real fence needs a device.
++    monkeypatch.setattr(staging, "fence_submitted_work", lambda s: s.synchronize())
++
++
++def _connector(monkeypatch, *, profile: bool):
++    monkeypatch.setenv("OFFLOAD_GPU_STAGING_CHUNKS", "2")
++    monkeypatch.delenv("OFFLOAD_GPU_STAGING_MAX_BYTES", raising=False)
++    monkeypatch.delenv("OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER", raising=False)
++    if profile:
++        monkeypatch.setenv("OFFLOAD_PROFILE", "1")
++    else:
++        monkeypatch.delenv("OFFLOAD_PROFILE", raising=False)
++    codec = SimpleNamespace(device=torch.device("cpu"), bytes_per_block=3)
++    return BlockGPUConnector(codec, block_size=4, chunk_size=8)
++
++
++def test_no_timer_without_profile_or_off_device(monkeypatch):
++    connector = _connector(monkeypatch, profile=False)
++    monkeypatch.setattr(connector, "_use_cuda", lambda: True)
++    assert connector._transfer_timer() is None
++
++    connector = _connector(monkeypatch, profile=True)
++    assert connector._transfer_timer() is None  # CPU device: no events
++    monkeypatch.setattr(connector, "_use_cuda", lambda: True)
++    assert isinstance(connector._transfer_timer(), staging.StagingTimer)
++
++
++def test_summary_is_empty_until_the_final_fence(fake_cuda_events, monkeypatch):
++    _host_clock(monkeypatch, 1.0, 1.1)
++    timer = staging.StagingTimer()
++    timer.begin(_FakeStream())
++    assert timer.summary(10, leg_names={"a": "pack_ms", "b": "copy_ms"}) == {}
++    timer.end(_FakeStream())
++    assert timer.summary(10, leg_names={"a": "pack_ms", "b": "copy_ms"}) == {}
++
++
++def _harness_state():
++    pack, copy = _FakeStream(), _FakeStream()
++
++    @contextmanager
++    def stream_ctx(_stream):
++        yield
++
++    return SimpleNamespace(
++        begin_transfer=lambda: None,
++        pack_stream=pack,
++        copy_stream=copy,
++        stream_ctx=stream_ctx,
++        staging_buffer=SimpleNamespace(
++            tensor=None,
++            ready_event=_FakeEvent(),
++            free_event=_FakeEvent(),
++            free_event_valid=False,
++        ),
++    )
++
++
++@pytest.mark.parametrize("direction", ["d2h", "h2d"])
++def test_profiled_transfer_reports_leg_span_sync_and_queue(
++    fake_cuda_events, monkeypatch, direction
++):
++    connector = _connector(monkeypatch, profile=True)
++    state = _harness_state()
++    monkeypatch.setattr(connector, "_use_cuda", lambda: True)
++    monkeypatch.setattr(connector, "_assert_fused_chunk_major_available", lambda: None)
++    monkeypatch.setattr(connector, "_thread_state", lambda: state)
++
++    def gpu_work(ms):
++        def run(*_args, **_kwargs):
++            _GpuClock.now += ms
++
++        return run
++
++    # The pack kernel (either direction) takes 2 ms per group, the host copy 3.
++    connector.codec.gpu_to_chunk_major_device_buffer = gpu_work(2.0)
++    connector.codec.chunk_major_device_buffer_to_gpu = gpu_work(2.0)
++    monkeypatch.setattr(connector, "_slice_to_memory_objs", gpu_work(3.0))
++    monkeypatch.setattr(connector, "_memory_objs_to_slice", gpu_work(3.0))
++    # Host: begin at 100 s, fence entered at +8 ms, returned at +25 ms.
++    _host_clock(monkeypatch, 100.0, 100.008, 100.025)
++
++    memory_objs = [
++        SimpleNamespace(tensor=torch.zeros(6, dtype=torch.uint8)),
++        SimpleNamespace(tensor=torch.zeros(6, dtype=torch.uint8)),
++        SimpleNamespace(tensor=torch.zeros(3, dtype=torch.uint8)),
++    ]
++    transfer = (
++        connector.batched_from_gpu
++        if direction == "d2h"
++        else connector.batched_to_gpu
++    )
++    transfer(memory_objs, [0, 8, 16], [8, 16, 17], block_ids=list(range(5)))
++
++    stats = connector.last_transfer_stats()
++    assert stats["transfer_succeeded"] == 1
++    assert stats["groups"] == 2
++    assert stats["pack_ms"] == pytest.approx(4.0)
++    assert stats["copy_ms"] == pytest.approx(6.0)
++    assert stats["transfer_ms"] == pytest.approx(10.0)
++    assert stats["sync_ms"] == pytest.approx(17.0)
++    # 25 ms host span - 10 ms GPU span.
++    assert stats["queue_ms"] == pytest.approx(15.0)
++    assert stats["effective_gbps"] == pytest.approx(15 / (10.0 * 1e6))
++
++
++def test_unprofiled_transfer_records_no_timing_events(monkeypatch):
++    connector = _connector(monkeypatch, profile=False)
++    state = _harness_state()
++    monkeypatch.setattr(connector, "_use_cuda", lambda: True)
++    monkeypatch.setattr(connector, "_assert_fused_chunk_major_available", lambda: None)
++    monkeypatch.setattr(connector, "_thread_state", lambda: state)
++    monkeypatch.setattr(staging, "fence_submitted_work", lambda s: s.synchronize())
++
++    def no_timing_event(*_args, **kwargs):
++        raise AssertionError("an unprofiled transfer created an event")
++
++    monkeypatch.setattr(torch.cuda, "Event", no_timing_event)
++    connector.codec.gpu_to_chunk_major_device_buffer = lambda *a, **k: None
++    monkeypatch.setattr(connector, "_slice_to_memory_objs", lambda *a, **k: None)
++    connector.batched_from_gpu(
++        [SimpleNamespace(tensor=torch.zeros(6, dtype=torch.uint8))],
++        [0],
++        [8],
++        block_ids=[0, 1],
++    )
++    stats = connector.last_transfer_stats()
++    assert stats["transfer_succeeded"] == 1
++    assert "pack_ms" not in stats and "queue_ms" not in stats
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
++def test_timer_on_device_streams():
++    device = torch.device("cuda", torch.cuda.current_device())
++    state = staging._ThreadTransferState(device, True)
++    src = torch.randint(0, 255, (4, 1 << 20), dtype=torch.uint8, device=device)
++    host = torch.empty((4, 1 << 20), dtype=torch.uint8).pin_memory()
++    timer = staging.StagingTimer()
++    timer.begin(state.pack_stream)
++
++    def ensure(buf, nbytes):
++        if buf.tensor is None:
++            buf.tensor = torch.empty(1 << 20, dtype=torch.uint8, device=device)
++        return buf.tensor[:nbytes]
++
++    staging.run_staged_pipeline(
++        state,
++        list(range(4)),
++        stage_a=staging._PipelineStage(
++            state.pack_stream, lambda i, buf: buf.copy_(src[i])
++        ),
++        stage_b=staging._PipelineStage(
++            state.copy_stream,
++            lambda i, buf: host[i].copy_(buf, non_blocking=True),
++        ),
++        ensure_buffer=ensure,
++        group_nbytes=lambda _i: 1 << 20,
++        timer=timer,
++    )
++    out = timer.summary(4 << 20, leg_names={"a": "pack_ms", "b": "copy_ms"})
++    assert torch.equal(host, src.cpu())
++    assert out["pack_ms"] > 0 and out["copy_ms"] > 0
++    assert out["transfer_ms"] >= max(out["pack_ms"], out["copy_ms"])
++    assert out["queue_ms"] >= 0 and out["sync_ms"] >= 0
+-- 
+2.43.0
+

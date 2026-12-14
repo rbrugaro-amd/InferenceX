@@ -1,0 +1,744 @@
+From 98152969e4a58f6a16cbc24161a88f31b8aa32ae Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 09:21:52 +0000
+Subject: [PATCH 19/42] perf(kimi-k3): next layer's AttnRes mix on local rows
+ in the TP8 row tail (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES, default off)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On a TP8 row-sharded prefill step every MoE layer ends with an all-gather of
+the residual, and the next layer's attention-input mix
+(`self_attention_attn_res`: block-residual softmax mix + input norm + fp8
+quant) then runs on all 8192 rows on every rank: 26 ms of a ~400 ms 8K step
+(notes: profile §1, §4 #4), against 18 us per layer for the row tail's own
+mix on 1/8 of the rows.
+
+With ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES=1 the hand-off between two row-tail
+layers stays on each rank's own rows:
+- the sender's row tail places its residual rows in a [T, H] tensor
+  (`TpRowShard.place`, no collective) instead of gathering them;
+- the receiver's mix runs on those rows only (`AttnRes.mix_rows`, with the
+  whole step's launch config) inside a new opaque op
+  `kimi_k3_attn_res_rows_forward`, which then all-gathers its output: the
+  normed bf16 mix, or the fp8 mix and its per-token scales as raw bytes
+  (half the residual's bytes on the KDA layers);
+- the receiver's own row tail reads only its rows of the prefix, as before.
+Every row is computed by the same kernel with the same config and every
+gather is exact, so the step is bit-identical; the number of collectives per
+layer is unchanged.
+
+Which hand-offs go local is static plus one runtime check, both inside the
+ops, so shapes at every op boundary stay [T, ...] and torch.compile sees no
+branch: `wire_row_handoffs` (model init) pairs consecutive row-tail layers
+whose receiver mixes and does not close a block (a closing layer banks its
+prefix, which later sites read whole); the last layer of a stage never hands
+off. `hands_off_rows` (asked by sender and receiver alike) requires a
+row-tail step (>= 4096 tokens, not capturing, no TBO) and no forward hook on
+the sender / pre-hook on the receiver, so a drafter's aux tap always reads a
+whole hand-off. K3.1 (93 layers, block 12): 84 of 92 hand-offs are wired.
+
+Independent of the row tail's MoE internals: `row_sharded_moe` is unchanged;
+its residual gather (site `residual`) is redirected by a `rows` wrapper.
+
+Tests (CPU, 8 simulated ranks): a 5-layer stack with block-closing and
+mid-block layers is bit-identical with the flag on (4096/4101 tokens, bf16
+and fp8 attention inputs, gathered fp8 bytes and scales equal), with the
+off-row values poisoned to NaN; steps below the floor / at the stream
+threshold / under capture keep the exact launch sequence; a tapped hand-off
+stays whole; wiring; fake dispatch; `TpRowShard.place`; the flag's default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8deff46584f72375f232d13b96bebf4834e34506)
+---
+ atom/distributed/tp_rows.py                   |  14 +
+ atom/models/kimi_k3/model.py                  | 253 ++++++++++++++-
+ atom/utils/envs.py                            |   7 +
+ docs/environment_variables.md                 |   1 +
+ .../test_kimi_k3_row_tail_local_attn_res.py   | 287 ++++++++++++++++++
+ 5 files changed, 555 insertions(+), 7 deletions(-)
+ create mode 100644 tests/models/test_kimi_k3_row_tail_local_attn_res.py
+
+diff --git a/atom/distributed/tp_rows.py b/atom/distributed/tp_rows.py
+index bfbc5247d..23d9c1b5f 100644
+--- a/atom/distributed/tp_rows.py
++++ b/atom/distributed/tp_rows.py
+@@ -41,6 +41,20 @@ class TpRowShard:
+         rows = x[self.start : self.start + self.chunk]
+         return pad_rows(rows, self.chunk - rows.shape[0])
+ 
++    @property
++    def real_rows(self) -> int:
++        """How many of this rank's `chunk` rows are real tokens, not padding."""
++        return max(0, min(self.chunk, self.num_tokens - self.start))
++
++    def place(self, x: torch.Tensor) -> torch.Tensor:
++        """This rank's `[chunk, ...]` rows -> a `[T, ...]` tensor holding them
++        at their own rows, without a collective: the other ranks' rows are
++        left unwritten, so only this rank's rows may be read back."""
++        out = x.new_empty((self.num_tokens,) + tuple(x.shape[1:]))
++        real = self.real_rows
++        out[self.start : self.start + real].copy_(x[:real])
++        return out
++
+     def gather(self, x: torch.Tensor, site: str = SITE_RESIDUAL) -> torch.Tensor:
+         """This rank's rows -> all `[T, ...]` rows. `site` names what is
+         gathered, for a backend that may quantize some gathers."""
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index 4dd1f0877..d061b3a36 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -8,6 +8,7 @@ weights live under ``language_model.*`` in the checkpoint, so this module keeps
+ the same object hierarchy and skips the vision tower/projector tensors.
+ """
+ 
++import itertools
+ import logging
+ import weakref
+ from functools import lru_cache
+@@ -26,7 +27,12 @@ from einops import rearrange
+ from torch import nn
+ 
+ from atom.config import Config, QuantizationConfig, get_current_atom_config
+-from atom.distributed.tp_row_comm import SITE_MOE_FRONT, SITE_MOE_INPUT
++from atom.distributed.tp_row_comm import (
++    SITE_MOE_FRONT,
++    SITE_MOE_INPUT,
++    SITE_RESIDUAL,
++    pad_rows,
++)
+ from atom.distributed.tp_rows import TpRowShard
+ from atom.model_ops.attention_mla import (
+     MLAModules,
+@@ -93,6 +99,8 @@ from atom.utils.region_graph import (
+ )
+ from atom.utils.tbo.ubatching import tbo_active
+ 
++logger = logging.getLogger("atom")
++
+ # TP8/gfx950 Kimi-K3.1-Pro at C1: 4K was the lowest tested prefill with
+ # lower first-choices-chunk TTFT (4K/8K/12K/16K tested). Below 4K is unmeasured;
+ # this floor does not locate the exact crossover. Other TP widths are
+@@ -101,8 +109,6 @@ _MOE_ROW_SHARD_MIN_TOKENS = 4096
+ _MOE_ROW_SHARD_TP_SIZE = 8
+ _local_front_logged = False
+ 
+-logger = logging.getLogger("atom")
+-
+ 
+ def row_local_front(
+     gate: nn.Module, down_proj: nn.Module, hidden_rows: torch.Tensor, rows
+@@ -2286,6 +2292,85 @@ kimi_k3_post_attention_forward_op = direct_register_custom_op(
+ )
+ 
+ 
++# K3 attention-input AttnRes mix of a layer whose predecessor's row tail may
++# hand it the residual on each rank's own rows (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES).
++# Returns (mixed, scale, prefix), all fresh tensors; scale is a (1,) dummy
++# unless the mix is quantized. Like the row tail, it decides inside whether
++# this step's rows are local, so every output keeps its full [T, ...] shape.
++
++
++def kimi_k3_attn_res_rows_forward(
++    prefix_sum: torch.Tensor,
++    block_residual: torch.Tensor | None,
++    add_hidden: torch.Tensor | None,
++    add_hidden2: torch.Tensor | None,
++    layer_name: str,
++    quant_dtype: torch.dtype | None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    self = get_current_atom_config().compilation_config.static_forward_context[
++        layer_name
++    ]
++    return self.attn_res_rows_forward(
++        prefix_sum, block_residual, add_hidden, add_hidden2
++    )
++
++
++def _kimi_k3_attn_res_rows_forward_fake(
++    prefix_sum: torch.Tensor,
++    block_residual: torch.Tensor | None,
++    add_hidden: torch.Tensor | None,
++    add_hidden2: torch.Tensor | None,
++    layer_name: str,
++    quant_dtype: torch.dtype | None,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    mixed = torch.empty_like(prefix_sum, dtype=quant_dtype or prefix_sum.dtype)
++    scale = prefix_sum.new_empty(
++        (prefix_sum.shape[0], 1) if quant_dtype is not None else (1,),
++        dtype=torch.float32,
++    )
++    return mixed, scale, torch.empty_like(prefix_sum)
++
++
++kimi_k3_attn_res_rows_forward_op = direct_register_custom_op(
++    op_name="kimi_k3_attn_res_rows_forward",
++    op_func=kimi_k3_attn_res_rows_forward,
++    mutates_args=(),
++    fake_impl=_kimi_k3_attn_res_rows_forward_fake,
++    tags=(torch.Tag.needs_fixed_stride_order,),
++)
++
++# Any gather site but SITE_MOE_INPUT is exact on every row-tail backend.
++_SITE_ATTN_INPUT = "attn_input"
++
++
++def _gather_rows_exact(rows: TpRowShard, x: torch.Tensor) -> torch.Tensor:
++    """This rank's real rows of ``x`` -> all ``[T, ...]`` rows, bytes unchanged.
++
++    A 1- or 4-byte tensor (an fp8 activation, its fp32 scales) travels as
++    bf16 words, which every backend copies verbatim."""
++    wire = x if x.element_size() == 2 else x.view(torch.bfloat16)
++    wire = pad_rows(wire, rows.chunk - wire.shape[0])
++    out = rows.gather(wire, _SITE_ATTN_INPUT)
++    return out if x.element_size() == 2 else out.view(x.dtype)
++
++
++class _ResidualRowsStay:
++    """``rows`` for a row tail whose residual stays on this rank's rows: its
++    residual gather (`SITE_RESIDUAL`) places them in a ``[T, ...]`` tensor
++    instead (`TpRowShard.place`); every other call goes to ``rows``."""
++
++    def __init__(self, rows: TpRowShard) -> None:
++        self.rows = rows
++
++    def __getattr__(self, name):
++        return getattr(self.rows, name)
++
++    def gather(self, x: torch.Tensor, site: str = SITE_RESIDUAL) -> torch.Tensor:
++        if site == SITE_RESIDUAL:
++            return self.rows.place(x)
++        return self.rows.gather(x, site)
++
++
+ class KimiDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -2340,6 +2425,13 @@ class KimiDecoderLayer(nn.Module):
+             self.self_attn.o_proj.reduce_results = False
+             cc = get_current_atom_config().compilation_config
+             cc.static_forward_context[prefix] = self
++        # Set by `wire_row_handoffs` (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES): weak
++        # references to the neighbour this layer's row tail may hand its
++        # residual to on local rows, and the one it may receive it from;
++        # `receives_rows` routes forward() through `attn_res_rows_forward`.
++        self._rows_handoff_to = None
++        self._rows_handoff_from = None
++        self.receives_rows = False
+         # Fuse the activation quant into input_layernorm when the attention input
+         # projection(s) run with a fusable quant scheme (self_attn decides and
+         # exposes the flag + representative prefix). The normed output then flows
+@@ -2498,11 +2590,119 @@ class KimiDecoderLayer(nn.Module):
+             if moe.row_tail_local_front
+             else None
+         )
++        # Handing off on local rows, the residual is placed, not gathered: the
++        # next layer's `attn_res_rows_forward` reads only this rank's rows.
++        tail_rows = (
++            _ResidualRowsStay(rows)
++            if self.hands_off_rows(attn_partial.shape[0])
++            else rows
++        )
+         residual = moe.row_sharded_moe(
+-            rows.gather(hidden_rows, SITE_MOE_INPUT), rows, prefix_rows, front
++            rows.gather(hidden_rows, SITE_MOE_INPUT), tail_rows, prefix_rows, front
+         )
+         return residual, torch.zeros_like(residual), torch.zeros_like(residual)
+ 
++    def hands_off_rows(self, num_tokens: int) -> bool:
++        """Whether this step's row tail leaves the residual on each rank's own
++        rows for the next layer (`attn_res_rows_forward`).
++
++        The sender's row tail and the receiver's mix both ask this, of the
++        sender, in the same forward, so they agree. Needs a wired receiver
++        (`wire_row_handoffs`), a row-tail step, and no hook that could read
++        the hand-off whole: a forward hook on the sender (a drafter's aux tap
++        of its output) or a pre-hook on the receiver (a tap of its input).
++        """
++        receiver = None if self._rows_handoff_to is None else self._rows_handoff_to()
++        return (
++            receiver is not None
++            and not self._forward_hooks
++            and not receiver._forward_pre_hooks
++            and self.block_sparse_moe.takes_row_tail(num_tokens)
++        )
++
++    def attn_res_rows_forward(
++        self,
++        prefix_sum: torch.Tensor,
++        block_residual: torch.Tensor | None,
++        add_hidden: torch.Tensor | None,
++        add_hidden2: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """``self_attention_attn_res`` of a wired receiver, as
++        ``(mixed, scale, prefix)`` (scale a (1,) dummy unless quantized).
++
++        When the sender handed its residual off on local rows, only this
++        rank's rows of ``prefix_sum`` are valid: the mix runs on those rows,
++        with the whole step's launch config so each row has the bits the
++        whole-step mix gives it, and its output (normed, maybe fp8) is
++        all-gathered in place of the residual. ``prefix`` then holds this
++        rank's rows only, which is all this layer's row tail reads.
++        """
++        site = self.self_attention_attn_res
++        num_tokens = prefix_sum.shape[0]
++        sender = None if self._rows_handoff_from is None else self._rows_handoff_from()
++        if (
++            block_residual is None
++            or sender is None
++            or not sender.hands_off_rows(num_tokens)
++        ):
++            mixed, prefix = site(
++                prefix_sum, block_residual, add_hidden, add_hidden2, close_block=True
++            )
++            if prefix is prefix_sum:
++                prefix = prefix.clone()
++            if isinstance(mixed, tuple):
++                return mixed[0], mixed[1], prefix
++            return mixed, mixed.new_empty((1,), dtype=torch.float32), prefix
++        rows = TpRowShard(
++            num_tokens,
++            self.block_sparse_moe.tp_size,
++            get_tensor_model_parallel_rank(),
++            row_tail=True,
++        )
++        own = slice(rows.start, rows.start + rows.real_rows)
++        prefix = torch.empty_like(prefix_sum)
++        mixed, _ = site.mix_rows(
++            prefix_sum[own],
++            block_residual[own],
++            None if add_hidden is None else add_hidden[own],
++            None if add_hidden2 is None else add_hidden2[own],
++            config_tokens=num_tokens,
++            prefix_buffer=None if add_hidden is None else prefix[own],
++        )
++        if add_hidden is None:
++            prefix[own].copy_(prefix_sum[own])
++        if isinstance(mixed, tuple):
++            return (
++                _gather_rows_exact(rows, mixed[0]),
++                _gather_rows_exact(rows, mixed[1]),
++                prefix,
++            )
++        return (
++            _gather_rows_exact(rows, mixed),
++            mixed.new_empty((1,), dtype=torch.float32),
++            prefix,
++        )
++
++    def _attention_input_on_rows(
++        self,
++        hidden_states: torch.Tensor,
++        block_residual: torch.Tensor | None,
++        pending_add: torch.Tensor | None,
++        pending_add2: torch.Tensor | None,
++    ):
++        """``self_attention_attn_res`` of a wired receiver, through the opaque
++        `attn_res_rows_forward`; returns what the site returns."""
++        quant_dtype = self.self_attention_attn_res.out_quant_dtype
++        mixed, scale, prefix_sum = kimi_k3_attn_res_rows_forward_op(
++            hidden_states,
++            block_residual,
++            pending_add,
++            pending_add2,
++            self.layer_name,
++            quant_dtype,
++        )
++        return (mixed if quant_dtype is None else (mixed, scale)), prefix_sum
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+@@ -2516,9 +2716,19 @@ class KimiDecoderLayer(nn.Module):
+         # ordinary pre-norm residual step. input_layernorm and
+         # post_attention_layernorm are its out_norms, so hidden_states comes
+         # back already normed at both.
+-        hidden_states, prefix_sum = self.self_attention_attn_res(
+-            hidden_states, block_residual, pending_add, pending_add2, close_block=True
+-        )
++        if not getattr(self, "receives_rows", False):
++            hidden_states, prefix_sum = self.self_attention_attn_res(
++                hidden_states,
++                block_residual,
++                pending_add,
++                pending_add2,
++                close_block=True,
++            )
++        else:
++            # A wired receiver (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES); never closes.
++            hidden_states, prefix_sum = self._attention_input_on_rows(
++                hidden_states, block_residual, pending_add, pending_add2
++            )
+ 
+         if self.is_linear_attn:
+             hidden_states = self.self_attn(hidden_states)
+@@ -2616,6 +2826,26 @@ class KimiDecoderLayer(nn.Module):
+         return mixed
+ 
+ 
++def wire_row_handoffs(layers) -> int:
++    """ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES: let each row-tail layer hand its
++    residual to the next on each rank's own rows, where the next one's
++    attention-input mix can run on them (`AttnRes.mixes_rows`: it mixes and
++    does not close a block). ``layers`` are the stage's resident layers in
++    order; the last one never hands off. Returns how many were wired."""
++    wired = 0
++    for sender, receiver in itertools.pairwise(layers):
++        if (
++            getattr(sender, "post_attention_op", False)
++            and getattr(receiver, "post_attention_op", False)
++            and receiver.self_attention_attn_res.mixes_rows
++        ):
++            sender._rows_handoff_to = weakref.ref(receiver)
++            receiver._rows_handoff_from = weakref.ref(sender)
++            receiver.receives_rows = True
++            wired += 1
++    return wired
++
++
+ # Per phase: a prefill recording splits the MLA and KDA layers around their
+ # regions, a decode one (TR_HYBRID) runs each as one region, and a decode
+ # bucket is recorded first at the shapes a prefill bucket of its rows has.
+@@ -2658,6 +2888,15 @@ class KimiLinearModel(nn.Module):
+             prefix=f"{prefix}.layers",
+             layer_num_offset=0,
+         )
++        if envs.ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES:
++            resident = list(self.layers[self.start_layer : self.end_layer])
++            wired = wire_row_handoffs(resident)
++            logger.info(
++                "Kimi-K3 row tail: %d of %d layer hand-offs keep the residual on "
++                "local rows (ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES)",
++                wired,
++                max(len(resident) - 1, 0),
++            )
+         use_attn_residuals = getattr(config, "attn_res_block_size", None) is not None
+         if get_pp_group().is_last_rank:
+             self.norm = RMSNorm(
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 30f156ecf..1de8584be 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1421,6 +1421,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_K3_ROW_TAIL_LOCAL_FRONT": lambda: _flag_env(
+         "ATOM_K3_ROW_TAIL_LOCAL_FRONT", "0"
+     ),
++    # Kimi-K3 row tail: keep the residual on each rank's own rows between two
++    # row-tail layers, run the next layer's attention-input AttnRes mix on
++    # those rows only, and all-gather its (normed, possibly fp8) output in
++    # place of the residual. Same bits; see KimiDecoderLayer.hands_off_rows.
++    "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES": lambda: _flag_env(
++        "ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES", "0"
++    ),
+     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
+     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
+     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 6468a473d..e005e8b5d 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -359,6 +359,7 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
+ | **ATOM_K3_ROW_TAIL_MAX_BYTES** | int | 268435456 | `ATOM_K3_ROW_TAIL_COMM=fly`: largest full tensor (reduce-scatter input, all-gather output) the FlyDSL path takes; larger calls fall back. An 8192 x 7168 bf16 step is 117 MB. |
+ | **ATOM_K3_ROW_TAIL_SHARED_OVERLAP** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: run the shared experts and their reduce-scatter on the MoE alt stream while the main stream runs the router, latent down-projection and routed experts. The shared reduce-scatter is issued before the routed one and the main stream waits for it first, so the TP collectives stay serialized; the output is unchanged. Needs the alt stream and experts that allow a concurrent shared stream; whichever `ATOM_K3_ROW_TAIL_COMM` backend is set carries the reduce-scatter. |
+ | **ATOM_K3_ROW_TAIL_LOCAL_FRONT** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: compute the MoE router gate (hidden -> experts) and the latent down-projection (hidden -> `routed_expert_hidden_size`), both replicated BF16 GEMMs, on this rank's own rows (1/8 of the step) and all-gather the logits and the latent (8192 x (896 + 3584) bf16 = 73 MB at 8K tokens), instead of running both on all rows on every rank. The gathered MoE input then only feeds the shared experts. The two gathers are exact on every `ATOM_K3_ROW_TAIL_COMM` backend (never quantized, `ATOM_K3_ROW_TAIL_FLY_AG_QUANT` included); the GEMMs see the same rows, so routing and the latent match the replicated path up to the GEMM kernel the smaller row count selects. Composes with `ATOM_K3_ROW_TAIL_SHARED_OVERLAP` (the gathers are issued before the alt stream forks). |
++| **ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES** | bool | 0 (false) | Kimi-K3 TP8 row-sharded prefill tail: between two consecutive row-tail layers, keep the residual on each rank's own rows instead of all-gathering it, run the next layer's attention-input attention-residual mix (`self_attention_attn_res`, with its norm and per-token fp8 quant) on those rows only, and all-gather the mix's output instead (fp8 bytes + scales where the attention input is fp8, else bf16). Bit-identical: the mix is per token and keeps the whole step's launch config. Hand-offs into a block-closing layer, out of the last layer of the stage, and those of a layer the drafter taps (forward hooks) stay full. Takes whichever `ATOM_K3_ROW_TAIL_COMM` backend is set, always exact. |
+ | **ATOM_GRAPH_SIDE_STREAMS** | bool | 1 (true); 0 when `GPU_MAX_HW_QUEUES` > 4 on MI355X (gfx950) | `0` records every CUDA graph on one stream: in a graph window (the capture loop, its warmup forward included, or any other stream capture) the dual-stream MoE fork (shared experts on `alt_stream`), DeepSeek-V4's compressor forks (`alt_stream`, `indexer_stream`), the Engram lookup (`EngramStaging`'s side stream) and every `side_stream` region (DeepSeek-V4.1's compressor and indexer in a whole-forward graph) run inline on the capture stream. Eager forwards keep their side streams, and so do a token graph's eager regions, which run between its segments rather than in them. HIP replays each recorded branch on a parallel stream bound to one of `GPU_MAX_HW_QUEUES` hardware queues; on MI355X, a branch whose queue shares a command-processor pipe with the launch queue (queue ids four apart, so a fifth queue is the first to) ran its kernels several times slower. Without branches nothing is bound, at the cost of the side branches' overlap in every graph. Unset, it is `0` where `GPU_MAX_HW_QUEUES` is above 4 (HIP's default) on MI355X (gfx950), the one generation measured, and `1` otherwise; set it to override either way. |
+ 
+ ### DSpark block sampling
+diff --git a/tests/models/test_kimi_k3_row_tail_local_attn_res.py b/tests/models/test_kimi_k3_row_tail_local_attn_res.py
+new file mode 100644
+index 000000000..0a779230a
+--- /dev/null
++++ b/tests/models/test_kimi_k3_row_tail_local_attn_res.py
+@@ -0,0 +1,287 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++
++"""ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES on CPU-simulated TP ranks: a row tail that
++hands its residual to the next layer on local rows, and that layer's
++attention-input mix on those rows, leave a stack of layers bit for bit as the
++gathered hand-off does.
++
++The simulated group, the layer builder and the torch attention-residual
++reference come from the row-tail test module (`test_kimi_k3_row_tail`)."""
++
++# Its fixtures are imported by name, so tests taking them redefine the import.
++# ruff: noqa: F811
++
++import itertools
++
++import pytest
++import test_kimi_k3_row_tail as rt
++import torch
++from test_kimi_k3_row_tail import (  # noqa: F401 - fixtures used by name
++    BLOCK,
++    WORLD,
++    _events,
++    _layers,
++    _logs,
++    _torch_attn_res,
++    imported_modules,
++    logged,
++    ranks,
++    stub_block_parts,
++)
++
++FP8 = torch.float8_e4m3fn
++CHAIN = (BLOCK + 1, BLOCK + 2, BLOCK + 3, 2 * BLOCK, 2 * BLOCK + 1)  # 5 6 7 8 9
++# 7 -> 8 stays whole: layer 8 closes a block.
++WIRED = {(5, 6), (6, 7), (8, 9)}
++
++
++def _quantize(y):
++    scale = y.float().abs().amax(-1, keepdim=True) / torch.finfo(FP8).max
++    return (y.float() / scale).to(FP8), scale
++
++
++def _reference(*args, **kwargs):
++    """`apply_attn_res`'s contract on the FP32 torch reference, quantized
++    per token when asked."""
++    quant_dtype = kwargs.pop("quant_dtype", None)
++    if len(args) > 8:
++        args, quant_dtype = args[:8] + (None,) + args[9:], args[8]
++    mixed, prefix = _torch_attn_res(*args, **kwargs)
++    return (_quantize(mixed) if quant_dtype is not None else mixed), prefix
++
++
++def _reference_rows(*args, config_tokens, prefix_buffer=None):
++    _events.log.append(("config_tokens", config_tokens))
++    mixed, prefix = _reference(*args)
++    if prefix_buffer is not None:
++        prefix_buffer.copy_(prefix)
++        prefix = prefix_buffer
++    return mixed, prefix
++
++
++@pytest.fixture
++def mixes(logged, monkeypatch):
++    """The reference behind both attention-residual entry points, logged,
++    and every placed residual poisoned off this rank's rows."""
++    monkeypatch.setattr(rt.kimi_k3_ops, "apply_attn_res", _logs("attn_res", _reference))
++    monkeypatch.setattr(
++        rt.kimi_k3_ops, "apply_attn_res_rows", _logs("attn_res_rows", _reference_rows)
++    )
++    place = rt.tp_rows.TpRowShard.place
++
++    def poisoned_place(self, x):
++        out = place(self, x)
++        own = torch.zeros(out.shape[0], dtype=torch.bool)
++        own[self.start : self.start + self.real_rows] = True
++        out[~own] = float("nan")
++        _events.log.append(("place", x.shape[0]))
++        return out
++
++    monkeypatch.setattr(rt.tp_rows.TpRowShard, "place", poisoned_place)
++    return logged
++
++
++def _stacks():
++    by_layer = {n: _layers(n) for n in CHAIN}
++    return [[by_layer[n][rank] for n in CHAIN] for rank in range(WORLD)]
++
++
++def _inputs(tokens):
++    gen = torch.Generator().manual_seed(tokens + 1)
++    x, add, add2 = torch.randn(3, tokens, rt.HIDDEN, generator=gen).bfloat16()
++    bank = torch.randn(tokens, 3, rt.HIDDEN, generator=gen).bfloat16()
++    bank[:, 2] = float("nan")  # layer 8 writes it before layer 9 reads it
++    return x, bank, add, add2
++
++
++def _run(stack, inputs):
++    hidden, bank, add, add2 = (x.clone() for x in inputs)
++    for layer in stack:
++        hidden, add, add2, bank = layer(None, hidden, bank, add, add2)
++    return hidden, add, add2, bank
++
++
++def _wire(stacks):
++    wired = {rt.kimi.wire_row_handoffs(stack) for stack in stacks}
++    assert wired == {len(WIRED)}
++
++
++def _same(got, want):
++    assert all(
++        torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(got, want)
++    )
++
++
++def test_wiring_skips_block_closing_receivers_and_the_last_layer():
++    stack = _stacks()[0]
++    assert rt.kimi.wire_row_handoffs(stack) == len(WIRED)
++    for sender, receiver in itertools.pairwise(stack):
++        pair = (sender.layer_idx, receiver.layer_idx)
++        to = sender._rows_handoff_to
++        assert (to is not None and to() is receiver) is (pair in WIRED)
++        back = receiver._rows_handoff_from
++        assert (back is not None and back() is sender) is (pair in WIRED)
++        assert receiver.receives_rows is (pair in WIRED)
++    assert stack[-1]._rows_handoff_to is None
++    assert stack[0]._rows_handoff_from is None
++
++
++@pytest.mark.parametrize("tokens", [4096, 4101])
++def test_local_handoffs_keep_the_stack_bit_for_bit(mixes, monkeypatch, tokens):
++    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
++    stacks = _stacks()
++    inputs = _inputs(tokens)
++    base = mixes(lambda rank: _run(stacks[rank], inputs))
++    _wire(stacks)
++    local = mixes(lambda rank: _run(stacks[rank], inputs))
++
++    chunk = -(-tokens // WORLD)
++    for (want, want_log), (got, log) in zip(base, local):
++        _same(got, want)
++        assert not any(torch.isnan(t).any() for t in got[:3])
++        # Each wired pair trades the sender's residual gather for the
++        # receiver's gather of its mix: as many gathers, three fewer
++        # whole-step mixes.
++        assert log.count(("all_gather", chunk)) == want_log.count(("all_gather", chunk))
++        assert log.count(("place", chunk)) == len(WIRED)
++        rows_calls = [e for e in log if e[0] == "attn_res_rows"]
++        real = {min(chunk, tokens - r * chunk) for r in range(WORLD)}
++        assert len(rows_calls) == len(WIRED) and {e[1] for e in rows_calls} <= real
++        assert log.count(("config_tokens", tokens)) == len(WIRED)
++        assert log.count(("attn_res", tokens)) == want_log.count(
++            ("attn_res", tokens)
++        ) - len(WIRED)
++
++
++@pytest.mark.parametrize(
++    "tokens,threshold,capturing",
++    [(4095, "0", False), (4096, "4096", False), (4096, "0", True)],
++    ids=["below-floor", "at-stream-threshold", "graph-capture"],
++)
++def test_steps_off_the_row_tail_keep_whole_handoffs(
++    mixes, monkeypatch, tokens, threshold, capturing
++):
++    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
++    stacks = _stacks()
++    for stack in stacks:
++        for layer in stack:
++            layer.block_sparse_moe._dual_stream_token_threshold = int(threshold)
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
++    inputs = _inputs(tokens)
++    base = mixes(lambda rank: _run(stacks[rank], inputs))
++    _wire(stacks)
++    local = mixes(lambda rank: _run(stacks[rank], inputs))
++    for (want, want_log), (got, log) in zip(base, local):
++        _same(got, want)
++        assert log == want_log
++        assert not any(e[0] in ("place", "attn_res_rows") for e in log)
++
++
++@pytest.mark.parametrize("hook", ["sender-output", "receiver-input"])
++def test_a_tapped_handoff_stays_whole(mixes, monkeypatch, hook):
++    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
++    tokens = 4096
++    stacks = _stacks()
++    inputs = _inputs(tokens)
++    base = mixes(lambda rank: _run(stacks[rank], inputs))
++    _wire(stacks)
++    seen = []
++    for stack in stacks:
++        # The DSpark taps: a forward hook reads a layer's output, a pre-hook
++        # (capture "input") the next layer's input -- both the 6 -> 7 hand-off.
++        if hook == "sender-output":
++            stack[1].register_forward_hook(
++                lambda m, a, out: seen.append(torch.isnan(out[0]).any().item())
++            )
++        else:
++            stack[2].register_forward_pre_hook(
++                lambda m, a: seen.append(torch.isnan(a[1]).any().item())
++            )
++    local = mixes(lambda rank: _run(stacks[rank], inputs))
++    assert seen and not any(seen)
++    for (want, _), (got, log) in zip(base, local):
++        _same(got, want)
++        assert log.count(("config_tokens", tokens)) == len(WIRED) - 1
++
++
++def test_fp8_attention_input_travels_as_bytes_with_its_scales(mixes, monkeypatch):
++    """A receiver whose attention input is per-token fp8: the quantized mix and
++    its scales are gathered verbatim, and the attention gets what the
++    whole-step mix gives it."""
++    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
++    tokens = 4101
++    stacks = _stacks()
++    seen = {}
++    for rank, stack in enumerate(stacks):
++        for layer in stack:
++            site = layer.self_attention_attn_res
++            site.__class__ = type("Fp8Site", (type(site),), {"out_quant_dtype": FP8})
++            attention = layer.self_attn
++            forward = type(attention).forward
++
++            def dequant(x, attention=attention, forward=forward, rank=rank):
++                if isinstance(x, tuple):
++                    seen.setdefault(rank, []).append(
++                        (x[0].view(torch.uint8).clone(), x[1].clone())
++                    )
++                    x = (x[0].float() * x[1]).bfloat16()
++                return forward(attention, x)
++
++            attention.forward = dequant
++    inputs = _inputs(tokens)
++    base = mixes(lambda rank: _run(stacks[rank], inputs))
++    base_seen, seen = seen, {}
++    _wire(stacks)
++    local = mixes(lambda rank: _run(stacks[rank], inputs))
++    for rank, ((want, _), (got, log)) in enumerate(zip(base, local)):
++        _same(got, want)
++        assert log.count(("config_tokens", tokens)) == len(WIRED)
++        assert len(seen[rank]) == len(base_seen[rank]) == len(CHAIN)
++        for (q, scale), (q_want, scale_want) in zip(seen[rank], base_seen[rank]):
++            assert q.shape == (tokens, rt.HIDDEN) and scale.shape == (tokens, 1)
++            assert torch.equal(q, q_want) and torch.equal(scale, scale_want)
++
++
++def test_fake_dispatch_keeps_shapes_and_the_quant_dtype(monkeypatch):
++    from torch._subclasses.fake_tensor import FakeTensorMode
++
++    def no_owner_lookup():
++        pytest.fail("fake dispatch must not inspect a production module")
++
++    monkeypatch.setattr(rt.kimi, "get_current_atom_config", no_owner_lookup)
++    with FakeTensorMode():
++        x = torch.empty(5, rt.HIDDEN, dtype=torch.bfloat16)
++        bank = torch.empty(5, 2, rt.HIDDEN, dtype=torch.bfloat16)
++        for quant, scale_shape in ((None, (1,)), (FP8, (5, 1))):
++            mixed, scale, prefix = rt.kimi.kimi_k3_attn_res_rows_forward_op(
++                x, bank, x, x, "unbound.fake.layer", quant
++            )
++            assert mixed.shape == x.shape and mixed.dtype == (quant or x.dtype)
++            assert scale.shape == scale_shape and scale.dtype == torch.float32
++            assert prefix.shape == x.shape and prefix.dtype == x.dtype
++
++
++@pytest.mark.parametrize("tokens", [16, 13, 9])
++def test_place_writes_only_this_ranks_real_rows(ranks, tokens):
++    def on_rank(rank):
++        rows = rt.tp_rows.TpRowShard(tokens, WORLD, rank)
++        full = torch.arange(tokens * 3, dtype=torch.float32).view(tokens, 3)
++        placed = rows.place(rt.tp_rows.TpRowShard.shard(rows, full))
++        own = slice(rows.start, rows.start + rows.real_rows)
++        assert placed.shape == full.shape
++        assert torch.equal(placed[own], full[own])
++        assert rows.real_rows == max(0, min(rows.chunk, tokens - rows.start))
++        return rows.real_rows
++
++    assert sum(ranks(on_rank)) == tokens
++
++
++def test_flag_is_off_by_default(monkeypatch):
++    from atom.utils import envs
++
++    monkeypatch.delenv("ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES", raising=False)
++    assert envs.ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES is False
++    monkeypatch.setenv("ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES", "1")
++    assert envs.ATOM_K3_ROW_TAIL_LOCAL_ATTN_RES is True
+-- 
+2.43.0
+

@@ -1,0 +1,472 @@
+From 48d648815aa9e958c6fd8e00c64dd1dd27d0d41a Mon Sep 17 00:00:00 2001
+From: "pei.zhang" <pei.zhang@amd.com>
+Date: Mon, 30 Nov 2026 21:19:13 +0000
+Subject: [PATCH 1/6] [HIP] QuickReduce reduce-scatter: support 8 ranks and
+ ragged input
+
+qr_reduce_scatter accepted only 4 ranks. Dispatch 4 and 8 ranks, and accept
+an input shorter than world_size shards (the tail reads as zero), so a token
+count that is not a multiple of the world size needs no padded copy.
+
+Load all shards before sending, cache the peer pointers, and on gfx950
+publish flags with a vmcnt drain and a relaxed store instead of a release
+store. Add a multi-GPU test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 45b3991526d2d7e755295aef776ea2a9c2536761)
+Upstream: ROCm/aiter#8968 (open at 12-10), picked onto b1bf2baa8, the aiter of rocm/atom-dev:nightly_202612041506
+(cherry picked from commit 5dcad4e2c70db551522776d1111a681c276f64a3)
+---
+ aiter/ops/quick_reduce_scatter.py             |   7 +-
+ csrc/kernels/quick_reduce_scatter.cu          | 123 ++++++----
+ .../test_quick_reduce_scatter.py              | 211 ++++++++++++++++++
+ 3 files changed, 297 insertions(+), 44 deletions(-)
+ create mode 100644 op_tests/multigpu_tests/test_quick_reduce_scatter.py
+
+diff --git a/aiter/ops/quick_reduce_scatter.py b/aiter/ops/quick_reduce_scatter.py
+index 48ac60571..a55cdf24e 100644
+--- a/aiter/ops/quick_reduce_scatter.py
++++ b/aiter/ops/quick_reduce_scatter.py
+@@ -16,9 +16,10 @@ def qr_reduce_scatter(
+ ) -> None:
+     """Write this rank's contiguous sum shard using the QuickReduce INT4 codec.
+ 
+-    ``handle`` is an initialized four-rank QuickReduce communicator. ``input``
+-    and ``output`` are contiguous FP16/BF16 tensors on the same GPU, with four
+-    input elements per output element and a 16-byte-aligned output byte count.
++    ``handle`` is an initialized 4- or 8-rank QuickReduce communicator.
++    ``input`` and ``output`` are contiguous FP16/BF16 tensors on the same GPU,
++    with 16-byte-aligned byte counts. ``input`` may be shorter than world_size
++    output shards; the tail reads as zero.
+     BF16 inputs use FP16 communication arithmetic when ``cast_bf2half`` is set.
+     Calls sharing the communicator must be serialized on its current stream.
+     """
+diff --git a/csrc/kernels/quick_reduce_scatter.cu b/csrc/kernels/quick_reduce_scatter.cu
+index 039baab25..cbf23eb1b 100644
+--- a/csrc/kernels/quick_reduce_scatter.cu
++++ b/csrc/kernels/quick_reduce_scatter.cu
+@@ -21,6 +21,28 @@ struct QuickReduceScatter
+     static constexpr int kWorldSize      = Codec::kWorldSize;
+     static constexpr int kLocalTileBytes = kTileSize / kWorldSize;
+ 
++    __quickreduce_device_inline__ static void
++    publish_flag(uint8_t** buffers, uint32_t flag, int rank, int thread, uint32_t color)
++    {
++#if defined(__gfx950__)
++        // Uncached IPC buffer: a vmcnt drain avoids the release store's L2 writeback.
++        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
++        __syncthreads();
++        if(thread < kWorldSize)
++            __hip_atomic_store(
++                reinterpret_cast<uint32_t*>(buffers[thread] + flag + rank * sizeof(uint32_t)),
++                color,
++                __ATOMIC_RELAXED,
++                __HIP_MEMORY_SCOPE_SYSTEM);
++#else
++        __syncthreads();
++        if(thread < kWorldSize)
++            set_sync_flag(
++                reinterpret_cast<uint32_t*>(buffers[thread] + flag + rank * sizeof(uint32_t)),
++                color);
++#endif
++    }
++
+     __device__ static void run(T const* __restrict__ input,
+                                T* __restrict__ output,
+                                uint32_t N,
+@@ -29,46 +51,53 @@ struct QuickReduceScatter
+                                uint8_t** __restrict__ buffers,
+                                uint32_t data_offset,
+                                uint32_t color,
+-                               int64_t)
++                               int64_t shard_size)
+     {
+         int thread = threadIdx.x + threadIdx.y * kWavefront;
+         Codec codec(thread, rank);
+-        uint32_t shard_bytes = (N / kWorldSize) * sizeof(T);
++        // uint8_t* stores may alias the pointer table.
++        uint8_t* bp[kWorldSize];
++        for(int r = 0; r < kWorldSize; ++r)
++            bp[r] = buffers[r];
++        uint32_t shard_bytes = shard_size;
++        uint32_t in_bytes    = N * sizeof(T);
+         uint32_t data        = data_offset + blockIdx.x * Codec::kTransmittedTileSize;
+         uint32_t arrival     = blockIdx.x * kWorldSize * sizeof(uint32_t);
+         uint32_t consumed    = data_offset / 2 + arrival;
+ 
++        int32x4_t values[kWorldSize][Codec::kRankAtoms];
+         for(int r = 0; r < kWorldSize; ++r)
+         {
+-            // A separate bounded resource per shard makes padded tail atoms
+-            // zero, without reading the next rank's token shard.
+-            BufferResource src(const_cast<T*>(input) + r * (N / kWorldSize), shard_bytes);
++            // A bounded resource per shard zeroes the tail without reading the next shard.
++            uint32_t begin = r * shard_bytes;
++            uint32_t valid = in_bytes > begin ? min(in_bytes - begin, shard_bytes) : 0;
++            BufferResource src(const_cast<T*>(input) + begin / sizeof(T), valid);
+             uint32_t offset = block * kLocalTileBytes + thread * sizeof(int32x4_t);
+-            int32x4_t values[Codec::kRankAtoms];
+             for(int i = 0; i < Codec::kRankAtoms; ++i)
+             {
+-                values[i] = buffer_load_dwordx4(src.descriptor, offset, 0, 0);
++                values[r][i] = buffer_load_dwordx4(src.descriptor, offset, 0, 0);
+                 offset += kAtomStride * sizeof(int32x4_t);
+-                if constexpr(cast_bf2half)
++            }
++        }
++
++        for(int r = 0; r < kWorldSize; ++r)
++        {
++            if constexpr(cast_bf2half)
++                for(int i = 0; i < Codec::kRankAtoms; ++i)
+                 {
+-                    auto bf = reinterpret_cast<const nv_bfloat162*>(&values[i]);
++                    auto bf = reinterpret_cast<const nv_bfloat162*>(&values[r][i]);
+                     half2 fp[4];
+ #pragma unroll
+                     for(int j = 0; j < 4; ++j)
+                         fp[j] = __float22half2_rn(__bfloat1622float2(bf[j]));
+-                    values[i] = *reinterpret_cast<int32x4_t*>(fp);
++                    values[r][i] = *reinterpret_cast<int32x4_t*>(fp);
+                 }
+-            }
+-            auto dst = reinterpret_cast<int32x4_t*>(buffers[r] + data +
+-                                                    rank * Codec::kRankTransmittedTileSize);
+-            codec.send(dst, values);
++            auto dst =
++                reinterpret_cast<int32x4_t*>(bp[r] + data + rank * Codec::kRankTransmittedTileSize);
++            codec.send(dst, values[r]);
+         }
+ 
+-        __syncthreads();
+-        if(thread < kWorldSize)
+-            set_sync_flag(
+-                reinterpret_cast<uint32_t*>(buffers[thread] + arrival + rank * sizeof(uint32_t)),
+-                color);
++        publish_flag(buffers, arrival, rank, thread, color);
+ 
+         int32x4_t sum[Codec::kRankAtoms] = {};
+         auto recv                        = reinterpret_cast<int32x4_t*>(buffers[rank] + data);
+@@ -78,19 +107,15 @@ struct QuickReduceScatter
+             if(thread == 0)
+                 wait_sync_flag(flags + r, color);
+             __syncthreads();
+-            int32x4_t values[Codec::kRankAtoms];
+-            codec.recv(&recv, values);
++            int32x4_t recvd[Codec::kRankAtoms];
++            codec.recv(&recv, recvd);
+             for(int i = 0; i < Codec::kRankAtoms; ++i)
+-                packed_assign_add<T>(&sum[i], &values[i]);
++                packed_assign_add<T>(&sum[i], &recvd[i]);
+         }
+ 
+         // Acknowledge that all threads have consumed the input data. Unlike
+         // all-reduce, this phase sends only flags, never reduced payloads.
+-        __syncthreads();
+-        if(thread < kWorldSize)
+-            set_sync_flag(
+-                reinterpret_cast<uint32_t*>(buffers[thread] + consumed + rank * sizeof(uint32_t)),
+-                color);
++        publish_flag(buffers, consumed, rank, thread, color);
+ 
+         BufferResource dst(output, shard_bytes);
+         uint32_t offset = block * kLocalTileBytes + thread * sizeof(int32x4_t);
+@@ -123,10 +148,11 @@ void launch_quick_rs(DeviceComms* comm,
+                      const aiter_tensor_t& output,
+                      hipStream_t stream)
+ {
+-    using Kernel    = QuickReduceScatter<T, CodecQ4<T, W>, cast_bf2half>;
+-    uint32_t N      = input.numel();
+-    uint32_t blocks = divceil((N / W) * sizeof(T), kTileSize / W);
+-    uint32_t grid   = std::min(static_cast<uint32_t>(kMaxNumBlocks), blocks);
++    using Kernel         = QuickReduceScatter<T, CodecQ4<T, W>, cast_bf2half>;
++    uint32_t N           = input.numel();
++    uint32_t shard_bytes = output.numel() * output.element_size();
++    uint32_t blocks      = divceil(shard_bytes, kTileSize / W);
++    uint32_t grid        = std::min(static_cast<uint32_t>(kMaxNumBlocks), blocks);
+     hipLaunchKernelGGL((allreduce_prototype_twoshot<Kernel, T>),
+                        dim3(grid),
+                        dim3(kBlockTwoShot),
+@@ -140,10 +166,24 @@ void launch_quick_rs(DeviceComms* comm,
+                        comm->dbuffer_list,
+                        comm->data_offset,
+                        comm->d_flag_color,
+-                       comm->kMaxProblemSize);
++                       shard_bytes);
+     HIP_CHECK(hipGetLastError());
+ }
+ 
++template <typename T, bool cast_bf2half>
++void dispatch_quick_rs(DeviceComms* comm,
++                       const aiter_tensor_t& input,
++                       const aiter_tensor_t& output,
++                       hipStream_t stream)
++{
++    switch(comm->world_size)
++    {
++    case 4: launch_quick_rs<T, 4, cast_bf2half>(comm, input, output, stream); break;
++    case 8: launch_quick_rs<T, 8, cast_bf2half>(comm, input, output, stream); break;
++    default: throw std::invalid_argument("qr_reduce_scatter: requires 4 or 8 ranks");
++    }
++}
++
+ void qr_reduce_scatter(int64_t handle,
+                        const aiter_tensor_t& input,
+                        const aiter_tensor_t& output,
+@@ -152,25 +192,26 @@ void qr_reduce_scatter(int64_t handle,
+     auto comm = reinterpret_cast<DeviceComms*>(handle);
+     if(!comm || !comm->initialized)
+         throw std::invalid_argument("qr_reduce_scatter: uninitialized communicator");
+-    if(comm->world_size != 4)
+-        throw std::invalid_argument("qr_reduce_scatter: requires four ranks");
++    if(comm->world_size != 4 && comm->world_size != 8)
++        throw std::invalid_argument("qr_reduce_scatter: requires 4 or 8 ranks");
+     if(!input.is_gpu() || input.device_id != output.device_id || input.dtype() != output.dtype() ||
+        !input.is_contiguous() || !output.is_contiguous())
+         throw std::invalid_argument("qr_reduce_scatter: device/dtype/contiguity mismatch");
+-    if(input.numel() != output.numel() * comm->world_size ||
+-       output.numel() * output.element_size() % 16 != 0 ||
+-       input.numel() * input.element_size() > static_cast<size_t>(comm->kMaxProblemSize))
++    const size_t full_numel = output.numel() * comm->world_size;
++    if(input.numel() > full_numel || output.numel() * output.element_size() % 16 != 0 ||
++       input.numel() * input.element_size() % 16 != 0 ||
++       full_numel * output.element_size() > static_cast<size_t>(comm->kMaxProblemSize))
+         throw std::invalid_argument("qr_reduce_scatter: invalid or unsupported shard size");
+-    if(input.numel() == 0)
++    if(output.numel() == 0)
+         return;
+     HipDeviceGuard guard(input.device_id);
+     auto stream = getCurrentHIPStream();
+     if(input.dtype() == AITER_DTYPE_fp16)
+-        launch_quick_rs<half, 4, false>(comm, input, output, stream);
++        dispatch_quick_rs<half, false>(comm, input, output, stream);
+     else if(input.dtype() == AITER_DTYPE_bf16 && cast_bf2half)
+-        launch_quick_rs<half, 4, true>(comm, input, output, stream);
++        dispatch_quick_rs<half, true>(comm, input, output, stream);
+     else if(input.dtype() == AITER_DTYPE_bf16)
+-        launch_quick_rs<__hip_bfloat16, 4, false>(comm, input, output, stream);
++        dispatch_quick_rs<__hip_bfloat16, false>(comm, input, output, stream);
+     else
+         throw std::invalid_argument("qr_reduce_scatter: only fp16/bf16 supported");
+ }
+diff --git a/op_tests/multigpu_tests/test_quick_reduce_scatter.py b/op_tests/multigpu_tests/test_quick_reduce_scatter.py
+new file mode 100644
+index 000000000..69bbb39de
+--- /dev/null
++++ b/op_tests/multigpu_tests/test_quick_reduce_scatter.py
+@@ -0,0 +1,211 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++import argparse
++import itertools
++import multiprocessing as mp
++import random
++
++import pandas as pd
++import torch
++import torch.distributed as dist
++
++import aiter
++from aiter import dtypes
++from aiter.dist.device_communicators.quick_all_reduce import qr_exchange_handles
++from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
++from aiter.jit.utils.chip_info import get_gfx_runtime
++from aiter.ops.quick_reduce_scatter import qr_reduce_scatter
++from aiter.test_common import run_perftest
++
++SUPPORTED_GFX = ["gfx950"]
++INT4 = 3  # QuickReduceRegime.INT4
++# Max relative L2 error over 64-element blocks vs the fp32 sum (measured <= 0.17).
++MAX_ERR = 0.3
++
++
++def make_inputs(seed, ws, tokens, hidden, dtype):
++    """Every rank's input; the magnitude changes every 256 elements."""
++    gen = torch.Generator(device="cuda").manual_seed(seed)
++    idx = torch.arange(tokens * hidden, device="cuda").view(tokens, hidden)
++    scale = torch.exp2((idx // 256 % 9 - 4).float())
++    return [
++        (torch.randn(tokens, hidden, device="cuda", generator=gen) * scale).to(dtype)
++        for _ in range(ws)
++    ]
++
++
++def block_err(out, ref, block=64):
++    d = (out.float() - ref).flatten()
++    r = ref.flatten()
++    pad = -r.numel() % block
++    d = torch.nn.functional.pad(d, (0, pad)).view(-1, block).norm(dim=1)
++    r = torch.nn.functional.pad(r, (0, pad)).view(-1, block).norm(dim=1)
++    return (d / r.clamp_min(1e-6)).max().item()
++
++
++def run_case(rank, ws, ptr, nccl, tokens, hidden, dtype):
++    """tokens need not be a multiple of ws."""
++    xs = make_inputs(tokens, ws, tokens, hidden, dtype)
++    x = xs[rank]
++    rows = -(-tokens // ws)
++    padded = torch.zeros(rows * ws, hidden, dtype=dtype, device="cuda")
++    padded[:tokens] = x
++    ref = torch.zeros(rows * ws, hidden, device="cuda")
++    ref[:tokens] = sum(t.float() for t in xs)
++    ref = ref[rank * rows : (rank + 1) * rows]
++
++    out = torch.full((rows, hidden), float("nan"), dtype=dtype, device="cuda")
++    _, qr_us = run_perftest(
++        lambda: qr_reduce_scatter(ptr, x, out, True), use_cuda_event=True
++    )
++    out_padded = torch.empty_like(out)
++    qr_reduce_scatter(ptr, padded, out_padded, True)
++    out_rccl = torch.empty_like(out)
++    _, rccl_us = run_perftest(
++        lambda: dist.reduce_scatter_tensor(out_rccl, padded, group=nccl),
++        use_cuda_event=True,
++    )
++    return {
++        "qr us": qr_us,
++        "qr err": block_err(out, ref),
++        "ragged == padded": torch.equal(out, out_padded),
++        "rccl us": rccl_us,
++        "rccl err": block_err(out_rccl, ref),
++    }
++
++
++def check_comm(rank, ws, ptr, dtype):
++    """Mixed calls with qr_all_reduce, graph replay and bad arguments."""
++    fails = []
++    rows, hidden = 1024, 7168
++    xs = [make_inputs(k, ws, rows * ws, hidden, dtype)[rank] for k in range(3)]
++
++    def rs(x):
++        out = torch.empty(rows, hidden, dtype=dtype, device="cuda")
++        qr_reduce_scatter(ptr, x, out, True)
++        return out
++
++    def ar(x):
++        out = torch.empty_like(x)
++        aiter.qr_all_reduce(ptr, x, out, INT4, True)
++        return out
++
++    ref_rs, ref_ar = [rs(x) for x in xs], [ar(x) for x in xs]
++    torch.cuda.synchronize()
++    dist.barrier()
++    order, skew = random.Random(0), random.Random(rank)
++    for it in range(100):
++        k = order.randrange(3)
++        if skew.random() < 0.5:
++            torch.cuda._sleep(skew.randrange(1, 400) * 5000)
++        if order.random() < 0.5:
++            if not torch.equal(rs(xs[k]), ref_rs[k]):
++                fails.append(f"reduce-scatter {it} after mixed calls")
++        elif not torch.equal(ar(xs[k]), ref_ar[k]):
++            fails.append(f"all-reduce {it} after mixed calls")
++    torch.cuda.synchronize()
++    dist.barrier()
++
++    x, out = xs[0].clone(), torch.empty(rows, hidden, dtype=dtype, device="cuda")
++    side = torch.cuda.Stream()
++    side.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(side):
++        qr_reduce_scatter(ptr, x, out, True)
++    torch.cuda.current_stream().wait_stream(side)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        qr_reduce_scatter(ptr, x, out, True)
++    for k in (1, 2):
++        x.copy_(xs[k])
++        graph.replay()
++        if not torch.equal(out, ref_rs[k]):
++            fails.append(f"graph replay {k}")
++    torch.cuda.synchronize()
++    dist.barrier()
++
++    x, ok = xs[0], torch.empty(rows, hidden, dtype=dtype, device="cuda")
++    for what, inp, outp in (
++        ("fp32", x.float(), ok.float()),
++        ("non-contiguous", x.t(), ok),
++        ("input > ws shards", x, ok[:-1]),
++        ("not 16-byte aligned", x.view(-1)[:-1], ok),
++    ):
++        try:
++            qr_reduce_scatter(ptr, inp, outp, True)
++            fails.append(f"accepted {what}")
++        except ValueError:
++            pass
++    return fails
++
++
++def worker(rank, ws, init_method, tokens_list, hidden, dtype):
++    torch.cuda.set_device(rank)
++    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=ws)
++    nccl = dist.new_group(backend="nccl")
++    ptr = aiter.init_custom_qr(rank, ws, None)
++    qr_exchange_handles(ptr, ws, dist.group.WORLD)
++    try:
++        cases = [run_case(rank, ws, ptr, nccl, t, hidden, dtype) for t in tokens_list]
++        return cases, check_comm(rank, ws, ptr, dtype)
++    finally:
++        torch.cuda.synchronize()
++        dist.barrier()
++        aiter.qr_destroy(ptr)
++        dist.destroy_process_group()
++
++
++def test_quick_reduce_scatter(ws, tokens_list, hidden, dtype):
++    init_method = get_distributed_init_method(get_ip(), get_open_port())
++    args = (ws, init_method, tokens_list, hidden, dtype)
++    with mp.get_context("spawn").Pool(ws) as pool:
++        jobs = [pool.apply_async(worker, (r, *args)) for r in range(ws)]
++        results = [j.get(timeout=1800) for j in jobs]
++    fails = [f"rank {r}: {f}" for r, (_, fs) in enumerate(results) for f in fs]
++    assert not fails, fails
++    rows = []
++    for i, tokens in enumerate(tokens_list):
++        per_rank = [cases[i] for cases, _ in results]
++        nbytes = tokens * hidden * dtype.itemsize
++        row = {"ws": ws, "tokens": tokens, "hidden": hidden, "dtype": dtype}
++        row["gfx"] = get_gfx_runtime()
++        for name in ("qr", "rccl"):
++            us = max(c[f"{name} us"] for c in per_rank)
++            row[f"{name} us"] = us
++            row[f"{name} TB/s"] = nbytes / us / 1e6
++            row[f"{name} err"] = max(c[f"{name} err"] for c in per_rank)
++        assert row["qr err"] < MAX_ERR, row
++        assert all(c["ragged == padded"] for c in per_rank), row
++        rows.append(row)
++    return rows
++
++
++def main():
++    if get_gfx_runtime() not in SUPPORTED_GFX:
++        aiter.logger.warning("qr_reduce_scatter: skipping on %s", get_gfx_runtime())
++        return
++    parser = argparse.ArgumentParser(description="qr_reduce_scatter test")
++    parser.add_argument(
++        "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default="bf16,fp16"
++    )
++    parser.add_argument("-w", "--world-size", type=int, nargs="*", default=[4, 8])
++    parser.add_argument(
++        "-t", "--tokens", type=int, nargs="*", default=[64, 1023, 4096, 16385]
++    )
++    parser.add_argument("-n", "--hidden", type=int, default=7168)
++    args = parser.parse_args()
++
++    rows = []
++    for ws, dtype in itertools.product(args.world_size, args.dtype):
++        if torch.cuda.device_count() < ws:
++            aiter.logger.warning("qr_reduce_scatter: skipping %d ranks", ws)
++            continue
++        rows += test_quick_reduce_scatter(ws, args.tokens, args.hidden, dtype)
++    df = pd.DataFrame(rows)
++    aiter.logger.info(
++        "qr_reduce_scatter summary (markdown):\n%s", df.to_markdown(index=False)
++    )
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.43.0
+

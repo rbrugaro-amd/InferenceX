@@ -1,0 +1,424 @@
+From d118f42e5930b5a2d2255a2b49c0f80d7b2d4994 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Fri, 11 Dec 2026 18:50:39 +0000
+Subject: [PATCH 40/42] perf(kimi-k3): o_proj all-reduce + MLP-site AttnRes +
+ RMSNorm in one launch (ATOM_K3_AKR_ATTNRES_AR)
+
+Each MoE layer's post-attention op all-reduced o_proj's TP partial with the
+custom all-reduce (cross_device_reduce_2stage, 11-14 us at 80 rows) and then
+ran _attn_res_fused (prefix += attention output, the block mix, the RMSNorm,
+7 us). With ATOM_K3_AKR_ATTNRES_AR=1 it hands the partial to
+Inferact/amd-kernels' norm/allreduce_attnres_rmsnorm_h7168_ranks8 (Apache-2.0,
+FlyDSL; the kernel vLLM's akr_attnres runs after o_proj): a two-phase
+reduce-scatter / all-gather through persistent mailboxes, the prefix add, the
+mix over the bank's live rows and post_attention_layernorm, one launch
+(README: 14.9 us at 80 rows against 19.1 for AR + AttnRes).
+
+kimi_k3/akr_attnres.py binds a layer's MLP site on first use (collective;
+one communicator per rank on the compute stream, 14.7 MiB of mailboxes) and
+declines, keeping the stock path, where the site folds an FP8 quant for its
+consumer, the hidden size is not 7168, or the entry's blocker refuses a call
+(rows > 256, layouts), logged once. The prefix is updated in place (the
+self-attention site's fresh output, which nothing reads after this site).
+
+Numerics: partials summed in rank order in fp32, one bf16 rounding; the mix
+reads the bf16-rounded prefix where ATOM's kernel mixed the fp32 sum. 8-GPU
+check (notes/tp8dcp8/kda/attnres_check.py) against AR + ATOM's AttnRes,
+5-200 rows, 1/4/8 bank rows, with and without prefix, eager and graph replay:
+prefix out bit-identical, output cosine >= 0.99996, max error 8.6e-3 of the
+row max (ATOM's own error vs fp64 is up to 8.4e-3; the fused kernel's 3.8e-3).
+Default off; needs the amd_kernels mount.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ffbaf79e19067f115addba486a0e566409ffb673)
+---
+ atom/models/kimi_k3/akr_attnres.py       | 175 +++++++++++++++++++++++
+ atom/models/kimi_k3/model.py             |  14 +-
+ atom/utils/envs.py                       |   6 +
+ docs/environment_variables.md            |   1 +
+ tests/models/test_kimi_k3_akr_attnres.py | 129 +++++++++++++++++
+ 5 files changed, 324 insertions(+), 1 deletion(-)
+ create mode 100644 atom/models/kimi_k3/akr_attnres.py
+ create mode 100644 tests/models/test_kimi_k3_akr_attnres.py
+
+diff --git a/atom/models/kimi_k3/akr_attnres.py b/atom/models/kimi_k3/akr_attnres.py
+new file mode 100644
+index 000000000..b005c0fcf
+--- /dev/null
++++ b/atom/models/kimi_k3/akr_attnres.py
+@@ -0,0 +1,175 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""Kimi-K3.1 TP8 decode: the attention output's all-reduce, the MLP-site AttnRes
++mix and post_attention_layernorm in one launch (``ATOM_K3_AKR_ATTNRES_AR``,
++default off), on Inferact/amd-kernels' ``norm/allreduce_attnres_rmsnorm_h7168_ranks8``
++(Apache-2.0, FlyDSL; entry ``norm/attnres_rmsnorm_common``) -- the kernel vLLM's
++``vllm/models/kimi_k3/amd/akr_attnres.py`` runs after o_proj.
++
++ATOM's decode runs, per MoE layer, o_proj's partial through the custom
++all-reduce (``cross_device_reduce_2stage``) and then ``_attn_res_fused``
++(prefix += attention output, the block mix, the RMSNorm). Here the post-attention
++op (``KimiDecoderLayer.post_attention_forward``) hands o_proj's partial to one
++kernel instead: a two-phase reduce-scatter / all-gather through persistent
++mailboxes, the prefix add, the mix over the bank's live rows and the RMSNorm.
++
++Numerics: the partials are summed in rank order in fp32 and rounded once to
++bf16; the new prefix is ``bf16(prefix + delta)`` and the mix reads that rounded
++prefix (ATOM's kernel mixes the fp32 sum and stores its bf16 rounding). The
++output (bf16) feeds the router and the latent down projection, as before; a
++site whose out_norm folds an FP8 quant for its consumer (dense MLP layers) keeps
++the unfused path.
++
++The prefix is updated in place (the kernel's contract): it is the self-attention
++site's fresh prefix output, which nothing reads after this site. A call the
++kernel does not take (rows, layouts: the entry's blocker) all-reduces and runs
++the stock AttnRes, logged once. Collective: every rank decides from shapes
++alone, so all take the same branch.
++
++Co-residency: the kernel spins on peer mailboxes, one workgroup a row. It is
++launched on the compute stream after o_proj, with no other-stream work in
++flight (the DSA indexer exchange joins before the sparse MLA, the previous
++layer's shared experts before its latent tail).
++"""
++
++import logging
++import os
++
++import torch
++
++logger = logging.getLogger("atom")
++
++HIDDEN = 7168
++_LOGGED: set = set()
++# device index -> the communicator (one per rank and stream; collective to build)
++_COMM: dict = {}
++
++
++def enabled() -> bool:
++    return os.environ.get("ATOM_K3_AKR_ATTNRES_AR", "0") == "1"
++
++
++def _log_once(key: str, msg: str, *args) -> None:
++    if key not in _LOGGED:
++        _LOGGED.add(key)
++        logger.info(msg, *args)
++
++
++def _lib():
++    from amd_kernels.norm import attnres_rmsnorm_common
++
++    return attnres_rmsnorm_common
++
++
++def _comm(device):
++    comm = _COMM.get(device.index)
++    if comm is None:
++        from aiter.dist.parallel_state import get_tp_group
++
++        tp = get_tp_group()
++        comm = _lib().prepare_attnres_comm(
++            tp.rank_in_group, tp.cpu_group, device, hidden=HIDDEN
++        )
++        _COMM[device.index] = comm
++    return comm
++
++
++def _bf16(w: torch.Tensor) -> torch.Tensor:
++    w = w.detach().reshape(-1)
++    return w if w.dtype == torch.bfloat16 else w.to(torch.bfloat16).contiguous()
++
++
++class SiteFusion:
++    """One decoder layer's MLP-site AttnRes on the fused kernel, or the reason
++    it cannot run there (``reason``)."""
++
++    def __init__(self, layer) -> None:
++        self.reason = None
++        try:
++            self._bind(layer)
++        except Exception as e:  # noqa: BLE001 - any failure keeps the stock path
++            self.reason = f"{type(e).__name__}: {e}"
++
++    def _bind(self, layer) -> None:
++        lib = _lib()
++        if not lib.available():
++            raise RuntimeError("needs gfx950 with FlyDSL")
++        site = layer.mlp_attn_res
++        if not site.enabled or site.out_norm is None:
++            raise RuntimeError("needs an enabled AttnRes with an output norm")
++        if site.out_quant_dtype is not None:
++            raise RuntimeError("its out_norm folds the consumer's quant")
++        if layer.hidden_size != HIDDEN:
++            raise RuntimeError(f"hidden {layer.hidden_size}, needs {HIDDEN}")
++        if site.num_blocks is None:
++            raise RuntimeError("needs a bounded bank read")
++        self.site = site
++        self.norm_w = _bf16(site.norm.weight)
++        self.qk_w = _bf16(site.proj.weight)
++        self.out_w = _bf16(site.out_norm.weight)
++        self.eps = float(site.eps)
++        self.out_eps = float(site.out_eps)
++        self.comm = _comm(self.out_w.device)
++        why = self.comm if isinstance(self.comm, str) else None
++        if why:  # the entry's reason
++            raise RuntimeError(why)
++
++    def __call__(
++        self,
++        partial: torch.Tensor,
++        prefix: torch.Tensor | None,
++        block_residual: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor] | None:
++        """``(hidden, prefix)`` = the site's ``(out_norm(mix), prefix +
++        all-reduce(partial))``, or None when the kernel does not take the call
++        (nothing launched, nothing communicated)."""
++        if self.reason is not None:
++            return None
++        bank = self.site.window(block_residual)
++        num_blocks = self.site.num_blocks if bank is not None else 0
++        args = (
++            partial,
++            prefix,
++            bank,
++            self.norm_w,
++            self.qk_w,
++            num_blocks,
++            -1,
++            self.out_w,
++            self.eps,
++            self.out_eps,
++        )
++        why = _lib().allreduce_attnres_rmsnorm_blocker(self.comm, *args)
++        if why is not None:
++            _log_once(
++                "attnres:" + why.split(":")[-1][:40],
++                "Kimi-K3 fused all-reduce + AttnRes declined a call: %s",
++                why,
++            )
++            return None
++        return self.comm.allreduce_attnres_rmsnorm(*args)
++
++
++def site_fusion(layer) -> SiteFusion | None:
++    """The layer's fused MLP-site AttnRes (bound on first use, collective:
++    every rank reaches a layer's first decode step together), or None when the
++    switch is off."""
++    if not enabled():
++        return None
++    fusion = getattr(layer, "_akr_attnres", None)
++    if fusion is None:
++        fusion = layer._akr_attnres = SiteFusion(layer)
++        if fusion.reason is not None:
++            _log_once(
++                "attnres-off:" + fusion.reason,
++                "Kimi-K3 fused all-reduce + AttnRes off for layer %d: %s",
++                layer.layer_idx,
++                fusion.reason,
++            )
++        else:
++            _log_once(
++                "attnres:on",
++                "Kimi-K3 fused all-reduce + AttnRes + RMSNorm on (o_proj -> MLP site)",
++            )
++    return fusion
+diff --git a/atom/models/kimi_k3/model.py b/atom/models/kimi_k3/model.py
+index 41111b5d6..f35619178 100644
+--- a/atom/models/kimi_k3/model.py
++++ b/atom/models/kimi_k3/model.py
+@@ -79,7 +79,7 @@ from atom.models.deepseek_v2 import (
+     Indexer,
+     indexer_projection_fusable,
+ )
+-from atom.models.kimi_k3 import akr_moe
++from atom.models.kimi_k3 import akr_attnres, akr_moe
+ from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
+ from atom.models.utils import (
+     IntermediateTensors,
+@@ -2815,6 +2815,18 @@ class KimiDecoderLayer(nn.Module):
+         """
+         moe = self.block_sparse_moe
+         if not moe.takes_row_tail(attn_partial.shape[0]):
++            # ATOM_K3_AKR_ATTNRES_AR: the all-reduce, the MLP-site AttnRes and
++            # post_attention_layernorm in one amd_kernels launch
++            fusion = akr_attnres.site_fusion(self)
++            fused = (
++                None
++                if fusion is None
++                else fusion(attn_partial, prefix_sum, block_residual)
++            )
++            if fused is not None:
++                hidden_states, prefix_sum = fused
++                hidden_states, shared = self._ffn(hidden_states)
++                return prefix_sum, hidden_states, shared
+             attn_out = tensor_model_parallel_all_reduce(attn_partial)
+             return self._mlp(attn_out, prefix_sum, block_residual)
+         rows = TpRowShard(
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 9fa57b6bc..9b850f37d 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -884,6 +884,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # the K/V clamp and the cache write in one Triton launch
+     # (`triton_block_qkv_norm_rope_cache`) instead of five.
+     "ATOM_K3_DSPARK_QK_FUSED": lambda: os.getenv("ATOM_K3_DSPARK_QK_FUSED", "0") == "1",
++    # Kimi-K3.1 TP8 decode (`kimi_k3/akr_attnres.py`): o_proj's all-reduce, the
++    # MLP-site AttnRes mix and post_attention_layernorm in one amd_kernels launch
++    # (`norm/allreduce_attnres_rmsnorm_h7168_ranks8`, vLLM's kernel), in the
++    # post-attention op of the MoE layers. Needs `amd_kernels` importable. Off
++    # (default): custom all-reduce + `_attn_res_fused`.
++    "ATOM_K3_AKR_ATTNRES_AR": lambda: os.getenv("ATOM_K3_AKR_ATTNRES_AR", "0") == "1",
+     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
+     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
+     # with with_indexer=True), which does index Q/K/W projection, paged FP8
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index b7cd3fc34..518e0fc8d 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -261,6 +261,7 @@ The two backend switches apply only to Qwen3.8-Flash-Next, in native ATOM and th
+ | **ATOM_K3_DSPARK_FC_TP** | bool | 0 | Kimi-K3 DSpark GQA draft: build the context projection `fc` (bf16 [hidden * 5 -> hidden], ~0.5 GB) as a `ColumnParallelLinear` and all-gather its output columns (aiter custom all-gather where it takes the size), instead of a `ReplicatedLinear` every rank reads whole (ROCm/ATOM#4300's split, for MiniMax-M3.1). Same math: the K reduction stays whole on every rank. |
+ | **ATOM_K3_DSPARK_CTX_KV_FUSED** | bool | 0 | Kimi-K3 DSpark GQA draft: write every draft layer's context K/V with one k/v GEMM (the layers' k/v rows of the fused QKV weight laid end to end on the first eager write, ~18 MB a rank at TP8) and one Triton launch for the per-head k_norm, RoPE, FP8 clamp and cache write of all layers, instead of ~7 launches a layer. Needs the layers' caches to be one pool's evenly spaced views (the DSpark window ring); otherwise, and under PCP, the per-layer writes serve (logged once). |
+ | **ATOM_K3_DSPARK_QK_FUSED** | bool | 0 | Kimi-K3 DSpark GQA draft: each draft layer's block pass runs the per-head q/k RMSNorm (q_norm's eps, as DualRMSNorm), neox RoPE, the FP8 clamp of K/V and the cache write in one Triton launch (`triton_block_qkv_norm_rope_cache`) instead of five (DualRMSNorm, RoPE, two clamps, `reshape_and_cache_flash`), with the same rounding points; q comes back bf16. A cache it cannot write keeps the unfused path. |
++| **ATOM_K3_AKR_ATTNRES_AR** | bool | 0 | Kimi-K3.1 TP8 decode: each MoE layer's post-attention op hands o_proj's TP partial to one amd_kernels launch (`norm/allreduce_attnres_rmsnorm_h7168_ranks8`, Inferact/amd-kernels, FlyDSL, vLLM's kernel; `kimi_k3/akr_attnres.py`): the 8-rank all-reduce, the prefix add (in place), the MLP-site AttnRes mix over the bank's live rows and post_attention_layernorm, in place of the custom all-reduce + `_attn_res_fused`. The new prefix is rounded to bf16 before the mix (ATOM's kernel mixes the fp32 sum). A call the kernel's blocker refuses (rows > 256, layouts) keeps the stock path, logged once. Needs `amd_kernels` importable (the decode's mount). |
+ 
+ ### MiniMax-M3
+ 
+diff --git a/tests/models/test_kimi_k3_akr_attnres.py b/tests/models/test_kimi_k3_akr_attnres.py
+new file mode 100644
+index 000000000..52b89edae
+--- /dev/null
++++ b/tests/models/test_kimi_k3_akr_attnres.py
+@@ -0,0 +1,129 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# Copyright (c) 2026 ATOM Project Contributors
++"""``ATOM_K3_AKR_ATTNRES_AR`` (kimi_k3/akr_attnres.py): off by default, which
++sites it binds, and what a call hands the amd_kernels entry. The kernel itself
++is checked on 8 GPUs against ATOM's all-reduce + AttnRes by
++notes/tp8dcp8/kda/attnres_check.py (torchrun)."""
++
++from types import SimpleNamespace as NS
++
++import pytest
++import torch
++
++from atom.models.kimi_k3 import akr_attnres
++
++H = akr_attnres.HIDDEN
++
++
++def test_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_K3_AKR_ATTNRES_AR", raising=False)
++    assert not akr_attnres.enabled()
++    assert akr_attnres.site_fusion(NS(layer_idx=3)) is None
++
++
++class Site:
++    def __init__(self, num_blocks=2, quant=None, enabled=True):
++        self.enabled = enabled
++        self.num_blocks = num_blocks
++        self.out_quant_dtype = quant
++        self.eps = 1e-6
++        self.out_eps = 2e-6
++        self.norm = NS(weight=torch.ones(H, dtype=torch.float32))
++        self.proj = NS(weight=torch.full((1, H), 0.5, dtype=torch.bfloat16))
++        self.out_norm = NS(weight=torch.full((H,), 2.0, dtype=torch.bfloat16))
++
++    def window(self, bank):
++        return None if bank is None else bank[:, : self.num_blocks]
++
++
++class Lib:
++    def __init__(self, available=True, why=None):
++        self._available, self.why, self.blocked = available, why, []
++
++    def available(self):
++        return self._available
++
++    def prepare_attnres_comm(self, rank, group, device, *, hidden):
++        assert hidden == H
++        return Comm()
++
++    def allreduce_attnres_rmsnorm_blocker(self, comm, *args):
++        self.blocked.append(args)
++        return self.why
++
++
++class Comm:
++    def __init__(self):
++        self.calls = []
++
++    def allreduce_attnres_rmsnorm(self, *args):
++        self.calls.append(args)
++        return "out", "prefix"
++
++
++@pytest.fixture
++def lib(monkeypatch):
++    lib = Lib()
++    monkeypatch.setattr(akr_attnres, "_lib", lambda: lib)
++    monkeypatch.setattr(akr_attnres, "_COMM", {})
++    monkeypatch.setattr(
++        akr_attnres,
++        "_comm",
++        lambda device: lib.prepare_attnres_comm(0, None, device, hidden=H),
++    )
++    monkeypatch.setenv("ATOM_K3_AKR_ATTNRES_AR", "1")
++    return lib
++
++
++def layer(site, hidden=H):
++    return NS(mlp_attn_res=site, hidden_size=hidden, layer_idx=5)
++
++
++def test_a_call_hands_the_entry_the_site_and_its_live_bank_rows(lib):
++    fusion = akr_attnres.site_fusion(layer(Site(num_blocks=2)))
++    assert fusion.reason is None
++    partial, prefix = torch.zeros(4, H), torch.zeros(4, H)
++    bank = torch.zeros(4, 8, H)
++    assert fusion(partial, prefix, bank) == ("out", "prefix")
++    (args,) = fusion.comm.calls
++    assert args[0] is partial and args[1] is prefix
++    assert args[2].shape == (4, 2, H) and args[2].data_ptr() == bank.data_ptr()
++    assert args[5] == 2 and args[6] == -1
++    # bf16 weights (the entry's contract), the norm weight cast once at bind
++    assert all(w.dtype == torch.bfloat16 for w in args[3:5] + (args[7],))
++    assert args[3] is fusion.norm_w and args[7] is fusion.out_w
++    assert (args[8], args[9]) == (1e-6, 2e-6)
++    # cached on the layer
++    assert akr_attnres.site_fusion(fusion_layer := layer(Site())) is not fusion
++    assert akr_attnres.site_fusion(fusion_layer) is fusion_layer._akr_attnres
++
++
++def test_no_bank_reads_no_rows(lib):
++    fusion = akr_attnres.site_fusion(layer(Site()))
++    fusion(torch.zeros(2, H), None, None)
++    (args,) = fusion.comm.calls
++    assert args[1] is None and args[2] is None and args[5] == 0
++
++
++def test_a_blocked_call_launches_nothing(lib):
++    lib.why = "allreduce_attnres_rmsnorm: 300 rows (the kernel takes 1..256)"
++    fusion = akr_attnres.site_fusion(layer(Site()))
++    assert fusion(torch.zeros(300, H), None, None) is None
++    assert not fusion.comm.calls and len(lib.blocked) == 1
++
++
++@pytest.mark.parametrize(
++    "site,hidden,available,reason",
++    [
++        (Site(quant=torch.float8_e4m3fn), H, True, "folds the consumer's quant"),
++        (Site(enabled=False), H, True, "enabled AttnRes"),
++        (Site(), 4096, True, "hidden 4096"),
++        (Site(), H, False, "gfx950"),
++    ],
++)
++def test_sites_it_cannot_take_keep_the_stock_path(lib, site, hidden, available, reason):
++    lib._available = available
++    fusion = akr_attnres.site_fusion(layer(site, hidden))
++    assert reason in fusion.reason
++    assert fusion(torch.zeros(2, H), None, None) is None
+-- 
+2.43.0
+

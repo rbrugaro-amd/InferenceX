@@ -1,0 +1,755 @@
+From 9759babd18fc2226c61f767c2caa4c918719a7b3 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Sat, 12 Dec 2026 05:35:34 +0000
+Subject: [PATCH 31/42] feat(state-ckpt): ATOM_SCHED_DROP_SUPERSEDED_CKPT
+ releases superseded PAGE anchors (port of ROCm/ATOM #4372, default off)
+
+Releases an earlier turn's PAGE prompt-end anchor once a deeper image on the
+same prompt chain is READY (`PageUnitCheckpointStore.note_supersedes` /
+`_release_superseded`), instead of keeping it until the LRU reaches it. Rungs,
+decode images and a request's own anchor are kept; an image whose offload
+store is in flight is released once the store settles (`_retry_superseded`);
+a pinned one is unindexed at once and its units come back with the pin. With
+ATOM_SCHED_RETAIN_WAITING_PREFIX on, an anchor a waiting request claims is
+kept unless that request also reaches the deeper image. The anchor is the one
+actually filed (`Sequence.checkpoint_anchor_hash`, the grid-snapped midstep
+hash). New counters: checkpoints_superseded{,_deferred,_after_offload},
+supersede_landings in the state checkpoint stats.
+
+From #4372 at 5c38a6cc3 as is (applied cleanly). Not ported:
+ATOM_SCHED_SAVE_PENDING_CKPT, which only acts on the LMCache MP native-state
+scheduler; this prefill runs the in-process lmcache_offload under multi.
+
+Tests: tests/test_superseded_checkpoints.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 01d8d8a5a6f85d71db09a1dd8a0b808798b3e8f3)
+---
+ atom/model_engine/block_manager.py        |  12 +
+ atom/model_engine/llm_engine.py           |   9 +
+ atom/model_engine/page_unit_checkpoint.py | 172 +++++++++++-
+ atom/model_engine/sequence.py             |   6 +
+ atom/utils/envs.py                        |   6 +
+ docs/environment_variables.md             |   1 +
+ tests/test_superseded_checkpoints.py      | 326 ++++++++++++++++++++++
+ 7 files changed, 526 insertions(+), 6 deletions(-)
+ create mode 100644 tests/test_superseded_checkpoints.py
+
+diff --git a/atom/model_engine/block_manager.py b/atom/model_engine/block_manager.py
+index ff92ffa92..504204f04 100644
+--- a/atom/model_engine/block_manager.py
++++ b/atom/model_engine/block_manager.py
+@@ -441,6 +441,9 @@ class BlockManager:
+                 readable_midstep=state_runtime.transfer.readable_midstep,
+                 decode_keep=state_runtime.transfer.decode_keep,
+             )
++            if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
++                self.paged_state_checkpoints.chain_of = self.full_prompt_chain
++                self.paged_state_checkpoints.anchor_of = self.prompt_anchor_hash
+         # The rolling state class: per-request slots plus a content index over
+         # the free ones. A checkpoint IS a free slot whose content is still
+         # valid, so it holds no capacity of its own and never blocks admission.
+@@ -1018,6 +1021,15 @@ class BlockManager:
+                 h = self._block_hash(seq, chain, i, h)
+         return chain
+ 
++    def prompt_anchor_hash(self, seq: Sequence) -> int:
++        """The hash `seq`'s prompt-end anchor is filed under at
++        `checkpoint_end_pos`, -1 without one. A midstep anchor the forward's
++        grid snapped back is filed under its own hash
++        (`Sequence.checkpoint_anchor_hash`, set when that store is queued)."""
++        n = seq.checkpoint_end_pos // self.hash_block_size
++        chain = self.full_prompt_chain(seq)
++        return chain[n - 1] if 0 < n <= len(chain) else -1
++
+     def clear_waiting_retention(self) -> None:
+         self.kv.set_retention(None)
+ 
+diff --git a/atom/model_engine/llm_engine.py b/atom/model_engine/llm_engine.py
+index 4df7796d1..1f70d39fe 100644
+--- a/atom/model_engine/llm_engine.py
++++ b/atom/model_engine/llm_engine.py
+@@ -482,6 +482,11 @@ class LLMEngine:
+                 # state pool is -- opposite fixes, so it cannot be folded in.
+                 "checkpoints_orphaned",
+                 "checkpoints_demoted",
++                # ATOM_SCHED_DROP_SUPERSEDED_CKPT; absent (0) without PAGE images.
++                "checkpoints_superseded",
++                "checkpoints_superseded_deferred",
++                "checkpoints_superseded_after_offload",
++                "supersede_landings",
+                 "demands_recorded",
+                 "demands_declined_no_room",
+                 "demands_dropped_at_grid_hit",
+@@ -607,6 +612,10 @@ class LLMEngine:
+             "checkpoints_evicted",
+             "checkpoints_orphaned",
+             "checkpoints_demoted",
++            "checkpoints_superseded",
++            "checkpoints_superseded_deferred",
++            "checkpoints_superseded_after_offload",
++            "supersede_landings",
+             "demands_recorded",
+             "demands_declined_no_room",
+             "demands_dropped_at_grid_hit",
+diff --git a/atom/model_engine/page_unit_checkpoint.py b/atom/model_engine/page_unit_checkpoint.py
+index 29faa4204..0f5fc167e 100644
+--- a/atom/model_engine/page_unit_checkpoint.py
++++ b/atom/model_engine/page_unit_checkpoint.py
+@@ -322,6 +322,25 @@ class PageUnitCheckpointStore:
+         # any real in-flight-plus-waiting count so it only bites a runaway.
+         self._offload_backlog_cap = 8192
+         self.offload_nominations_dropped = 0
++        # `ATOM_SCHED_DROP_SUPERSEDED_CKPT`: checkpoint id -> the prompt-chain
++        # hashes in front of its boundary, filed when its store begins. Once it
++        # is READY, every other READY prompt-end anchor under one of those
++        # hashes is released (`_release_superseded`). `_anchors` holds the ids
++        # filed as a request's prompt-end anchor; rungs and forks are kept.
++        self._supersedes: dict[int, frozenset[int]] = {}
++        self._anchors: set[int] = set()
++        self.superseded = 0
++        # Of those, pinned (restore or offload in flight) when superseded:
++        # unindexed at once, units back when the pin drops (as `unindex`).
++        self.superseded_deferred = 0
++        # Landings that superseded anything at all, for diagnosing a run where
++        # `superseded` stays 0 (no interior hash ever matched an image).
++        self.supersede_landings = 0
++        # Superseded while an offload store of it was dispatched: left fully
++        # alone (READY, indexed) until that store settles, then superseded
++        # (`_retry_superseded`). The store path is never raced.
++        self._supersede_after_offload: set[int] = set()
++        self.superseded_after_offload = 0
+         # StateStoreOperationId -> _OffloadPin (checkpoint, when pinned, whether
+         # the source units are already back).
+         # A store's report carries no request -- by the time one lands its owner
+@@ -725,6 +744,9 @@ class PageUnitCheckpointStore:
+             self._note_change(record.prefix_hash)
+             self._lru[checkpoint_id] = monotonic()
+             self._queue_offload_store(checkpoint_id, record)
++            superseded = self._supersedes.pop(checkpoint_id, None)
++            if superseded:
++                self._release_superseded(superseded, checkpoint_id)
+ 
+         restores, self._inflight_restores = self._inflight_restores, []
+         for checkpoint_id in restores:
+@@ -916,6 +938,7 @@ class PageUnitCheckpointStore:
+             return
+         if not pin.source_released:
+             self._release_offload_pin(pin.checkpoint_id)
++        self._retry_superseded(pin.checkpoint_id)
+ 
+     def has_offload_pins(self) -> bool:
+         """Whether any dispatched store is still awaiting its index report.
+@@ -978,6 +1001,7 @@ class PageUnitCheckpointStore:
+         for op in stale:
+             pin = self._offload_pins.pop(op)
+             self.offload_pins_reclaimed += 1
++            self._supersede_after_offload.discard(pin.checkpoint_id)
+             if pin.source_released:
+                 # The gather already drained and the units are back; only the
+                 # index report was lost. Nothing to release again -- doing so
+@@ -1080,7 +1104,103 @@ class PageUnitCheckpointStore:
+         self._release_record(checkpoint_id)
+         self.evictions += 1
+ 
++    def note_supersedes(
++        self, prefix_hash: int, hashes: frozenset[int], anchor: bool
++    ) -> None:
++        """File the interior prompt-chain hashes a store being made at
++        `prefix_hash` supersedes, acted on once that store is READY, and
++        whether the image is a prompt-end anchor (the only kind released)."""
++        checkpoint_id = self._pending_by_hash.get(prefix_hash, -1)
++        if checkpoint_id < 0:
++            return
++        if anchor:
++            self._anchors.add(checkpoint_id)
++        if hashes:
++            self._supersedes[checkpoint_id] = hashes
++
++    def _release_superseded(self, hashes: frozenset[int], keep: int) -> None:
++        """Release READY prompt-end anchors filed under `hashes`.
++
++        Each such image is an earlier turn's anchor at an interior boundary of
++        a prompt whose own, deeper image just landed: a resume along that
++        prompt takes the deeper one (`resumable_hit` scans right to left), so
++        the old anchor serves only a request that diverges between the two.
++        Rungs (demand, ladder) are kept: one at a shared header serves every
++        session that forks there. Meanwhile an old anchor holds a whole
++        image of units until the LRU reaches it (`_colder_victim`), and every
++        past turn leaves one, so stale images crowd out the prefixes the next
++        turns need. `demote` reaches the same image only once its successor is
++        restored, which a turn that never resumes never does.
++
++        An anchor a waiting request claims (`BlockPool.retention`,
++        `ATOM_SCHED_RETAIN_WAITING_PREFIX`) is kept, unless that request's
++        chain also reaches the image that landed: it resumes from that one.
++
++        One with an offload store dispatched (`_offload_pins`) is not touched at
++        all: it stays READY and indexed until that store settles, and only then
++        is it superseded (`_retry_superseded`), so no store ever runs against a
++        record this changed. One pinned only by a restore is unindexed now and
++        its units come back when the restore pin drops (as `unindex` does).
++        """
++        hit = False
++        offloading = {pin.checkpoint_id for pin in self._offload_pins.values()}
++        # Ranks are per waiting request (`set_waiting_retention`), so an
++        # anchor's best claimant reaches the image that just landed exactly
++        # when both carry the same rank; a lower one resumes from the anchor.
++        claimed = self.pool.retention
++        reach = claimed.get(self.records[keep].prefix_hash, float("inf"))
++        for prefix_hash, checkpoint_id in list(self.hash_to_checkpoint.items()):
++            if (
++                checkpoint_id == keep
++                or prefix_hash not in hashes
++                or checkpoint_id not in self._anchors
++                or claimed.get(prefix_hash, reach) < reach
++            ):
++                continue
++            record = self.records[checkpoint_id]
++            if record.state != READY:
++                continue
++            hit = True
++            if checkpoint_id in offloading:
++                self._supersede_after_offload.add(checkpoint_id)
++                continue
++            self._supersede_one(prefix_hash, checkpoint_id)
++        self.supersede_landings += hit
++
++    def _supersede_one(self, prefix_hash: int, checkpoint_id: int) -> None:
++        record = self.records[checkpoint_id]
++        self._note_change(prefix_hash)
++        del self.hash_to_checkpoint[prefix_hash]
++        record.state = EVICTING
++        self._lru.pop(checkpoint_id, None)
++        self.superseded += 1
++        if record.pin_count == 0:
++            self._release_record(checkpoint_id)
++        else:
++            # A restore is reading it: no new resume may find it, and its units
++            # come back when the restore pin drops (`_release_restore_pin`).
++            self.superseded_deferred += 1
++
++    def _retry_superseded(self, checkpoint_id: int) -> None:
++        """Supersede a checkpoint held back for its offload store, once no store
++        of it is dispatched any more."""
++        if checkpoint_id not in self._supersede_after_offload:
++            return
++        if any(p.checkpoint_id == checkpoint_id for p in self._offload_pins.values()):
++            return
++        self._supersede_after_offload.discard(checkpoint_id)
++        record = self.records.get(checkpoint_id)
++        if record is None or record.state != READY:
++            return
++        if self.hash_to_checkpoint.get(record.prefix_hash) != checkpoint_id:
++            return
++        self.superseded_after_offload += 1
++        self._supersede_one(record.prefix_hash, checkpoint_id)
++
+     def _release_record(self, checkpoint_id: int) -> None:
++        self._supersedes.pop(checkpoint_id, None)
++        self._anchors.discard(checkpoint_id)
++        self._supersede_after_offload.discard(checkpoint_id)
+         record = self.records.pop(checkpoint_id)
+         self._note_change(record.prefix_hash)
+         self._lru.pop(checkpoint_id, None)
+@@ -1137,6 +1257,12 @@ class PagedStateCheckpointCoordinator:
+         decode_keep: str = KEEP_SETTLED,
+     ) -> None:
+         self.enabled = enabled
++        # `ATOM_SCHED_DROP_SUPERSEDED_CKPT`: seq -> its full prompt-block hash
++        # chain (`BlockManager.full_prompt_chain`), and seq -> the hash its
++        # prompt-end anchor is filed under (`BlockManager.prompt_anchor_hash`);
++        # None = keep every image.
++        self.chain_of = None
++        self.anchor_of = None
+         self.readable_midstep = bool(readable_midstep)
+         self.decode_keep = decode_keep
+         # The state pool scratch slots are borrowed from, and how many stores
+@@ -1146,7 +1272,7 @@ class PagedStateCheckpointCoordinator:
+         self._scratch = None
+         self._max_ops_per_batch = 0
+         # Published `(hash, scratch slot)` not yet begun, oldest first.
+-        self._scratch_queued: list[tuple[int, int]] = []
++        self._scratch_queued: list[tuple] = []  # (hash, slot, seq or None, anchor)
+         # Scratch slots whose store rides the batch built last pass.
+         self._scratch_issued: list[int] = []
+         # The CPU tier beneath this one, or None. Not a member of
+@@ -1205,7 +1331,7 @@ class PagedStateCheckpointCoordinator:
+         """An unbacked anchor must use the runtime slot when scratch is full."""
+         if self._scratch is not None and self._scratch.has_free():
+             return False
+-        queued = {h for h, _slot in self._scratch_queued}
++        queued = {entry[0] for entry in self._scratch_queued}
+         return any(
+             pos == seq.midstep_anchor_pos
+             and h not in queued
+@@ -1225,7 +1351,7 @@ class PagedStateCheckpointCoordinator:
+             return []
+         if self._scratch is None:
+             return []
+-        queued = {h for h, _slot in self._scratch_queued}
++        queued = {entry[0] for entry in self._scratch_queued}
+         out = []
+         if len(positions) > 1:
+             positions = sorted(
+@@ -1249,20 +1375,44 @@ class PagedStateCheckpointCoordinator:
+         `take_checkpoint_ops` and READY one batch after that, the same two
+         steps `checkpoint`'s boundaries take.
+         """
+-        for slot, _pos, h in reservations:
+-            self._scratch_queued.append((h, slot))
++        for slot, pos, h in reservations:
++            anchor = seq is not None and pos == getattr(seq, "midstep_anchor_pos", 0)
++            self._scratch_queued.append((h, slot, seq, anchor))
+             if seq is not None:
+                 self._stored_by.setdefault(id(seq), []).append(h)
++            if anchor:
++                seq.checkpoint_anchor_hash = h
+ 
+     def cancel_midstep(self, reservations: list[tuple]) -> None:
+         """Hand back scratch slots whose forward never ran."""
+         for slot, _pos, _h in reservations:
+             self._scratch.release(slot)
+ 
++    def _note_supersedes(self, seq, h: int, anchor: bool) -> None:
++        """`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: file the prompt-chain hashes in
++        front of `h` with the store just begun at `h` (`note_supersedes`). A
++        decode image (past the prompt) supersedes nothing: the next turn may
++        re-render the response and fall back to the prompt-end anchor."""
++        if self.chain_of is None:
++            return
++        chain = self.chain_of(seq)
++        if h not in chain:
++            return
++        cut = chain.index(h)
++        # The hash its anchor store was queued under: a midstep anchor is filed
++        # where the forward's grid snapped it, which `anchor_of` (the unsnapped
++        # `checkpoint_end_pos`) does not name.
++        own = getattr(seq, "checkpoint_anchor_hash", -1)
++        if own < 0 and self.anchor_of is not None:
++            own = self.anchor_of(seq)
++        if own in chain:  # a rung past its own anchor must not release that anchor
++            cut = min(cut, chain.index(own))
++        self.store.note_supersedes(h, frozenset(chain[:cut]), anchor)
++
+     def _take_scratch_stores(self, budget: int) -> None:
+         """Begin queued scratch stores, at most `budget` of them."""
+         queued, self._scratch_queued = self._scratch_queued, []
+-        for i, (h, slot) in enumerate(queued):
++        for i, (h, slot, seq, anchor) in enumerate(queued):
+             if budget <= 0:
+                 self._scratch_queued = queued[i:]
+                 return
+@@ -1280,6 +1430,8 @@ class PagedStateCheckpointCoordinator:
+             self._scratch_issued.append(slot)
+             self.checkpoints_kept += 1
+             budget -= 1
++            if seq is not None:
++                self._note_supersedes(seq, h, anchor)
+ 
+     def resumable_hit(
+         self,
+@@ -1459,6 +1611,10 @@ class PagedStateCheckpointCoordinator:
+             if op is None:
+                 self.checkpoints_dropped += 1
+                 continue
++            anchor = self.anchor_of is not None and self.anchor_of(seq) == h
++            if anchor:
++                seq.checkpoint_anchor_hash = h
++            self._note_supersedes(seq, h, anchor)
+             if build:
+                 scratch = self._scratch.pop()
+                 self._scratch_issued.append(scratch)
+@@ -1659,6 +1815,10 @@ class PagedStateCheckpointCoordinator:
+             "offload_pins_reclaimed": self.store.offload_pins_reclaimed,
+             "checkpoints_orphaned": self.checkpoints_orphaned,
+             "checkpoints_demoted": self.checkpoints_demoted,
++            "checkpoints_superseded": self.store.superseded,
++            "checkpoints_superseded_deferred": self.store.superseded_deferred,
++            "checkpoints_superseded_after_offload": self.store.superseded_after_offload,
++            "supersede_landings": self.store.supersede_landings,
+         }
+         # `getattr`, not a direct call: `attach_offload` accepts anything that
+         # answers `hashes`, and the tests attach a double that does not carry
+diff --git a/atom/model_engine/sequence.py b/atom/model_engine/sequence.py
+index 7413c9509..c4180d565 100644
+--- a/atom/model_engine/sequence.py
++++ b/atom/model_engine/sequence.py
+@@ -461,6 +461,12 @@ class Sequence:
+         # Without a reservation, a PAGE forward ending here uses a boundary
+         # copy from the runtime slot because shared scratch was exhausted.
+         self.midstep_anchor_pos = 0
++        # The hash its prompt-end anchor store was queued under (-1: none yet):
++        # `midstep_anchor_pos`'s block, not `checkpoint_end_pos`'s, where the grid
++        # moved it. `ATOM_SCHED_DROP_SUPERSEDED_CKPT` keeps this image. Kept
++        # through a free: stores queued before it begin after it, and a
++        # re-admission that resumes from this image does not queue it again.
++        self.checkpoint_anchor_hash = -1
+         # Where this seq last kept a checkpoint. Prefill lands on the grid so
+         # this tracks it, but a speculative decode step lands wherever
+         # `1 + accepted` puts it, and there the grid is unreachable — see
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 6fbc4ee38..49996090b 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -324,6 +324,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
+         "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
+     ),
++    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
++    # the same prompt chain is READY, instead of keeping it until the LRU
++    # reaches it. Rungs and decode images are kept. Off by default.
++    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
++        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
++    ),
+     # DeepSeek-V4 bounded replay: when the compressed history hits further than
+     # the nearest state checkpoint by more than the window's receptive field,
+     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 05bf46d1a..f29cc0aa9 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -566,6 +566,7 @@ flag below. Details in the state-checkpoint section of the
+ | **ATOM_STATE_CHECKPOINT_DEMAND** | bool | 1 (true) | Set to `0` to stop a prefix hit that was refused for want of a checkpoint from placing a rung of its own, leaving the prompt-end anchor as the only placement. Overrides `--state-checkpoint-demand`, so the policy can be A/B'd without editing a launch script. The rung is most of the checkpoint write traffic and little of the read-back, and every write evicts something — `StateSlotPool.mark_speculative` carries the measurement. |
+ | **ATOM_STATE_CHECKPOINT_END_MARGIN** | int | 0 | Minimum number of prompt tokens left after the prompt-end anchor. The anchor goes on the last hash-block boundary at least `max(successor room, min final prefill rows, margin)` tokens before the prompt end: the largest of the three, not their sum. A chat template can re-render the tail of a prompt when the next user turn is appended: Qwen3.5's generation prompt ends in `<think>\n`, which the next turn drops, so the next prompt diverges at P-2 and an anchor whose last block covers P-2 (every prompt with P % 16 == 1) is never matched again. Set it to the template's generation-prompt length (`5` for Qwen3.5) to keep the anchor before that suffix. `0` keeps the old placement. Cost when the next turn does resend the prompt verbatim: the anchor moves back by up to `ceil((margin - room) / block)` hash blocks of recompute, where room is the larger of the other two terms: at most one block while the margin exceeds the room by no more than one block (Qwen3.5: margin 5, PAGE room 0, block 16), several for a larger margin. A prompt shorter than `margin + one block` keeps no anchor at all. |
+ | **ATOM_SCHED_RETAIN_WAITING_PREFIX** | bool | 0 (false) | Queue-aware eviction: free cached KV blocks and PAGE checkpoints whose hash is in the prompt chain of one of the first 64 waiting requests are spent after all other reusable content, the request furthest back in the queue first. Under FIFO admission plain LRU spends the queue head's prefix first. Order only: nothing is pinned. |
++| **ATOM_SCHED_DROP_SUPERSEDED_CKPT** | bool | 0 (false) | Release an earlier turn's PAGE prompt-end anchor once a deeper image on the same prompt chain is READY, instead of keeping it until the LRU reaches it. Rungs and decode images are kept; an image being offloaded is released once its store settles. An anchor a waiting request claims (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) is kept unless the first waiting request that claims it also reaches the deeper image. It can still release an image another request would use (perf only, output unchanged: that request reloads or recomputes the prefix): requests with identical prompts (n > 1 sampling, retries) share one anchor, and a forked session landing deeper releases its parent's unless the parent's next turn is already waiting. With a chat template that re-renders its generation-prompt tail (Qwen3.5), set `ATOM_STATE_CHECKPOINT_END_MARGIN`: otherwise a turn that diverges inside the newer anchor's block loses the fallback to the older anchor. |
+ | **ATOM_DSV4_STATE_REPLAY** | bool | 0 (false) | DeepSeek-V4: keep a prefix hit that reaches past the nearest state checkpoint by more than the window's receptive field (7,748 tokens on V4-Pro, 7,875 with MTP or DSpark) and recompute only that field below it, which rebuilds the state exactly, instead of resuming at the checkpoint (`Config.state_replay_tokens`). Off on anything but the DeepSeek-V4 trunk with compress ratios 4 / 128, and with context parallelism, a speculative method other than MTP or the model's own DSpark layers (not a separate `--draft-model`), prefix caching off, or a KV connector other than LMCache MP offload alone. With that one LMCache saves carry the PAGE KV alone, no state image (the native layout registers the PAGE group alone, under a namespace of its own, so a stock LMCache server's hit is how far that KV reaches), and a hit whose PAGE KV LMCache holds past the HBM prefix loads that KV alone and replays below it. Every other model, and DeepSeek-V4 without the replay, keeps storing images. |
+ | **ATOM_STATE_CHECKPOINT_INTERVAL_TOKENS** | int | — (the model's native interval) | vLLM plugin (DeepSeek-V4 and DeepSeek-V4.1 state checkpoints): overrides the checkpoint interval in tokens, snapped down to a multiple of the block size. DeepSeek-V4.1 with `AtomLMCacheOffloadConnector` requires it to equal the LMCache chunk size, so with the default 256-token chunk it must be `256`; the connector refuses any other value at startup. `>0` a rung every N tokens plus the prompt-end anchor and the demand rung; `-1` no rungs, anchor and demand only; `0` no state checkpoint is published, so there is no prefix hit at all (vLLM reports a hit only when every state checkpoint group is cached; the state checkpoint groups still allocate their working blocks). |
+ | **ATOM_STATE_CHECKPOINT_CHECK_BLOCKS** | bool | 0 (false) | vLLM plugin (state checkpoints) diagnostic: after every schedule, raise if a request holds more than two blocks in any state checkpoint group. |
+diff --git a/tests/test_superseded_checkpoints.py b/tests/test_superseded_checkpoints.py
+new file mode 100644
+index 000000000..62408e883
+--- /dev/null
++++ b/tests/test_superseded_checkpoints.py
+@@ -0,0 +1,326 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: a PAGE state checkpoint at an interior
++boundary of a prompt whose deeper checkpoint has landed is released.
++
++On a Kimi-K3.1 C48 agentic run one prompt-end image per past turn stayed
++resident until its boundary KV block was evicted: about 7.5K of 21.4K pool
++blocks were held by stale images."""
++
++from types import SimpleNamespace
++
++from atom.model_engine.block_manager import BlockManager
++from atom.model_engine.block_pool import BlockPool
++from atom.model_engine.page_unit_checkpoint import (
++    PagedStateCheckpointCoordinator,
++    PagedStateCheckpointSpec,
++)
++
++
++def coordinator(units=40):
++    c = PagedStateCheckpointCoordinator(
++        BlockPool(units),
++        PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
++        enabled=True,
++    )
++    c.anchor_of = lambda s: getattr(s, "anchor_hash", -1)
++    return c
++
++
++def seq(slot=5):
++    return SimpleNamespace(
++        has_per_req_cache=True, state_slot=slot, state_slots=[slot], num_forwards=0
++    )
++
++
++def land(c, s, h):
++    """Store `h` for `s`, its prompt-end anchor unless `s` names another."""
++    if not hasattr(s, "anchor_hash"):
++        s.anchor_hash = h
++    c.checkpoint(s, 0, h)
++    (_op,), _ = c.take_checkpoint_ops()
++    c.complete_previous_batch()
++    assert c.store.contains(h)
++
++
++def test_off_keeps_every_image():
++    c = coordinator()
++    land(c, seq(), 11)
++    land(c, seq(), 13)
++    assert c.store.contains(11) and c.store.contains(13)
++    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
++
++
++def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
++    c = coordinator()
++    chain = [10, 11, 12, 13, 14]
++    c.chain_of = lambda s: chain
++    free0 = c.store.pool.num_free
++    land(c, seq(), 11)  # turn 1's anchor at block 2
++    land(c, seq(), 13)  # turn 2's anchor at block 4: 11 is interior
++    assert not c.store.contains(11)
++    assert c.store.contains(13)
++    assert c.checkpoint_fates()["checkpoints_superseded"] == 1
++    assert c.store.pool.num_free == free0 - c.store.units_per_checkpoint
++
++
++def test_another_branch_keeps_its_image():
++    c = coordinator()
++    chains = {"a": [10, 11, 12, 13], "b": [10, 21, 22, 23]}
++    sa, sb = seq(5), seq(6)
++    c.chain_of = lambda s: chains["a" if s is sa else "b"]
++    land(c, sa, 11)
++    land(c, sb, 23)  # b's chain does not contain 11
++    assert c.store.contains(11) and c.store.contains(23)
++
++
++def test_rungs_and_decode_images_release_no_anchor_and_rungs_stay():
++    """Only earlier prompt-end anchors go: a rung (demand, ladder) at a shared
++    header serves every session forking there, and a decode image past the
++    prompt supersedes nothing (the next turn may fall back to the anchor)."""
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    rung = seq()
++    rung.anchor_hash = 13  # this request's anchor is elsewhere
++    land(c, rung, 11)
++    land(c, seq(), 13)
++    assert c.store.contains(11)  # a rung is kept
++    land(c, seq(), 12)  # an anchor under 13's chain ...
++    decode = seq()
++    decode.anchor_hash = 12
++    land(c, decode, 99)  # ... and a decode image of the same request
++    assert c.store.contains(12) and c.store.contains(99)
++    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
++
++
++def test_a_rung_past_its_own_anchor_keeps_that_anchor():
++    """A ladder rung in the tail the next turn re-renders lands after the
++    request's own anchor: the anchor is what that next turn resumes from."""
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    s = seq()
++    land(c, s, 11)  # its prompt-end anchor
++    land(c, s, 13)  # a rung of the same request past it
++    assert c.store.contains(11) and c.store.contains(13)
++
++
++def test_a_rung_past_a_snapped_midstep_anchor_keeps_that_anchor():
++    """A midstep anchor is filed where the forward's grid snapped it (block 2,
++    hash 11), not at the unsnapped `checkpoint_end_pos` `anchor_of` names
++    (block 3, hash 12): a deeper rung of the same request keeps the anchor
++    that was actually stored."""
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
++    s = seq()
++    s.anchor_hash = 12  # the unsnapped anchor's block
++    s.midstep_anchor_pos = 8  # where this forward's grid put it
++    c.publish_midstep([(3, 8, 11)], s)
++    c._take_scratch_stores(4)
++    c.take_checkpoint_ops()
++    c.complete_previous_batch()
++    land(c, s, 13)  # a rung of the same request past it
++    assert c.store.contains(11) and c.store.contains(13)
++
++
++def test_stores_begun_after_the_free_keep_the_anchor():
++    """The final forward queues the anchor and a rung past it; the request
++    finishes (or is preempted) before they begin, which clears
++    `checkpoint_end_pos`: the rung still keeps the anchor it filed."""
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
++    s = seq()
++    s.midstep_anchor_pos = 8
++    c.publish_midstep([(3, 8, 11), (4, 16, 13)], s)
++    s.anchor_hash = -1  # `anchor_of` once the free cleared the anchor
++    c._take_scratch_stores(4)
++    c.take_checkpoint_ops()
++    c.complete_previous_batch()
++    assert c.store.contains(11) and c.store.contains(13)
++
++
++def test_the_filed_anchor_hash_outlives_the_free(monkeypatch, seq_factory):
++    """A request re-admitted at its snapped anchor resumes from it and does not
++    queue it again: without the filed hash the guard would name the unsnapped
++    block, and a rung past it would release the anchor."""
++    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config
++
++    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
++    bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
++    s = seq_factory(list(range(1, 22)))
++    s.checkpoint_anchor_hash = bm.full_prompt_chain(s)[2]
++    bm.deallocate(s)
++    assert s.checkpoint_anchor_hash == bm.full_prompt_chain(s)[2]
++
++
++def test_an_anchor_a_waiting_request_claims_is_kept():
++    """A forked session lands deeper on the chain of a waiting request's
++    anchor: that request resumes from it (`ATOM_SCHED_RETAIN_WAITING_PREFIX`)."""
++    c = coordinator()
++    parent, child, other = seq(5), seq(6), seq(7)
++    chains = {id(parent): [10, 11], id(child): [10, 11, 12, 13]}
++    chains[id(other)] = [10, 11, 12]
++    c.chain_of = lambda s: chains[id(s)]
++    land(c, parent, 11)
++    c.store.pool.set_retention({10: 0, 11: 0})  # the parent's next turn waits
++    land(c, child, 13)
++    assert c.store.contains(11) and c.store.contains(13)
++    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
++    c.store.pool.set_retention(None)  # it left the queue: released next time
++    land(c, other, 12)
++    assert not c.store.contains(11)
++
++
++def test_a_claimant_that_reaches_the_landed_image_lets_the_anchor_go():
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    c.store.pool.set_retention({10: 1, 11: 0, 12: 0, 13: 0})
++    land(c, seq(), 13)  # rank 0 resumes from 13; rank 1 never reached 11
++    assert not c.store.contains(11)
++
++
++def test_a_claimed_anchor_is_not_deferred_behind_its_offload_store():
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    op, _units = c.store.acquire_checkpoint_source(11)
++    c.store.pool.set_retention({10: 0, 11: 0})
++    land(c, seq(), 13)
++    c.store.release_offload_store_source(op)
++    c.store.settle_offload_store(op)
++    assert c.store.contains(11)
++    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
++
++
++def test_a_scratch_published_anchor_is_released_too():
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
++    first = seq()
++    first.midstep_anchor_pos = 8  # this forward's anchor position
++    c.publish_midstep([(3, 8, 11)], first)  # the anchor, written mid-forward
++    c._take_scratch_stores(4)
++    (_op,), _ = c.take_checkpoint_ops()  # carries the scratch store
++    c.complete_previous_batch()
++    assert c.store.contains(11)
++    land(c, seq(), 13)
++    assert not c.store.contains(11)
++
++
++def test_a_pinned_image_is_unindexed_and_released_when_the_pin_drops():
++    """The previous turn's image is typically still pinned (its restore or its
++    offload store) when the next one lands: it must still go, just later."""
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    free_one = c.store.pool.num_free
++    assert c.begin_restore(11, seq(7))  # pins it
++    c.checkpoint(seq(), 0, 13)
++    (_op,), _restores = c.take_checkpoint_ops()
++    c.complete_previous_batch()  # 13 READY (11 still pinned), then the restore pin drops
++    assert c.store.contains(13) and not c.store.contains(11)
++    fates = c.checkpoint_fates()
++    assert fates["checkpoints_superseded"] == 1
++    assert fates["checkpoints_superseded_deferred"] == 1
++    assert fates["supersede_landings"] == 1
++    # 11's units are back once its pin dropped: only 13's image is held
++    assert c.store.pool.num_free == free_one
++    assert all(r.prefix_hash != 11 for r in c.store.records.values())
++
++
++def test_the_midstep_scratch_path_supersedes_too():
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
++    c.publish_midstep([(3, 52, 13)], seq())
++    c._take_scratch_stores(4)
++    c.complete_previous_batch()
++    assert c.store.contains(13) and not c.store.contains(11)
++
++
++def test_an_image_released_before_it_lands_supersedes_nothing():
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    c.checkpoint(seq(), 0, 13)
++    c.take_checkpoint_ops()
++    c.store.unindex(13)  # its boundary evicted while still COPYING
++    c.complete_previous_batch()
++    assert c.store.contains(11)
++    assert c.store._supersedes == {}
++
++
++def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
++    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config
++
++    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
++    bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
++    assert bm.paged_state_checkpoints is not None
++    s = seq_factory(list(range(1, 22)))  # 5 full blocks of 4
++    assert bm.paged_state_checkpoints.chain_of(s) == bm.full_prompt_chain(s)
++    assert len(bm.full_prompt_chain(s)) == 5
++    assert bm.paged_state_checkpoints.anchor_of(s) == -1  # no anchor placed
++    s.checkpoint_end_pos = 12
++    assert bm.prompt_anchor_hash(s) == bm.full_prompt_chain(s)[2]
++    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0")
++    off = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
++    assert off.paged_state_checkpoints.chain_of is None
++
++
++def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles():
++    """v3 (11-27, after the AFF6 daily's stuck save): a store dispatched against
++    an image must see that image READY, indexed and holding its units until the
++    store's report; only then is it superseded."""
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    op, units = c.store.acquire_checkpoint_source(11)  # a native save leases it
++    land(c, seq(), 13)
++    rec = next(r for r in c.store.records.values() if r.prefix_hash == 11)
++    assert c.store.contains(11) and rec.unit_ids == units  # untouched
++    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
++    c.store.release_offload_store_source(op)  # the gather drained
++    assert c.store.contains(11)  # still: the report has not landed
++    c.store.settle_offload_store(op)  # the report
++    assert not c.store.contains(11) and c.store.contains(13)
++    fates = c.checkpoint_fates()
++    assert fates["checkpoints_superseded"] == 1
++    assert fates["checkpoints_superseded_after_offload"] == 1
++    assert all(r.prefix_hash != 11 for r in c.store.records.values())
++
++
++def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
++    c = coordinator()
++    chain = [10, 11, 12, 13]
++    c.chain_of = lambda s: chain
++    land(c, seq(), 11)
++    c.store._offload_sink = True
++    c.store._offload_ready.clear()
++    cid = c.store.lookup(11)
++    c.store._offload_ready.append(cid)
++    ((op, _units),) = c.store.take_offload_stores(4)
++    land(c, seq(), 13)
++    assert c.store.contains(11)
++    c.store._offload_pins[op].pinned_at -= 10_000
++    c.store.reclaim_stale_offload_pins(1.0)
++    assert cid not in c.store._supersede_after_offload
++    # the next landing on the chain supersedes it normally
++    c.checkpoint(seq(), 0, 12)
++    c.take_checkpoint_ops()
++    c.complete_previous_batch()
++    assert not c.store.contains(11)
+-- 
+2.43.0
+

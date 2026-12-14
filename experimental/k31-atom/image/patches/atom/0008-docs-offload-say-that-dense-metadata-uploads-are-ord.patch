@@ -1,0 +1,44 @@
+From b30be6c3d493bfd3d097f6959513c2fc887eb3f6 Mon Sep 17 00:00:00 2001
+From: Yi <hyi@amd.com>
+Date: Sun, 6 Dec 2026 20:55:40 +0800
+Subject: [PATCH 08/42] docs(offload): say that dense metadata uploads are
+ ordered on the preparation stream
+
+The uploads now only enqueue on the current stream, so the kernels have to
+launch on the stream that prepared them. DenseKVByteCodec already prepares
+under an explicit stream and rejects a launch on any other; say so where the
+copies are issued.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+(cherry picked from commit 98193a0fa2dfedf2ea2079234283560b47380cbc)
+Upstream: ROCm/ATOM#4258 (open at 12-10, commit 2 of 2), picked verbatim
+(cherry picked from commit bc3618275d61bd2f83a1b25166702e6081c5771b)
+---
+ atom/kv_transfer/offload/dense/triton_kv_staging.py | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/atom/kv_transfer/offload/dense/triton_kv_staging.py b/atom/kv_transfer/offload/dense/triton_kv_staging.py
+index 156facc8b..b4e24c185 100644
+--- a/atom/kv_transfer/offload/dense/triton_kv_staging.py
++++ b/atom/kv_transfer/offload/dense/triton_kv_staging.py
+@@ -403,10 +403,13 @@ def prepare_chunk_major_groups(
+         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
+     ]
+ 
+-    # Both uploads only enqueue. A pageable ``.to(device, non_blocking=False)``
+-    # returns once the stream has run everything queued before it, so a copy
+-    # thread working on the forward's stream waited for the whole forward step
+-    # in flight, once per window.
++    # Both uploads only enqueue, on the current stream. A pageable
++    # ``.to(device, non_blocking=False)`` returns once the stream has run
++    # everything queued before it, so a copy thread working on the forward's
++    # stream waited for the whole forward step in flight, once per window.
++    # The kernels must therefore launch on the stream that prepared them:
++    # ``DenseKVByteCodec.prepare_block_id_groups`` prepares under an explicit
++    # stream and ``_validate_prepared_owner`` rejects a launch on any other.
+     metadata = upload_numpy(np.asarray(values, dtype=np.int64), device)
+     tile_table = upload_numpy(tile_table.numpy(), device)
+     return PreparedChunkMajorGroups(
+-- 
+2.43.0
+
