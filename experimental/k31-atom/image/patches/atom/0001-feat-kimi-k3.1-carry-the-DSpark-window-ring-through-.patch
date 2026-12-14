@@ -1,7 +1,7 @@
 From b0fe4a3545f0a625874c913fd2d13df0003940f1 Mon Sep 17 00:00:00 2001
 From: rbrugaro <>
 Date: Fri, 4 Dec 2026 17:14:30 +0000
-Subject: [PATCH 01/42] feat(kimi-k3.1): carry the DSpark window ring through
+Subject: [PATCH 01/57] feat(kimi-k3.1): carry the DSpark window ring through
  Mooncake P/D
 
 The released K3.1 DSpark draft keeps its sliding-window KV in the request's

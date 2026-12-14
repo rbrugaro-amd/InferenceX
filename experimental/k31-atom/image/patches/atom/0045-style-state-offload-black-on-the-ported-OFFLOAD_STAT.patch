@@ -1,0 +1,27 @@
+From b42ce522e3fcd58b94a3bc3f1df5f8cb435377a5 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:41:19 +0000
+Subject: [PATCH 45/57] style(state-offload): black on the ported
+ OFFLOAD_STATE_SUPERSEDE connector hunk
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/kv_transfer/offload/hybrid/kimi_k3/connector.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/atom/kv_transfer/offload/hybrid/kimi_k3/connector.py b/atom/kv_transfer/offload/hybrid/kimi_k3/connector.py
+index a7c01b043..65c1e4a7c 100644
+--- a/atom/kv_transfer/offload/hybrid/kimi_k3/connector.py
++++ b/atom/kv_transfer/offload/hybrid/kimi_k3/connector.py
+@@ -96,6 +96,7 @@ class StateReleaseId(StateTouchId):
+     `isinstance(x, StateTouchId)` path still transports it; the worker tells
+     the two apart with `isinstance(x, StateReleaseId)`."""
+ 
++
+ #: The connector's standalone stall clock, used only when reclamation is
+ #: disabled (`LMCACHE_EC_PIN_TIMEOUT_SEC <= 0`) so there is no abandon window to
+ #: stay under. A save outstanding longer than this is a backend that stopped,
+-- 
+2.43.0
+

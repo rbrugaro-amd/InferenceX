@@ -1,0 +1,31 @@
+From 08b13b1f9c38860dff3d745eb74cb9404d50662a Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:50:11 +0000
+Subject: [PATCH 54/57] fix(pd): read the early T0 state defensively in
+ EngineCore._postprocess
+
+Engine doubles built without EngineCore.__init__ (tests/test_engine_idle_gil.py)
+have no _early_t0; read it with getattr, as _step_prof is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/engine_core.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/atom/model_engine/engine_core.py b/atom/model_engine/engine_core.py
+index db1babbdd..1f766adec 100644
+--- a/atom/model_engine/engine_core.py
++++ b/atom/model_engine/engine_core.py
+@@ -966,7 +966,7 @@ class EngineCore:
+                 prof.finished += len(finished_seqs)
+             self._release_request_resources(finished_seqs)
+             self.output_queue.put_nowait(finished_seqs)
+-        early = self._early_t0
++        early = getattr(self, "_early_t0", None)
+         if early is not None:
+             if early_t0:
+                 early.note_finished(fwd_out, finished_seqs)
+-- 
+2.43.0
+

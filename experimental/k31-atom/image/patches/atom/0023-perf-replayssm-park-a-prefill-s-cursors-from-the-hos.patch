@@ -2,7 +2,7 @@ From 679887b52e235523bfd90b9f34ca24ecbc47ce5e Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 12:53:53 +0000
-Subject: [PATCH 23/42] perf(replayssm): park a prefill's cursors from the host
+Subject: [PATCH 23/57] perf(replayssm): park a prefill's cursors from the host
  slots (ATOM_REPLAYSSM_HOST_PREFILL_PARK, default off)
 
 Every prefill step's GDN/KDA metadata preparation parked its ReplaySSM

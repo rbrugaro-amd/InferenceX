@@ -2,7 +2,7 @@ From e1b60298f1bbe68a1d69204ce6b2c9787f7420c5 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 09:18:12 +0000
-Subject: [PATCH 17/42] feat(engine): ATOM_STEP_PROFILE logs per-step host
+Subject: [PATCH 17/57] feat(engine): ATOM_STEP_PROFILE logs per-step host
  phases and per-forward GPU time (default off)
 
 A step's wall time on a P/D producer has parts no log shows today: the

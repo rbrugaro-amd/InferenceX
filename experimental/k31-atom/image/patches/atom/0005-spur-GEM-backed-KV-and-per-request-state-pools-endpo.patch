@@ -1,7 +1,7 @@
 From b82e8358d9c03b35ccd6bf5f95066e2fbb069ed4 Mon Sep 17 00:00:00 2001
 From: rbrugaro <>
 Date: Fri, 4 Dec 2026 20:02:27 +0000
-Subject: [PATCH 05/42] spur: GEM-backed KV and per-request state pools
+Subject: [PATCH 05/57] spur: GEM-backed KV and per-request state pools
  (endpoints 0029, main-ar re-cut 0006)
 
 Needs the Mooncake #5584 HipGemAllocator build; ATOM_KV_HIP_GEM_POOL=1 enables it.

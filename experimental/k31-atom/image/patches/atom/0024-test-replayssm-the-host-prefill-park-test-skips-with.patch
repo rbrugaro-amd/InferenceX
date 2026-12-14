@@ -2,7 +2,7 @@ From ff10e464fd83be83378f1500a4b2d955e6c0ca04 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 12:58:05 +0000
-Subject: [PATCH 24/42] test(replayssm): the host prefill park test skips
+Subject: [PATCH 24/57] test(replayssm): the host prefill park test skips
  without a GPU, as the other GDN tests
 
 gdn_attn's import probes the GPU arch through aiter's Triton helpers, so the

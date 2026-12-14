@@ -2,7 +2,7 @@ From dda361116182c173b77239725da867b4d3af2340 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Fri, 11 Dec 2026 07:11:18 +0000
-Subject: [PATCH 35/42] feat(kimi-k3): DSA decode indexer exchange on the alt
+Subject: [PATCH 35/57] feat(kimi-k3): DSA decode indexer exchange on the alt
  stream (ATOM_K3_DSA_INDEXER_STREAM)
 
 A DCP decode's DSA candidate exchange (index logits, top-k, score

@@ -1,7 +1,7 @@
 From a52f7185c3be6cf28147907ad42a8b07eb2adf8a Mon Sep 17 00:00:00 2001
 From: rbrugaro <>
 Date: Fri, 4 Dec 2026 18:53:47 +0000
-Subject: [PATCH 03/42] fix(dspark): bind the K3.1 window ring as per-request
+Subject: [PATCH 03/57] fix(dspark): bind the K3.1 window ring as per-request
  state
 
 The ring's K/V views are addressed by state slot, not by the target's

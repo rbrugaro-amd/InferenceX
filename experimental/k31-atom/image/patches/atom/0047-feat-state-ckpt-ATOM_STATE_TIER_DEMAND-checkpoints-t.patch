@@ -1,0 +1,461 @@
+From ee5b5ff389c1af407f57832c180ee9b5f1cddf76 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:43:11 +0000
+Subject: [PATCH 47/57] feat(state-ckpt): ATOM_STATE_TIER_DEMAND checkpoints
+ the state where the tier's KV ends (default off)
+
+R13h (Kimi-K3.1 P/D C64, lmcache_offload under `multi`): 33 of the 73 whole-context
+recomputes found their prefix's KV in LMCache (the first save's skip_leading_tokens
+is the tier's contiguous hit, 9K-652K tokens) but no state image on a boundary the
+joint load can serve (`no_rung_above_hbm`), 25 of them first turns of sibling
+subagents sharing a 20-40K header (LMCache held 20,480 of 26,462 on four siblings,
+vLLM resumed there). The HBM demand rung cannot see that gap -- it asks the HBM KV
+prefix, which a tier-only prefix does not have -- so no request ever stores an image
+at the header and every sibling recomputes it.
+
+With ATOM_STATE_TIER_DEMAND=1 such an admission places a checkpoint demand at the
+tier's chunk floor of the KV it found (on the joint load's chunk grid, above the HBM
+hit, with the anchor's successor_room and the demand's room check; an HBM demand at
+or above it wins). The request that recomputes the prefix then files an image there
+(HBM PAGE, stored to the CPU tier like every kept checkpoint), and the next request
+over the prefix resumes from HBM or, jointly, from the tier. Cost: at most one
+chunk cut and one image per request that hits the skip (166 per hour in R13h).
+Under OFFLOAD_STATE_SUPERSEDE the image is filed as a rung, never a supersede
+target. Counted as `tier_demands` on the `joint kv:` line and
+`tier_demands_recorded` in the checkpoint funnel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/block_manager.py |  80 +++++++++++-
+ atom/model_engine/scheduler.py     |  12 +-
+ atom/model_engine/sequence.py      |   5 +
+ atom/utils/envs.py                 |   6 +
+ docs/environment_variables.md      |   1 +
+ tests/test_state_tier_demand.py    | 202 +++++++++++++++++++++++++++++
+ 6 files changed, 303 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test_state_tier_demand.py
+
+diff --git a/atom/model_engine/block_manager.py b/atom/model_engine/block_manager.py
+index 5d4579a7a..559123e64 100644
+--- a/atom/model_engine/block_manager.py
++++ b/atom/model_engine/block_manager.py
+@@ -548,6 +548,11 @@ class BlockManager:
+         # ATOM_TIER_LOOKUP_LOG: one `[TIER-LOOKUP]` line per committed
+         # admission, so a run can count its tier misses by reason per request.
+         self.tier_lookup_log: bool = envs.ATOM_TIER_LOOKUP_LOG
++        # ATOM_STATE_TIER_DEMAND: a `no_rung_above_hbm` admission checkpoints
++        # the state at the tier's chunk floor of the KV it found there
++        # (`_record_tier_demand`). Counted once per request.
++        self.state_tier_demand: bool = envs.ATOM_STATE_TIER_DEMAND
++        self.tier_demands_recorded = 0
+         # The LMCache chunk size in tokens, read where the config is rather than
+         # off the connector object.
+         self._joint_chunk_tokens = 0
+@@ -1897,10 +1902,71 @@ class BlockManager:
+             ):
+                 return False
+             self._commit_joint_boundary(seq, decision)
++            if self.state_tier_demand:
++                self._record_tier_demand(seq, decision, probe)
+             if self.tier_lookup_log:
+                 self._log_tier_lookup(seq, decision, probe)
+         return True
+ 
++    def _record_tier_demand(
++        self, seq: Sequence, decision: JointBoundaryDecision, probe: AdmissionProbe
++    ) -> None:
++        """`ATOM_STATE_TIER_DEMAND`: turn a `no_rung_above_hbm` into a rung.
++
++        The tier holds KV for this prompt past its HBM hit, but no state image
++        sits on a boundary that KV can serve, so the request recomputes the
++        whole prefix. The usual demand (`_record_checkpoint_demand`) cannot see
++        this gap: it asks the HBM KV prefix what a checkpoint would have
++        recovered, and here that prefix has left HBM (or a sibling's prefix
++        never entered it). So the KV the tier holds is the only record of where
++        prompts share content, and its chunk floor is where the next request
++        over the same prefix can resume: a sibling subagent forking after a
++        shared header, or a request re-sending this prefix.
++
++        The rung sits on the chunk grid the joint load moves (`_joint_kv_
++        boundary` needs the whole chunk covering a boundary), at most the tier's
++        reach and above the HBM hit; it obeys the same `successor_room` test as
++        the prompt-end anchor, and the same room check as any demand. A demand
++        the HBM gap already placed at or above it wins. Cost: one prefill chunk
++        cut and one image per such admission (an HBM PAGE image, which the CPU
++        tier then stores like every kept checkpoint), at most one per request.
++        """
++        if decision.skip_reason != "no_rung_above_hbm":
++            return
++        if self.state_checkpoint_interval_tokens == 0 or not self.state.enabled:
++            return
++        chunk, hbs = self._joint_chunk_tokens, self.hash_block_size
++        if chunk <= 0 or chunk % hbs:
++            return
++        pos = decision.tier_reach_tokens - decision.tier_reach_tokens % chunk
++        if pos <= max(0, probe.num_cached_blocks) * hbs:
++            return
++        if seq.checkpoint_demand_pos >= pos:
++            return
++        room = min(
++            (c.successor_room for c in self.state_caches if c.applies(seq)),
++            default=inf,
++        )
++        if isinf(room):
++            return
++        room = max(int(room), self.min_final_prefill_rows)
++        if seq.num_prompt_tokens - pos < room:
++            return
++        # The prompt-end anchor already files an image there.
++        if pos == seq.checkpoint_end_pos:
++            return
++        protected_hash = (
++            probe.block_hashes[probe.num_cached_blocks - 1]
++            if 0 < probe.num_cached_blocks <= len(probe.block_hashes)
++            else None
++        )
++        if not self._checkpoint_has_room(probe.num_new_blocks or 0, protected_hash):
++            return
++        seq.checkpoint_demand_pos = pos
++        seq.checkpoint_demand_shared = True
++        self.tier_demands_recorded += not seq.checkpoint_tier_demand_counted
++        seq.checkpoint_tier_demand_counted = True
++
+     def _log_tier_lookup(
+         self, seq: Sequence, decision: JointBoundaryDecision, probe: AdmissionProbe
+     ) -> None:
+@@ -2212,7 +2278,13 @@ class BlockManager:
+                 not aimed
+                 or snapshot_step >= 0
+                 or (seq.checkpoint_end_pos and pos == seq.checkpoint_end_pos)
+-                or (seq.checkpoint_demand_pos and pos == seq.checkpoint_demand_pos)
++                or (
++                    seq.checkpoint_demand_pos
++                    and pos == seq.checkpoint_demand_pos
++                    # A tier demand (ATOM_STATE_TIER_DEMAND) marks a prefix
++                    # other prompts share: a rung, never a supersede target.
++                    and not seq.checkpoint_demand_shared
++                )
+             )
+         self.state_offload.note_filed(seq.id, h, grid=not own)
+ 
+@@ -3292,6 +3364,7 @@ class BlockManager:
+             seq.checkpoint_demand_declined = True
+             demand = 0
+         seq.checkpoint_demand_pos = demand
++        seq.checkpoint_demand_shared = False
+         # Counted when the demand first appears rather than once per attempt —
+         # otherwise one deferred request inflates the denominator the
+         # convergence check above is read against. A separate marker from the
+@@ -3595,7 +3668,7 @@ class BlockManager:
+             # filed here would go unmarked, i.e. unprotected. Own placements
+             # are the snapped anchor and the snapped demand; the rest is grid.
+             own_positions = {seq.midstep_anchor_pos}
+-            if seq.checkpoint_demand_pos:
++            if seq.checkpoint_demand_pos and not seq.checkpoint_demand_shared:
+                 own_positions.add(
+                     snap_midstep_position(
+                         seq.checkpoint_demand_pos, start, end, self.midstep_grid
+@@ -3746,6 +3819,7 @@ class BlockManager:
+             "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
+             "chunks_cut_for_demand": self.chunks_cut_for_demand,
+             "chunks_cut_for_end": self.chunks_cut_for_end,
++            "tier_demands_recorded": self.tier_demands_recorded,
+             "midstep_positions_unreadable": self.midstep_positions_unreadable,
+             "joint_boundaries": self.joint_boundaries,
+             "state_hbm": self.state_hbm_boundaries,
+@@ -4228,6 +4302,8 @@ class BlockManager:
+         seq.checkpoint_demand_counted = False
+         seq.checkpoint_demand_declined = False
+         seq.checkpoint_demand_dropped = False
++        seq.checkpoint_demand_shared = False
++        seq.checkpoint_tier_demand_counted = False
+         # The anchor is derived from `num_prompt_tokens` alone, so it would
+         # still be correct on re-admission — but `_record_checkpoint_end` runs
+         # unconditionally in `can_allocate`, and leaving a stale value here
+diff --git a/atom/model_engine/scheduler.py b/atom/model_engine/scheduler.py
+index 5ec91c90f..8bdfebba9 100644
+--- a/atom/model_engine/scheduler.py
++++ b/atom/model_engine/scheduler.py
+@@ -3784,7 +3784,17 @@ class Scheduler:
+                     self.block_manager.state_hbm_boundaries,
+                     self.block_manager.state_tier_boundaries,
+                     self.block_manager.state_rebuilt_boundaries,
+-                    " ".join(f"{k}={v}" for k, v in sorted(skips.items())),
++                    " ".join(f"{k}={v}" for k, v in sorted(skips.items()))
++                    # ATOM_STATE_TIER_DEMAND: rungs placed for those skips.
++                    + (
++                        f" tier_demands={tier_demands}"
++                        if (
++                            tier_demands := getattr(
++                                self.block_manager, "tier_demands_recorded", 0
++                            )
++                        )
++                        else ""
++                    ),
+                 )
+ 
+         # Admission has finished, so scratch cannot take a request's slot.
+diff --git a/atom/model_engine/sequence.py b/atom/model_engine/sequence.py
+index c4180d565..16e37a566 100644
+--- a/atom/model_engine/sequence.py
++++ b/atom/model_engine/sequence.py
+@@ -412,6 +412,10 @@ class Sequence:
+         # `BlockManager._record_checkpoint_demand` at admission; this one is
+         # read by `checkpoint_cut` and `checkpointers_at`, which must agree.
+         self.checkpoint_demand_pos = 0
++        # The demand above was placed by `BlockManager._record_tier_demand`
++        # (ATOM_STATE_TIER_DEMAND): at the tier's chunk floor of a prefix other
++        # prompts share, so it is a shared rung, not this seq's own image.
++        self.checkpoint_demand_shared = False
+         # Which of the three demand counters this seq has already been put
+         # against. `can_allocate` re-runs for a sequence the queue keeps
+         # deferring, and the position above cannot serve as the marker for any
+@@ -422,6 +426,7 @@ class Sequence:
+         self.checkpoint_demand_counted = False
+         self.checkpoint_demand_declined = False
+         self.checkpoint_demand_dropped = False
++        self.checkpoint_tier_demand_counted = False
+         # The demand's sibling: this prompt's own end, floored to the hash
+         # grid. 0 = nowhere.
+         #
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index c5d22c173..85563b053 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -330,6 +330,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+         "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+     ),
++    # Joint KV/state tier load: when LMCache holds a prefix past the HBM hit but
++    # no state image sits on a boundary the tier can serve
++    # (`no_rung_above_hbm`), the request that recomputes it also checkpoints
++    # the state at the tier's chunk floor of that prefix, so the next request
++    # sharing it finds KV and state on one boundary. Off by default.
++    "ATOM_STATE_TIER_DEMAND": lambda: _flag_env("ATOM_STATE_TIER_DEMAND", "0"),
+     # One INFO `[TIER-LOOKUP]` line per prefill admission: HBM hit, LMCache
+     # reach, the joint boundary or why there is none. Off by default.
+     "ATOM_TIER_LOOKUP_LOG": lambda: _flag_env("ATOM_TIER_LOOKUP_LOG", "0"),
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index cf2e24a2f..d30bae42f 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -577,6 +577,7 @@ flag below. Details in the state-checkpoint section of the
+ | **ATOM_STATE_CHECKPOINT_END_MARGIN** | int | 0 | Minimum number of prompt tokens left after the prompt-end anchor. The anchor goes on the last hash-block boundary at least `max(successor room, min final prefill rows, margin)` tokens before the prompt end: the largest of the three, not their sum. A chat template can re-render the tail of a prompt when the next user turn is appended: Qwen3.5's generation prompt ends in `<think>\n`, which the next turn drops, so the next prompt diverges at P-2 and an anchor whose last block covers P-2 (every prompt with P % 16 == 1) is never matched again. Set it to the template's generation-prompt length (`5` for Qwen3.5) to keep the anchor before that suffix. `0` keeps the old placement. Cost when the next turn does resend the prompt verbatim: the anchor moves back by up to `ceil((margin - room) / block)` hash blocks of recompute, where room is the larger of the other two terms: at most one block while the margin exceeds the room by no more than one block (Qwen3.5: margin 5, PAGE room 0, block 16), several for a larger margin. A prompt shorter than `margin + one block` keeps no anchor at all. |
+ | **ATOM_SCHED_RETAIN_WAITING_PREFIX** | bool | 0 (false) | Queue-aware eviction: free cached KV blocks and PAGE checkpoints whose hash is in the prompt chain of one of the first 64 waiting requests are spent after all other reusable content, the request furthest back in the queue first. Under FIFO admission plain LRU spends the queue head's prefix first. Order only: nothing is pinned. |
+ | **ATOM_SCHED_DROP_SUPERSEDED_CKPT** | bool | 0 (false) | Release an earlier turn's PAGE prompt-end anchor once a deeper image on the same prompt chain is READY, instead of keeping it until the LRU reaches it. Rungs and decode images are kept; an image being offloaded is released once its store settles. An anchor a waiting request claims (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) is kept unless the first waiting request that claims it also reaches the deeper image. It can still release an image another request would use (perf only, output unchanged: that request reloads or recomputes the prefix): requests with identical prompts (n > 1 sampling, retries) share one anchor, and a forked session landing deeper releases its parent's unless the parent's next turn is already waiting. With a chat template that re-renders its generation-prompt tail (Qwen3.5), set `ATOM_STATE_CHECKPOINT_END_MARGIN`: otherwise a turn that diverges inside the newer anchor's block loses the fallback to the older anchor. |
++| **ATOM_STATE_TIER_DEMAND** | bool | 0 (false) | Kimi-K3 joint KV/state tier load (`lmcache_offload` with a CPU state tier). When LMCache holds a prompt's KV past its HBM hit but no state image sits on a boundary the tier can serve (`no_rung_above_hbm` on the `joint kv:` line), the admission places a checkpoint demand at the tier's chunk floor of that KV, so the request that recomputes the prefix also stores a state image there and the next request over the same prefix (a sibling subagent after a shared header, a re-sent prefix) resumes from the tier or HBM. One prefill chunk cut and one image per such request, at most one per request; subject to the demand's room check and `successor_room`. With `OFFLOAD_STATE_SUPERSEDE` such an image is a rung and is never superseded. Counted as `tier_demands` on the `joint kv:` line and `tier_demands_recorded` in the checkpoint funnel. |
+ | **ATOM_TIER_LOOKUP_LOG** | bool | 0 (false) | Log one INFO `[TIER-LOOKUP]` line per committed prefill admission with a prefix cache: `hbm` (gated HBM hit, tokens), `compressed` (HBM KV prefix before the state gate), `lmc` (the offload tier's KV reach; 0 when it found nothing), `outcome` (`joint` or the joint-boundary skip reason: `lmcache_within_hbm` with `lmc=0 hbm=0` is a KV-tier miss, `no_rung_above_hbm` is KV in the tier without a state image on a boundary both legs can serve), `boundary`, `state` (`hbm`/`tier`/`rebuilt`), `reach`, and the `anchor`/`demand`/`tier_demand` checkpoint positions asked for. |
+ | **ATOM_DSV4_STATE_REPLAY** | bool | 0 (false) | DeepSeek-V4: keep a prefix hit that reaches past the nearest state checkpoint by more than the window's receptive field (7,748 tokens on V4-Pro, 7,875 with MTP or DSpark) and recompute only that field below it, which rebuilds the state exactly, instead of resuming at the checkpoint (`Config.state_replay_tokens`). Off on anything but the DeepSeek-V4 trunk with compress ratios 4 / 128, and with context parallelism, a speculative method other than MTP or the model's own DSpark layers (not a separate `--draft-model`), prefix caching off, or a KV connector other than LMCache MP offload alone. With that one LMCache saves carry the PAGE KV alone, no state image (the native layout registers the PAGE group alone, under a namespace of its own, so a stock LMCache server's hit is how far that KV reaches), and a hit whose PAGE KV LMCache holds past the HBM prefix loads that KV alone and replays below it. Every other model, and DeepSeek-V4 without the replay, keeps storing images. |
+ | **ATOM_STATE_CHECKPOINT_INTERVAL_TOKENS** | int | — (the model's native interval) | vLLM plugin (DeepSeek-V4 and DeepSeek-V4.1 state checkpoints): overrides the checkpoint interval in tokens, snapped down to a multiple of the block size. DeepSeek-V4.1 with `AtomLMCacheOffloadConnector` requires it to equal the LMCache chunk size, so with the default 256-token chunk it must be `256`; the connector refuses any other value at startup. `>0` a rung every N tokens plus the prompt-end anchor and the demand rung; `-1` no rungs, anchor and demand only; `0` no state checkpoint is published, so there is no prefix hit at all (vLLM reports a hit only when every state checkpoint group is cached; the state checkpoint groups still allocate their working blocks). |
+diff --git a/tests/test_state_tier_demand.py b/tests/test_state_tier_demand.py
+new file mode 100644
+index 000000000..6fb1c0840
+--- /dev/null
++++ b/tests/test_state_tier_demand.py
+@@ -0,0 +1,202 @@
++# SPDX-License-Identifier: MIT
++"""ATOM_STATE_TIER_DEMAND (CPU only).
++
++A prompt whose prefix LMCache holds but HBM lost (or never had, for a sibling
++subagent after a shared header) finds no state image on a boundary the joint
++load can serve (`no_rung_above_hbm`) and recomputes it whole. The HBM demand
++rung cannot see that gap, so nothing ever stores an image there and every
++later request over the same prefix recomputes it too. The tier demand places
++the rung at the tier's chunk floor of that KV.
++"""
++
++import logging
++
++import pytest
++from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config, make_block_manager
++
++from atom.model_engine.sequence import Sequence
++from atom.model_engine.state_offload import StateOffloadIndex
++
++BLOCK = 16
++CHUNK = 4 * BLOCK
++HEADER = 5 * CHUNK + 10  # a shared header, off the chunk grid
++
++
++class TestStateTierDemand:
++    @pytest.fixture(autouse=True)
++    def _env(self, monkeypatch):
++        for name in (
++            "ATOM_STATE_TIER_DEMAND",
++            "ATOM_TIER_LOOKUP_LOG",
++            "OFFLOAD_STATE_SUPERSEDE",
++            "ATOM_STATE_CHECKPOINT_END_MARGIN",
++        ):
++            monkeypatch.delenv(name, raising=False)
++        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND", "1")
++        self._mp = monkeypatch
++        self._next = iter(range(1000, 10**7))
++
++    def _bm(self, *, tier_demand=True, log=False, supersede=0):
++        if tier_demand:
++            self._mp.setenv("ATOM_STATE_TIER_DEMAND", "1")
++        if log:
++            self._mp.setenv("ATOM_TIER_LOOKUP_LOG", "1")
++        if supersede:
++            self._mp.setenv("OFFLOAD_STATE_SUPERSEDE", str(supersede))
++        bm = make_block_manager(
++            ckpt_config(
++                kv_cache_block_size=BLOCK,
++                num_kvcache_blocks=600,
++                max_num_batched_tokens=4096,
++                max_model_len=4096,
++                pool_entries={"state": 8},
++                state_checkpoint_interval_tokens=-1,
++                state_checkpoint_demand=True,
++            ),
++            state_runtime=PAGED_COPY_RUNTIME,
++        )
++        # The LMCache config is not importable here (as `_joint_bm` does).
++        bm._joint_chunk_tokens = CHUNK
++        index = StateOffloadIndex()
++        bm.state_offload = index
++        bm.paged_state_checkpoints.attach_offload(index)
++        return bm, index
++
++    def _fresh(self, n):
++        return [next(self._next) for _ in range(n)]
++
++    def _seq(self, tokens, tier_tokens):
++        seq = Sequence(list(tokens), BLOCK, has_per_req_cache=True)
++        # What the LMCache lookup answered: the header's whole chunks.
++        seq.offload_joint.kv_prefix_tokens = tier_tokens
++        return seq
++
++    def _run(self, bm, seq):
++        """Admit and prefill `seq` on the checkpoint cuts; returns where it
++        resumed. Leaves it allocated."""
++        hit = bm.can_allocate(seq)
++        assert hit >= 0
++        assert bm.allocate(seq, hit)
++        resumed = seq.num_cached_tokens
++        while seq.num_cached_tokens < seq.num_prompt_tokens:
++            start = seq.num_cached_tokens
++            target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
++            chunk = (target or seq.num_prompt_tokens) - start
++            bm.hash_blocks(seq, chunk, start_tokens=start)
++            seq.num_cached_tokens = start + chunk
++            bm.take_state_maintenance_ops()
++            bm.complete_previous_state_batch()
++        return resumed
++
++    def _rung(self):
++        return (HEADER // CHUNK) * CHUNK
++
++    # ── Placement ──────────────────────────────────────────────────────────
++
++    def test_off_by_default_the_tier_only_prefix_gets_no_rung(self):
++        bm, _ = self._bm(tier_demand=False)
++        header = self._fresh(HEADER)
++        a = self._seq(header + self._fresh(100), self._rung())
++        assert bm.can_allocate(a) == 0
++        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
++        assert a.checkpoint_demand_pos == 0
++        assert bm.tier_demands_recorded == 0
++
++    def test_a_tier_only_prefix_gets_a_rung_at_its_chunk_floor(self):
++        bm, _ = self._bm()
++        header = self._fresh(HEADER)
++        a = self._seq(header + self._fresh(100), self._rung())
++        assert bm.can_allocate(a) == 0
++        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
++        assert (a.checkpoint_demand_pos, a.checkpoint_demand_shared) == (
++            self._rung(),
++            True,
++        )
++        assert a.checkpoint_demand_pos % CHUNK == 0
++        assert bm.checkpoint_funnel()["tier_demands_recorded"] == 1
++
++    def test_counted_once_however_often_the_admission_is_retried(self):
++        bm, _ = self._bm()
++        a = self._seq(self._fresh(HEADER) + self._fresh(100), self._rung())
++        for _ in range(4):
++            assert bm.can_allocate(a) == 0
++        assert a.checkpoint_demand_pos == self._rung()
++        assert bm.tier_demands_recorded == 1
++
++    def test_no_rung_where_the_tier_reaches_no_whole_chunk_past_hbm(self):
++        bm, _ = self._bm()
++        a = self._seq(self._fresh(HEADER) + self._fresh(100), CHUNK - BLOCK)
++        bm.can_allocate(a)
++        assert a.checkpoint_demand_pos == 0
++        assert bm.tier_demands_recorded == 0
++
++    def test_no_rung_that_leaves_the_final_forward_too_short(self):
++        """Same `successor_room` rule as the prompt-end anchor."""
++        bm, _ = self._bm()
++        self._mp.setattr(bm, "min_final_prefill_rows", 2 * CHUNK)
++        a = self._seq(self._fresh(HEADER) + self._fresh(40), self._rung())
++        bm.can_allocate(a)
++        assert a.checkpoint_demand_pos == 0
++
++    # ── What it buys the next request over the prefix ────────────────────────
++
++    def test_without_it_the_sibling_after_the_header_resumes_at_zero(self):
++        bm, _ = self._bm(tier_demand=False)
++        header = self._fresh(HEADER)
++        self._run(bm, self._seq(header + self._fresh(100), self._rung()))
++        b = self._seq(header + self._fresh(90), self._rung())
++        assert self._run(bm, b) == 0
++
++    def test_the_sibling_resumes_at_the_rung_from_hbm(self):
++        bm, _ = self._bm()
++        header = self._fresh(HEADER)
++        self._run(bm, self._seq(header + self._fresh(100), self._rung()))
++        b = self._seq(header + self._fresh(90), self._rung())
++        assert self._run(bm, b) == self._rung()
++
++    def test_the_sibling_resumes_at_the_rung_from_the_cpu_tier(self):
++        """HBM lost both the header's KV and the rung's image; LMCache holds
++        the KV and the CPU state tier the image: one joint boundary."""
++        bm, index = self._bm()
++        header = self._fresh(HEADER)
++        a = self._seq(header + self._fresh(100), self._rung())
++        self._run(bm, a)
++        h = bm._chain_to(a, [], self._rung() // BLOCK)[-1]
++        assert bm.paged_state_checkpoints.contains(h), "precondition: kept"
++        victim = a.block_table[1]
++        bm.deallocate(a)
++        bm.kv.allocate(victim)  # evict one header block: the HBM walk stops
++        bm.paged_state_checkpoints.unindex(h)
++        index.note_stored(h)
++        b = self._seq(header + self._fresh(90), self._rung())
++        bm.can_allocate(b)
++        assert b.offload_joint.boundary_tokens == self._rung(), bm.joint_skips
++        assert bm.state_tier_boundaries == 1
++
++    # ── OFFLOAD_STATE_SUPERSEDE ──────────────────────────────────────────
++
++    def test_the_rung_is_filed_as_shared_so_supersede_keeps_it(self):
++        bm, index = self._bm(supersede=1)
++        header = self._fresh(HEADER)
++        a = self._seq(header + self._fresh(100), self._rung())
++        self._run(bm, a)
++        rung = bm._chain_to(a, [], self._rung() // BLOCK)[-1]
++        anchor = bm._chain_to(a, [], a.checkpoint_end_pos // BLOCK)[-1]
++        assert rung in index._grid_hashes
++        assert anchor not in index._grid_hashes
++
++    # ── ATOM_TIER_LOOKUP_LOG ─────────────────────────────────────────────
++
++    def test_the_lookup_log_names_the_tier_demand(self, caplog):
++        bm, _ = self._bm(log=True)
++        a = self._seq(self._fresh(HEADER) + self._fresh(100), self._rung())
++        with caplog.at_level(logging.INFO, logger="atom"):
++            bm.can_allocate(a)
++        lines = [
++            r.getMessage() for r in caplog.records if "[TIER-LOOKUP]" in r.getMessage()
++        ]
++        assert len(lines) == 1, lines
++        line = lines[0]
++        assert "outcome=no_rung_above_hbm" in line
++        assert f"lmc={self._rung()} " in line and "hbm=0 " in line
++        assert f"tier_demand={self._rung()}" in line
+-- 
+2.43.0
+

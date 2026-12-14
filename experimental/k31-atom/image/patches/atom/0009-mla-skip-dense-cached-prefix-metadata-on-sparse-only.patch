@@ -1,7 +1,7 @@
 From 9f984197ba1479d925dc807960528e8277dda76b Mon Sep 17 00:00:00 2001
 From: whx-sjtu <56632993+whx-sjtu@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 10:19:25 +0000
-Subject: [PATCH 09/42] mla: skip dense cached-prefix metadata on sparse-only
+Subject: [PATCH 09/57] mla: skip dense cached-prefix metadata on sparse-only
  prefill; fill large pinned uploads with numpy
 
 Two host-side costs of a long-context prefill step:

@@ -1,0 +1,270 @@
+From e687e68ae2bc2684cc5c58406195643af3d984c4 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:42:34 +0000
+Subject: [PATCH 46/57] feat(offload): ATOM_TIER_LOOKUP_LOG logs each
+ admission's tier/state lookup outcome (default off)
+
+One INFO `[TIER-LOOKUP]` line per committed prefill admission (record_allocation):
+gated HBM hit, HBM KV prefix before the state gate, the offload tier's KV reach
+(kv_prefix_tokens), the joint boundary or the _joint_kv_boundary skip reason, the
+state leg's source, and the anchor/demand positions the admission asked for. The
+periodic `joint kv:` counters say how many admissions missed and why, but not which,
+so a run's whole-context recomputes could not be attributed per request
+(lmcache_within_hbm with lmc=0 is a KV-tier miss; no_rung_above_hbm is KV in the
+tier without a state image on a boundary both legs can serve).
+
+JointBoundaryDecision carries tier_reach_tokens on a no_rung_above_hbm skip (the
+tier KV reach on the hash grid, capped at the last matchable block).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/block_manager.py |  59 ++++++++++++++++-
+ atom/utils/envs.py                 |   3 +
+ docs/environment_variables.md      |   1 +
+ tests/test_tier_lookup_log.py      | 102 +++++++++++++++++++++++++++++
+ 4 files changed, 162 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test_tier_lookup_log.py
+
+diff --git a/atom/model_engine/block_manager.py b/atom/model_engine/block_manager.py
+index fa718706d..5d4579a7a 100644
+--- a/atom/model_engine/block_manager.py
++++ b/atom/model_engine/block_manager.py
+@@ -136,6 +136,9 @@ class JointBoundaryDecision:
+     state_from_hbm: bool = False
+     state_floor: int = 0
+     skip_reason: str | None = None
++    # On a `no_rung_above_hbm` skip: how far the tier's KV reaches, in tokens,
++    # on the hash grid and at most the last matchable block. 0 otherwise.
++    tier_reach_tokens: int = 0
+ 
+     @property
+     def rebuilds_state(self) -> bool:
+@@ -542,6 +545,9 @@ class BlockManager:
+         self.state_gate_lost_boundary = 0
+         # Why the rest got none, keyed by the gate that stopped them.
+         self.joint_skips: dict[str, int] = {}
++        # ATOM_TIER_LOOKUP_LOG: one `[TIER-LOOKUP]` line per committed
++        # admission, so a run can count its tier misses by reason per request.
++        self.tier_lookup_log: bool = envs.ATOM_TIER_LOOKUP_LOG
+         # The LMCache chunk size in tokens, read where the config is rather than
+         # off the connector object.
+         self._joint_chunk_tokens = 0
+@@ -1231,7 +1237,7 @@ class BlockManager:
+         if state_rebuilt:
+             candidate = rebuilt
+         if candidate <= hbm_boundary:
+-            return self._no_joint("no_rung_above_hbm")
++            return self._no_joint("no_rung_above_hbm", tier_reach_tokens=cap * hbs)
+         tokens = candidate * hbs
+         h = chain[candidate - 1]
+         # Cannot fail given the two premises above; kept as their assertion.
+@@ -1308,13 +1314,15 @@ class BlockManager:
+         return tokens // hbs
+ 
+     @staticmethod
+-    def _no_joint(reason: str) -> JointBoundaryDecision:
++    def _no_joint(reason: str, tier_reach_tokens: int = 0) -> JointBoundaryDecision:
+         """The empty decision, naming why no joint boundary was found.
+         Every reason is counted at commit time, including "this build is not
+         even trying", because a silent zero is indistinguishable from a feature
+         that ran and found nothing.
+         """
+-        return JointBoundaryDecision(skip_reason=reason)
++        return JointBoundaryDecision(
++            skip_reason=reason, tier_reach_tokens=tier_reach_tokens
++        )
+ 
+     def _commit_joint_boundary(
+         self, seq: Sequence, decision: JointBoundaryDecision
+@@ -1889,8 +1897,53 @@ class BlockManager:
+             ):
+                 return False
+             self._commit_joint_boundary(seq, decision)
++            if self.tier_lookup_log:
++                self._log_tier_lookup(seq, decision, probe)
+         return True
+ 
++    def _log_tier_lookup(
++        self, seq: Sequence, decision: JointBoundaryDecision, probe: AdmissionProbe
++    ) -> None:
++        """`ATOM_TIER_LOOKUP_LOG`: one line per committed admission.
++
++        `hbm` is the gated HBM hit the prefill starts from without a load,
++        `compressed` the HBM KV prefix before the state gate, `lmc` the tier's
++        KV reach (`kv_prefix_tokens`, 0 when the lookup found nothing or was not
++        asked), `outcome` `joint` or the `_joint_kv_boundary` skip reason. A
++        `lmcache_within_hbm` with `lmc` 0 and `hbm` 0 is a KV-tier miss; a
++        `no_rung_above_hbm` is KV in the tier with no state image on a boundary
++        both can serve (`reach` is how far that KV goes). `anchor`, `demand` and
++        `tier_demand` are the checkpoint placements this admission asked for.
++        """
++        hbs = self.hash_block_size
++        joint = decision.skip_reason is None
++        logger.info(
++            "[TIER-LOOKUP] seq=%s prompt=%d hbm=%d compressed=%d lmc=%d "
++            "outcome=%s boundary=%d state=%s reach=%d anchor=%d demand=%d "
++            "tier_demand=%d",
++            seq.id,
++            seq.num_prompt_tokens,
++            max(0, probe.num_cached_blocks) * hbs,
++            int(getattr(seq, "num_compressed_hit_blocks", 0) or 0) * hbs,
++            int(seq.offload_joint.kv_prefix_tokens or 0),
++            "joint" if joint else decision.skip_reason,
++            decision.boundary_tokens if joint else 0,
++            (
++                "-"
++                if not joint
++                else (
++                    "rebuilt"
++                    if decision.rebuilds_state
++                    else "hbm" if decision.state_from_hbm else "tier"
++                )
++            ),
++            decision.tier_reach_tokens,
++            seq.checkpoint_end_pos,
++            seq.checkpoint_demand_pos,
++            int(getattr(seq, "checkpoint_demand_shared", False))
++            * seq.checkpoint_demand_pos,
++        )
++
+     def _resume_hash_off_hbm(
+         self,
+         seq: Sequence,
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 2911d5c4f..c5d22c173 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -330,6 +330,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+         "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+     ),
++    # One INFO `[TIER-LOOKUP]` line per prefill admission: HBM hit, LMCache
++    # reach, the joint boundary or why there is none. Off by default.
++    "ATOM_TIER_LOOKUP_LOG": lambda: _flag_env("ATOM_TIER_LOOKUP_LOG", "0"),
+     # DeepSeek-V4 bounded replay: when the compressed history hits further than
+     # the nearest state checkpoint by more than the window's receptive field,
+     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 079d3ccc9..cf2e24a2f 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -577,6 +577,7 @@ flag below. Details in the state-checkpoint section of the
+ | **ATOM_STATE_CHECKPOINT_END_MARGIN** | int | 0 | Minimum number of prompt tokens left after the prompt-end anchor. The anchor goes on the last hash-block boundary at least `max(successor room, min final prefill rows, margin)` tokens before the prompt end: the largest of the three, not their sum. A chat template can re-render the tail of a prompt when the next user turn is appended: Qwen3.5's generation prompt ends in `<think>\n`, which the next turn drops, so the next prompt diverges at P-2 and an anchor whose last block covers P-2 (every prompt with P % 16 == 1) is never matched again. Set it to the template's generation-prompt length (`5` for Qwen3.5) to keep the anchor before that suffix. `0` keeps the old placement. Cost when the next turn does resend the prompt verbatim: the anchor moves back by up to `ceil((margin - room) / block)` hash blocks of recompute, where room is the larger of the other two terms: at most one block while the margin exceeds the room by no more than one block (Qwen3.5: margin 5, PAGE room 0, block 16), several for a larger margin. A prompt shorter than `margin + one block` keeps no anchor at all. |
+ | **ATOM_SCHED_RETAIN_WAITING_PREFIX** | bool | 0 (false) | Queue-aware eviction: free cached KV blocks and PAGE checkpoints whose hash is in the prompt chain of one of the first 64 waiting requests are spent after all other reusable content, the request furthest back in the queue first. Under FIFO admission plain LRU spends the queue head's prefix first. Order only: nothing is pinned. |
+ | **ATOM_SCHED_DROP_SUPERSEDED_CKPT** | bool | 0 (false) | Release an earlier turn's PAGE prompt-end anchor once a deeper image on the same prompt chain is READY, instead of keeping it until the LRU reaches it. Rungs and decode images are kept; an image being offloaded is released once its store settles. An anchor a waiting request claims (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) is kept unless the first waiting request that claims it also reaches the deeper image. It can still release an image another request would use (perf only, output unchanged: that request reloads or recomputes the prefix): requests with identical prompts (n > 1 sampling, retries) share one anchor, and a forked session landing deeper releases its parent's unless the parent's next turn is already waiting. With a chat template that re-renders its generation-prompt tail (Qwen3.5), set `ATOM_STATE_CHECKPOINT_END_MARGIN`: otherwise a turn that diverges inside the newer anchor's block loses the fallback to the older anchor. |
++| **ATOM_TIER_LOOKUP_LOG** | bool | 0 (false) | Log one INFO `[TIER-LOOKUP]` line per committed prefill admission with a prefix cache: `hbm` (gated HBM hit, tokens), `compressed` (HBM KV prefix before the state gate), `lmc` (the offload tier's KV reach; 0 when it found nothing), `outcome` (`joint` or the joint-boundary skip reason: `lmcache_within_hbm` with `lmc=0 hbm=0` is a KV-tier miss, `no_rung_above_hbm` is KV in the tier without a state image on a boundary both legs can serve), `boundary`, `state` (`hbm`/`tier`/`rebuilt`), `reach`, and the `anchor`/`demand`/`tier_demand` checkpoint positions asked for. |
+ | **ATOM_DSV4_STATE_REPLAY** | bool | 0 (false) | DeepSeek-V4: keep a prefix hit that reaches past the nearest state checkpoint by more than the window's receptive field (7,748 tokens on V4-Pro, 7,875 with MTP or DSpark) and recompute only that field below it, which rebuilds the state exactly, instead of resuming at the checkpoint (`Config.state_replay_tokens`). Off on anything but the DeepSeek-V4 trunk with compress ratios 4 / 128, and with context parallelism, a speculative method other than MTP or the model's own DSpark layers (not a separate `--draft-model`), prefix caching off, or a KV connector other than LMCache MP offload alone. With that one LMCache saves carry the PAGE KV alone, no state image (the native layout registers the PAGE group alone, under a namespace of its own, so a stock LMCache server's hit is how far that KV reaches), and a hit whose PAGE KV LMCache holds past the HBM prefix loads that KV alone and replays below it. Every other model, and DeepSeek-V4 without the replay, keeps storing images. |
+ | **ATOM_STATE_CHECKPOINT_INTERVAL_TOKENS** | int | — (the model's native interval) | vLLM plugin (DeepSeek-V4 and DeepSeek-V4.1 state checkpoints): overrides the checkpoint interval in tokens, snapped down to a multiple of the block size. DeepSeek-V4.1 with `AtomLMCacheOffloadConnector` requires it to equal the LMCache chunk size, so with the default 256-token chunk it must be `256`; the connector refuses any other value at startup. `>0` a rung every N tokens plus the prompt-end anchor and the demand rung; `-1` no rungs, anchor and demand only; `0` no state checkpoint is published, so there is no prefix hit at all (vLLM reports a hit only when every state checkpoint group is cached; the state checkpoint groups still allocate their working blocks). |
+ | **ATOM_STATE_CHECKPOINT_CHECK_BLOCKS** | bool | 0 (false) | vLLM plugin (state checkpoints) diagnostic: after every schedule, raise if a request holds more than two blocks in any state checkpoint group. |
+diff --git a/tests/test_tier_lookup_log.py b/tests/test_tier_lookup_log.py
+new file mode 100644
+index 000000000..577b4aea9
+--- /dev/null
++++ b/tests/test_tier_lookup_log.py
+@@ -0,0 +1,102 @@
++# SPDX-License-Identifier: MIT
++"""ATOM_TIER_LOOKUP_LOG (CPU only).
++
++One `[TIER-LOOKUP]` line per committed admission: the HBM hit, the tier's KV
++reach and the joint boundary or the reason there is none, so a run can count
++its tier misses by reason per request.
++"""
++
++import logging
++
++import pytest
++from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config, make_block_manager
++
++from atom.model_engine.sequence import Sequence
++from atom.model_engine.state_offload import StateOffloadIndex
++
++BLOCK = 16
++CHUNK = 4 * BLOCK
++HEADER = 5 * CHUNK + 10  # a shared header, off the chunk grid
++
++
++class TestTierLookupLog:
++    @pytest.fixture(autouse=True)
++    def _env(self, monkeypatch):
++        for name in (
++            "ATOM_TIER_LOOKUP_LOG",
++            "OFFLOAD_STATE_SUPERSEDE",
++            "ATOM_STATE_CHECKPOINT_END_MARGIN",
++        ):
++            monkeypatch.delenv(name, raising=False)
++        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND", "1")
++        self._mp = monkeypatch
++        self._next = iter(range(1000, 10**7))
++
++    def _bm(self, *, log=False, supersede=0):
++        if log:
++            self._mp.setenv("ATOM_TIER_LOOKUP_LOG", "1")
++        if supersede:
++            self._mp.setenv("OFFLOAD_STATE_SUPERSEDE", str(supersede))
++        bm = make_block_manager(
++            ckpt_config(
++                kv_cache_block_size=BLOCK,
++                num_kvcache_blocks=600,
++                max_num_batched_tokens=4096,
++                max_model_len=4096,
++                pool_entries={"state": 8},
++                state_checkpoint_interval_tokens=-1,
++                state_checkpoint_demand=True,
++            ),
++            state_runtime=PAGED_COPY_RUNTIME,
++        )
++        # The LMCache config is not importable here (as `_joint_bm` does).
++        bm._joint_chunk_tokens = CHUNK
++        index = StateOffloadIndex()
++        bm.state_offload = index
++        bm.paged_state_checkpoints.attach_offload(index)
++        return bm, index
++
++    def _fresh(self, n):
++        return [next(self._next) for _ in range(n)]
++
++    def _seq(self, tokens, tier_tokens):
++        seq = Sequence(list(tokens), BLOCK, has_per_req_cache=True)
++        # What the LMCache lookup answered: the header's whole chunks.
++        seq.offload_joint.kv_prefix_tokens = tier_tokens
++        return seq
++
++    def _rung(self):
++        return (HEADER // CHUNK) * CHUNK
++
++    # ── ATOM_TIER_LOOKUP_LOG ─────────────────────────────────────────────
++
++    def test_one_line_per_admission_names_the_reason(self, caplog):
++        bm, _ = self._bm(log=True)
++        a = self._seq(self._fresh(HEADER) + self._fresh(100), self._rung())
++        with caplog.at_level(logging.INFO, logger="atom"):
++            bm.can_allocate(a)
++        lines = [
++            r.getMessage() for r in caplog.records if "[TIER-LOOKUP]" in r.getMessage()
++        ]
++        assert len(lines) == 1, lines
++        line = lines[0]
++        assert "outcome=no_rung_above_hbm" in line
++        assert f"lmc={self._rung()} " in line and "hbm=0 " in line
++        assert "tier_demand=0" in line
++
++    def test_a_kv_tier_miss_reads_lmc_zero(self, caplog):
++        bm, _ = self._bm(log=True)
++        a = self._seq(self._fresh(HEADER) + self._fresh(100), 0)
++        with caplog.at_level(logging.INFO, logger="atom"):
++            bm.can_allocate(a)
++        (line,) = [
++            r.getMessage() for r in caplog.records if "[TIER-LOOKUP]" in r.getMessage()
++        ]
++        assert "outcome=lmcache_within_hbm" in line and "lmc=0 " in line
++
++    def test_silent_by_default(self, caplog):
++        bm, _ = self._bm()
++        a = self._seq(self._fresh(HEADER) + self._fresh(100), self._rung())
++        with caplog.at_level(logging.INFO, logger="atom"):
++            bm.can_allocate(a)
++        assert not [r for r in caplog.records if "[TIER-LOOKUP]" in r.getMessage()]
+-- 
+2.43.0
+

@@ -1,0 +1,123 @@
+From 72e7a247f4ef368a6dbcbf2cfe52f0433b6dc57f Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 08:04:08 +0000
+Subject: [PATCH 55/57] feat(pd): connectors hand a finished source's
+ registration over early
+
+`take_early_saves(req_ids)` on the scheduler-side connector (None in the
+base): the Mooncake producer takes the queued legacy-relay registrations of
+the given finished requests out of `_reqs_need_save` and returns them as the
+entries a worker's `cache_saved_prefills` takes (block ids, SWA ring, state
+slot), so the next `build_connector_meta` does not register them a second
+time (a registration landing after its transfer finished would outlive it).
+Only a TP-TP producer's non-chunked saves, and not under
+ATOM_PD_SEND_PROCESS (its stage pipe has one writer); everything else stays
+queued for the next metadata. The send claim is untouched.
+
+`MultiConnectorScheduler.take_early_saves` merges its subs';
+`MultiConnector.cache_saved_prefills` forwards to the sub that serves sends.
+
+Used by ATOM_PD_EARLY_T0_REGISTER (next commit).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/kv_transfer/disaggregation/base.py       |  8 ++++++
+ .../mooncake/mooncake_connector.py            | 27 +++++++++++++++++++
+ .../disaggregation/multi/multi_connector.py   | 16 +++++++++++
+ 3 files changed, 51 insertions(+)
+
+diff --git a/atom/kv_transfer/disaggregation/base.py b/atom/kv_transfer/disaggregation/base.py
+index 847d03480..95a626d4a 100644
+--- a/atom/kv_transfer/disaggregation/base.py
++++ b/atom/kv_transfer/disaggregation/base.py
+@@ -201,6 +201,14 @@ class KVConnectorSchedulerBase(ABC):
+         """Build a metadata snapshot of pending transfer requests."""
+         ...
+ 
++    def take_early_saves(self, req_ids) -> dict:
++        """`ATOM_PD_EARLY_T0_REGISTER`: the queued source registrations of
++        `req_ids` (finished producer requests) that the workers can take
++        beside a forward, removed from the next `build_connector_meta`, as
++        `{req_id: {"block_ids", "swa_block_ids", "slot_index"}}` (the entries
++        a worker's `cache_saved_prefills` takes). None here."""
++        return {}
++
+     @abstractmethod
+     def update_state_after_alloc(self, seq: Any) -> None:
+         """Update internal state after the scheduler allocates blocks."""
+diff --git a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+index f8139f8f4..91173dd83 100644
+--- a/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
++++ b/atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py
+@@ -688,6 +688,33 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
+                 self._last_early_handoff_stats = stats
+         return meta
+ 
++    def take_early_saves(self, req_ids) -> dict:
++        """`ATOM_PD_EARLY_T0_REGISTER`: the legacy-relay source registrations
++        of `req_ids`, taken out of `_reqs_need_save` so the next metadata does
++        not register them again (a registration after the transfer finished
++        would outlive it). Only a TP-TP producer's non-chunked saves, and not
++        with the send process (its pipe has one writer); everything else stays
++        queued for the next metadata."""
++        if not self.is_producer or self.pp_size != 1 or envs.ATOM_PD_SEND_PROCESS:
++            return {}
++        taken = {}
++        for req_id in req_ids:
++            entry = self._reqs_need_save.get(req_id)
++            if entry is None:
++                continue
++            req, block_ids, slot_idx = entry
++            params = req.kv_transfer_params or {}
++            if params.get("chunked_transfer"):
++                continue
++            del self._reqs_need_save[req_id]
++            params["local_slot_index"] = slot_idx
++            taken[req_id] = {
++                "block_ids": list(block_ids),
++                "swa_block_ids": _swa_ring_ids(req),
++                "slot_index": slot_idx,
++            }
++        return taken
++
+     def cancel_preadmission(self, seq: Sequence) -> None:
+         """Undo only producer state installed by an undispatched allocation."""
+         undo = self._producer_admission_undo.pop(seq.id, None)
+diff --git a/atom/kv_transfer/disaggregation/multi/multi_connector.py b/atom/kv_transfer/disaggregation/multi/multi_connector.py
+index d999c159f..bad1d91c3 100644
+--- a/atom/kv_transfer/disaggregation/multi/multi_connector.py
++++ b/atom/kv_transfer/disaggregation/multi/multi_connector.py
+@@ -357,6 +357,14 @@ class MultiConnector(KVConnectorBase):
+             )
+         self._state_tier = tiers[0]._state_tier if tiers else None
+ 
++    def cache_saved_prefills(self, entries: dict) -> None:
++        """Source registrations taken beside a forward
++        (`ATOM_PD_EARLY_T0_REGISTER`): to the sub that serves sends."""
++        for c in self._connectors:
++            cache = getattr(c, "cache_saved_prefills", None)
++            if callable(cache):
++                cache(entries)
++
+     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
+         metas = getattr(metadata, "metas", None)
+         if metas is None:
+@@ -737,6 +745,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
+             metas=[c.build_connector_meta() for c in self._connectors]
+         )
+ 
++    def take_early_saves(self, req_ids) -> dict:
++        taken = {}
++        for c in self._connectors:
++            take = getattr(c, "take_early_saves", None)
++            if callable(take):
++                taken.update(take(req_ids))
++        return taken
++
+     def build_load_meta(self) -> MultiConnectorMetadata:
+         """The offload tier's queued loads alone (its `build_load_meta`); the
+         other subs build with the step's own metadata."""
+-- 
+2.43.0
+

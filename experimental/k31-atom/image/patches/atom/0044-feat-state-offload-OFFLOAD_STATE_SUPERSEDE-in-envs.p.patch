@@ -1,0 +1,308 @@
+From 2cb705aaea3a0777271c45b113055c94d07d5d7f Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Thu, 10 Dec 2026 05:24:07 +0000
+Subject: [PATCH 44/57] feat(state-offload): OFFLOAD_STATE_SUPERSEDE in envs.py
+ and the env docs, with CPU tests
+
+The ported supersede read its flag with os.environ in state_offload.py. Register it in
+atom/utils/envs.py (int, default 0, negative clamps to 0, an invalid value warns and reads 0, as
+the original did silently) and read it from there; document it in docs/environment_variables.md.
+
+tests/test_state_offload_supersede.py (CPU only, StateOffloadIndex): env parsing; off keeps every
+image and publishes nothing; the next turn releases the previous turn (HBM restore and tier load
+edges) and publishes one StateReleaseRequest once; shared prefix, grid rung and an image being
+loaded are kept; a re-store before publish withdraws the release; mode 1 does not chain a
+request's own images, mode 2 does and settles out-of-order stores; a re-admission onto its own
+image keeps the previous-turn edge; no carrier drops from the index only; stats keys.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/state_offload.py    |  13 +-
+ atom/utils/envs.py                    |   5 +
+ docs/environment_variables.md         |   1 +
+ tests/test_state_offload_supersede.py | 213 ++++++++++++++++++++++++++
+ 4 files changed, 225 insertions(+), 7 deletions(-)
+ create mode 100644 tests/test_state_offload_supersede.py
+
+diff --git a/atom/model_engine/state_offload.py b/atom/model_engine/state_offload.py
+index fc7856984..5f5c4091a 100644
+--- a/atom/model_engine/state_offload.py
++++ b/atom/model_engine/state_offload.py
+@@ -49,10 +49,7 @@ def state_supersede_mode() -> int:
+     2: as 1, plus the request's own earlier non-grid images (prompt-end
+        anchor superseded by its decode keep, and so on).
+     """
+-    try:
+-        return max(0, int(os.environ.get("OFFLOAD_STATE_SUPERSEDE", "0") or 0))
+-    except ValueError:
+-        return 0
++    return envs.OFFLOAD_STATE_SUPERSEDE
+ 
+ 
+ @dataclass(frozen=True)
+@@ -221,9 +218,11 @@ class StateOffloadIndex:
+                 "(rule: predecessor not a grid rung, not loading/voted, and "
+                 "resumed from by no request other than the one storing).",
+                 self.supersede_mode,
+-                " and the request's own earlier non-grid images"
+-                if self.supersede_mode >= 2
+-                else "",
++                (
++                    " and the request's own earlier non-grid images"
++                    if self.supersede_mode >= 2
++                    else ""
++                ),
+             )
+ 
+     # ------------------------------- stores -------------------------------- #
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index c7a7307ca..2911d5c4f 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -2076,6 +2076,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     ),
+     # Experimental: run the staging pack and copy legs on one stream.
+     "OFFLOAD_SINGLE_STREAM": lambda: _flag_env("OFFLOAD_SINGLE_STREAM"),
++    # Kimi-K3 CPU state tier: a request's new image releases the image it
++    # resumed from (1), plus its own earlier non-grid images (2). 0 = off.
++    "OFFLOAD_STATE_SUPERSEDE": lambda: max(
++        0, _int_env_or_default("OFFLOAD_STATE_SUPERSEDE", 0)
++    ),
+     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
+     # Unset derives the size from the KV geometry.
+     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index cacb24d1f..079d3ccc9 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -618,6 +618,7 @@ derive a bound.
+ | **ATOM_REPLAYSSM_HOST_PREFILL_PARK** | bool | 0 | ReplaySSM (GDN/KDA) prefill: park the state slots' record cursors (`write_pos`) from the host copy of the step's slots, uploaded through pinned memory, instead of masking the device tensor. The mask is a `nonzero`, a host sync that waits for every forward queued before it, so with it off no prefill step's preparation can run ahead of the GPU. Same cursors either way. An empty value reads as off. |
+ | **ATOM_KDA_HOST_CU_SEQLENS** | bool | 0 | Kimi-K3 KDA prefill: pass the chunk kernel (`chunk_kimi_delta_attn`) a CPU copy of its `cu_seqlens` (`cu_seqlens_cpu`): the step's query start offsets from the host buffer, or a checkpointing step's head-range offsets. The FlashKDA path then plans from it instead of reading the device tensor back, a host sync at the first KDA layer of every prefill step that waits for the work queued ahead of it. Needs an aiter whose `chunk_kimi_delta_attn` takes `cu_seqlens_cpu`. An empty value reads as off. |
+ | **OFFLOAD_SINGLE_STREAM** | bool | 0 | Experimental: run the staging pack and copy legs on one stream. |
++| **OFFLOAD_STATE_SUPERSEDE** | int | 0 | Kimi-K3 CPU state tier (`lmcache_offload` with a state tier). `1`: when a request's new state image lands, the image the request resumed from (its previous turn) is dropped from the scheduler index and freed on every worker (`StateByteCodec.release`, carried with the state touches). It is kept when it is a ladder (grid) rung, is being loaded or voted for this pass, or another request also resumed from it (shared prefix). `2`: as `1`, plus the request's own earlier non-grid images. `0` keeps the plain LRU. Counters in the periodic `state checkpoints:` line (`superseded`, `supersede_skipped_*`, `releases_published`). An invalid value warns and reads as `0`. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK** | float | 0.7 | Early tier load, Mooncake Store only, not its state tier (Kimi-K3, or MiniMax-M3.1 with `draft_window_state`) (a waiting request whose async lookup answered gets its blocks and its load on any scheduler tick, not only in the admission pass). No early allocation once the KV pool would be fuller than this fraction; the request is left to the admission pass. |
+ | **ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC** | float | 0.15 | Cap on the KV blocks held by early-loaded requests, as a fraction of the pool. |
+ | **ATOM_OFFLOAD_LOAD_EVENT_WAIT** | bool | 1 | Offload load wait: the doorbell part (on by default, `0` turns it off). Installed only when the KV connector's offload tier loads early (`supports_early_load`: Mooncake Store); with any other connector (dense or DSV4 offload, P/D only) there is no hook and nothing changes. An engine step hook (`atom/kv_transfer/offload/load_wait.py`) of the single-engine and DP engine loops (`EngineCore`, `DPEngineCoreProc`; not `PPEngineCoreProc` nor the RapidServe cores). Before each `schedule()` it runs the early tier load (not while a decode is running: that decode's page reservation is installed inside `schedule()`) and ships the loads it started. Workers ring a doorbell on the engine's doorbell channel (`progress_doorbell`) when a load job ends, and a Store lease renewal (`ATOM_STORE_ASYNC_RENEW`) that finishes or reaches its timeout rings it in the engine; after a ring the engine fetches one completion answer requested after it before `schedule()` (a query round trip, bounded by one forward; none before the first forward), so a load that already landed prefills one forward earlier. Loads still in flight are waited for only by the hold (`ATOM_OFFLOAD_LOAD_WAIT_HOLD`, on by default). Rank-local, no collective. Counters are logged once a minute per rank (`[LOAD-WAIT]`). |
+diff --git a/tests/test_state_offload_supersede.py b/tests/test_state_offload_supersede.py
+new file mode 100644
+index 000000000..3354ac9ec
+--- /dev/null
++++ b/tests/test_state_offload_supersede.py
+@@ -0,0 +1,213 @@
++# SPDX-License-Identifier: MIT
++"""OFFLOAD_STATE_SUPERSEDE: a request's new CPU state image releases the image
++it resumed from, and nothing else (CPU only)."""
++
++import pytest
++
++from atom.model_engine.state_offload import (
++    StateOffloadIndex,
++    StateReleaseRequest,
++    state_supersede_mode,
++)
++
++
++class _Carrier:
++    """A connector that carries touches (and so releases)."""
++
++    def __init__(self, accept=True):
++        self.accept = accept
++        self.sent = []
++
++    def enqueue_state_touches(self, hashes):
++        self.sent.extend(hashes)
++        return self.accept
++
++
++def _index(monkeypatch, mode="1"):
++    monkeypatch.setenv("OFFLOAD_STATE_SUPERSEDE", mode)
++    return StateOffloadIndex(max_cpu_entries=1000)
++
++
++def _turn(idx, req, resumed, filed):
++    """One turn: `req` resumes from `resumed` (an HBM restore), files `filed`
++    and the store of `filed` lands."""
++    if resumed is not None:
++        idx.note_resumed(req, resumed)
++    idx.note_filed(req, filed)
++    idx.note_stored(filed)
++    idx.forget_request(req)
++
++
++@pytest.mark.parametrize(
++    "raw, mode", [(None, 0), ("", 0), ("0", 0), ("1", 1), ("2", 2), ("-3", 0)]
++)
++def test_mode_reads_the_env(monkeypatch, raw, mode):
++    if raw is None:
++        monkeypatch.delenv("OFFLOAD_STATE_SUPERSEDE", raising=False)
++    else:
++        monkeypatch.setenv("OFFLOAD_STATE_SUPERSEDE", raw)
++    assert state_supersede_mode() == mode
++
++
++def test_invalid_value_reads_as_off(monkeypatch):
++    monkeypatch.setenv("OFFLOAD_STATE_SUPERSEDE", "yes")
++    assert state_supersede_mode() == 0
++
++
++def test_off_keeps_every_image(monkeypatch):
++    idx = _index(monkeypatch, "0")
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    assert {10, 20} <= idx.hashes
++    assert idx.superseded == 0
++    carrier = _Carrier()
++    idx.publish_touches(carrier)
++    assert carrier.sent == []
++
++
++def test_next_turn_releases_the_previous_turn(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    assert 10 not in idx.hashes and 20 in idx.hashes
++    assert idx.superseded == 1
++    carrier = _Carrier()
++    idx.publish_touches(carrier)
++    assert carrier.sent == [StateReleaseRequest(10)]
++    assert int(carrier.sent[0]) == 10
++    assert idx.releases_published == 1
++    # Published once.
++    carrier.sent.clear()
++    idx.publish_touches(carrier)
++    assert carrier.sent == []
++
++
++def test_a_tier_load_is_a_resume_edge(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    assert idx.request_load("a2", 10)
++    idx.complete_load("a2")
++    idx.note_filed("a2", 20)
++    idx.note_stored(20)
++    assert 10 not in idx.hashes
++    assert idx.superseded == 1
++
++
++def test_a_shared_prefix_is_never_released(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "sys", None, 10)
++    idx.note_resumed("b", 10)
++    idx.note_resumed("c", 10)
++    idx.note_filed("b", 20)
++    idx.note_stored(20)
++    assert 10 in idx.hashes
++    assert idx.supersede_skipped_shared == 1
++    assert idx.superseded == 0
++
++
++def test_a_grid_rung_is_never_released(monkeypatch):
++    idx = _index(monkeypatch)
++    idx.note_filed("a1", 10, grid=True)
++    idx.note_stored(10)
++    _turn(idx, "a2", 10, 20)
++    assert 10 in idx.hashes
++    assert idx.supersede_skipped_grid == 1
++
++
++def test_an_image_being_loaded_is_kept(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    idx.note_resumed("a2", 10)
++    idx.note_filed("a2", 20)
++    # Another request has a load of 10 in flight when 20 lands.
++    idx.pending_loads["other"] = 10
++    idx.note_stored(20)
++    assert 10 in idx.hashes
++    assert idx.supersede_skipped_busy == 1
++
++
++def test_a_restore_before_publish_withdraws_the_release(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    assert idx.superseded == 1
++    # The same image is stored again before the release went out.
++    idx.note_stored(10)
++    assert idx.supersede_withdrawn == 1
++    carrier = _Carrier()
++    idx.publish_touches(carrier)
++    assert carrier.sent == []
++    assert 10 in idx.hashes
++
++
++def test_mode_1_does_not_chain_a_requests_own_images(monkeypatch):
++    idx = _index(monkeypatch, "1")
++    idx.note_filed("a", 10)
++    idx.note_stored(10)
++    idx.note_filed("a", 11)
++    idx.note_stored(11)
++    assert {10, 11} <= idx.hashes
++    assert idx.superseded == 0
++
++
++def test_mode_2_releases_a_requests_earlier_own_image(monkeypatch):
++    idx = _index(monkeypatch, "2")
++    idx.note_filed("a", 10)
++    idx.note_stored(10)
++    idx.note_filed("a", 11)
++    idx.note_stored(11)
++    assert 10 not in idx.hashes and 11 in idx.hashes
++    assert idx.superseded == 1
++
++
++def test_mode_2_settles_out_of_order_stores(monkeypatch):
++    idx = _index(monkeypatch, "2")
++    idx.note_filed("a", 10)
++    idx.note_filed("a", 11)
++    # The newer image reports first; the older one is settled when it lands.
++    idx.note_stored(11)
++    assert idx.superseded == 0
++    idx.note_stored(10)
++    assert 10 not in idx.hashes and 11 in idx.hashes
++    assert idx.superseded == 1
++
++
++def test_readmission_onto_its_own_image_keeps_the_previous_turn_edge(monkeypatch):
++    idx = _index(monkeypatch, "1")
++    _turn(idx, "a1", None, 10)
++    idx.note_resumed("a2", 10)
++    idx.note_filed("a2", 20)
++    idx.note_stored(20)
++    assert 10 not in idx.hashes
++    # a2 is preempted and re-admitted onto its own image 20: 20 must survive
++    # a2's next filing.
++    idx.note_resumed("a2", 20)
++    idx.note_filed("a2", 21)
++    idx.note_stored(21)
++    assert 20 in idx.hashes
++
++
++def test_no_carrier_drops_from_the_index_only(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    idx.publish_touches(object())
++    assert 10 not in idx.hashes
++    assert idx.releases_published == 0
++
++
++def test_stats_report_the_counters(monkeypatch):
++    idx = _index(monkeypatch)
++    _turn(idx, "a1", None, 10)
++    _turn(idx, "a2", 10, 20)
++    stats = idx.stats()
++    for key in (
++        "superseded",
++        "supersede_skipped_shared",
++        "supersede_skipped_grid",
++        "supersede_skipped_busy",
++        "supersede_withdrawn",
++        "releases_published",
++    ):
++        assert key in stats
++    assert stats["superseded"] == 1
+-- 
+2.43.0
+

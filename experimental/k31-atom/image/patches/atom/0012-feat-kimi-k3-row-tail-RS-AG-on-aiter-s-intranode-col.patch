@@ -2,7 +2,7 @@ From 1e4b42b5bf2942a040648c01dc5c36a3094154a7 Mon Sep 17 00:00:00 2001
 From: Rita Brugarolas Brufau
  <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
 Date: Thu, 10 Dec 2026 05:37:34 +0000
-Subject: [PATCH 12/42] feat(kimi-k3): row-tail RS/AG on aiter's intranode
+Subject: [PATCH 12/57] feat(kimi-k3): row-tail RS/AG on aiter's intranode
  collectives (ATOM_K3_ROW_TAIL_COMM, default nccl)
 
 The TP8 row-sharded prefill tail (#3587, steps of >= 4096 tokens) issues five

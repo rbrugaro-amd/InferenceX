@@ -1,0 +1,88 @@
+From 66cd95667a1c8f408d912edcfc5848d50faeef20 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:55:18 +0000
+Subject: [PATCH 49/57] fix(offload): format the [TIER-LOOKUP] line before
+ logging it
+
+A handler or test double that takes the record's message alone (the admission
+host-overhead test swaps the `atom` logger's info for list.append) got thirteen
+arguments. The line is opt-in, so formatting it eagerly costs nothing when it is
+off. The lookup-log tests also clear ATOM_STATE_TIER_DEMAND, so an exported flag
+does not leak a tier demand into their expected line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/block_manager.py | 42 +++++++++++++-----------------
+ tests/test_tier_lookup_log.py      |  1 +
+ 2 files changed, 19 insertions(+), 24 deletions(-)
+
+diff --git a/atom/model_engine/block_manager.py b/atom/model_engine/block_manager.py
+index b3829123e..a733d540b 100644
+--- a/atom/model_engine/block_manager.py
++++ b/atom/model_engine/block_manager.py
+@@ -1983,31 +1983,25 @@ class BlockManager:
+         """
+         hbs = self.hash_block_size
+         joint = decision.skip_reason is None
++        if not joint:
++            state = "-"
++        elif decision.rebuilds_state:
++            state = "rebuilt"
++        else:
++            state = "hbm" if decision.state_from_hbm else "tier"
++        demand = seq.checkpoint_demand_pos
++        tier_demand = demand if getattr(seq, "checkpoint_demand_shared", False) else 0
++        # Formatted here, one argument: the line is opt-in, and a handler that
++        # takes the record's message alone sees the whole line.
+         logger.info(
+-            "[TIER-LOOKUP] seq=%s prompt=%d hbm=%d compressed=%d lmc=%d "
+-            "outcome=%s boundary=%d state=%s reach=%d anchor=%d demand=%d "
+-            "tier_demand=%d",
+-            seq.id,
+-            seq.num_prompt_tokens,
+-            max(0, probe.num_cached_blocks) * hbs,
+-            int(getattr(seq, "num_compressed_hit_blocks", 0) or 0) * hbs,
+-            int(seq.offload_joint.kv_prefix_tokens or 0),
+-            "joint" if joint else decision.skip_reason,
+-            decision.boundary_tokens if joint else 0,
+-            (
+-                "-"
+-                if not joint
+-                else (
+-                    "rebuilt"
+-                    if decision.rebuilds_state
+-                    else "hbm" if decision.state_from_hbm else "tier"
+-                )
+-            ),
+-            decision.tier_reach_tokens,
+-            seq.checkpoint_end_pos,
+-            seq.checkpoint_demand_pos,
+-            int(getattr(seq, "checkpoint_demand_shared", False))
+-            * seq.checkpoint_demand_pos,
++            f"[TIER-LOOKUP] seq={seq.id} prompt={seq.num_prompt_tokens} "
++            f"hbm={max(0, probe.num_cached_blocks) * hbs} "
++            f"compressed={int(getattr(seq, 'num_compressed_hit_blocks', 0) or 0) * hbs} "
++            f"lmc={int(seq.offload_joint.kv_prefix_tokens or 0)} "
++            f"outcome={'joint' if joint else decision.skip_reason} "
++            f"boundary={decision.boundary_tokens if joint else 0} state={state} "
++            f"reach={decision.tier_reach_tokens} anchor={seq.checkpoint_end_pos} "
++            f"demand={demand} tier_demand={tier_demand}"
+         )
+ 
+     def _resume_hash_off_hbm(
+diff --git a/tests/test_tier_lookup_log.py b/tests/test_tier_lookup_log.py
+index 577b4aea9..447dab8c0 100644
+--- a/tests/test_tier_lookup_log.py
++++ b/tests/test_tier_lookup_log.py
+@@ -23,6 +23,7 @@ class TestTierLookupLog:
+     @pytest.fixture(autouse=True)
+     def _env(self, monkeypatch):
+         for name in (
++            "ATOM_STATE_TIER_DEMAND",
+             "ATOM_TIER_LOOKUP_LOG",
+             "OFFLOAD_STATE_SUPERSEDE",
+             "ATOM_STATE_CHECKPOINT_END_MARGIN",
+-- 
+2.43.0
+

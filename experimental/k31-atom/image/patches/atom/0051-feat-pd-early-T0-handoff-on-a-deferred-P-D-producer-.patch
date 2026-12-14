@@ -1,0 +1,652 @@
+From 7ff0fdbb12905fa34bd623e4612d3f0924ac9562 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:45:53 +0000
+Subject: [PATCH 51/57] feat(pd): early T0 handoff on a deferred P/D producer
+ (ATOM_PD_EARLY_T0_HANDOFF)
+
+With deferred output (ATOM_PD_PRODUCER_DEFER_OUTPUT=1 on Kimi-K3, or any
+paged producer) the ids sampled by forward k reach the engine with forward
+k+1's reply, so a handoff request whose last prompt chunk ran in forward k
+answers the router only then. On the Kimi-K3.1 TP8/DCP8 prefill the host
+blocks in forward k+1's input preparation until forward k ends on the GPU,
+then spends 0.28 s launching forward k+1 before the reply returns: the
+answer leaves 0.40 s mean (p50 0.32 s) after the GPU finished the final chunk
+(R13h, 5,493 final-chunk steps).
+
+With ATOM_PD_EARLY_T0_HANDOFF=1 (default 0):
+
+- TP rank 0 (`ModelRunner.bind_early_t0`, from `AsyncIOProc` with the
+  primary output address) gets an `EarlyT0Notifier`. In
+  `tokenIDProcessor.prepare_sampled_ids`, a step with final-chunk prefill
+  rows queues its D2H copy with a blocking-sync event and submits the
+  (req ids, rows, pinned tensor, event) to the notifier's thread, which waits
+  on the event without the GIL and sends an `EarlyT0Output` on its own PUSH
+  socket to the forward-reply channel. The deferred id queue is untouched on
+  every rank: forward k+1 still returns forward k's ids.
+- `AsyncIOProcManager.call_func` hands each `EarlyT0Output` it meets while
+  waiting for a reply to `on_early_output` (dropped when unset); a handler
+  error is raised only after the reply is taken, so the next call cannot read
+  this one's reply. `reply_arrived` does not count them.
+- `EngineCore` (`_init_early_t0`, only on a deferred P/D producer) keeps the
+  ids (`EarlyT0Handoff`) and finishes the eligible held requests at once
+  (`Scheduler.postprocess(early_t0=True)`), so their answers are queued while
+  forward k+1 runs. An id that arrives before its request is held (forward k's
+  own reply came later) is finished right after that reply's postprocess; one
+  whose request already finished is dropped after the step.
+- Ordering is unchanged: the finished request's source registration and
+  state copy still reach the workers with the next scheduling pass's
+  connector metadata (`process_kvconnector_output`, behind the final chunk's
+  event), and the Mooncake send still waits for that registration
+  (`_wait_for_prefill_data`). `release_requests` is ordered after the forward
+  in flight, as before.
+- Off with a warning where it cannot act: not a deferred P/D producer, PP, a
+  drafter that proposes on P (its drafts go with the handoff), or a
+  step-override model (`_settle_outputs`).
+- `[PD-EARLY-T0]` once a minute: requests finished early, T0-on-host to
+  answer-queued ms (mean/p50/p99/max), ids dropped, messages. `[STEP-PROF]`
+  `fin=` now adds early finishes to the step they happened in.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/async_proc.py    |  36 +++-
+ atom/model_engine/early_handoff.py | 285 +++++++++++++++++++++++++++++
+ atom/model_engine/engine_core.py   |  54 +++++-
+ atom/model_engine/model_runner.py  |  44 +++++
+ atom/utils/envs.py                 |   6 +
+ docs/environment_variables.md      |   1 +
+ 6 files changed, 419 insertions(+), 7 deletions(-)
+ create mode 100644 atom/model_engine/early_handoff.py
+
+diff --git a/atom/model_engine/async_proc.py b/atom/model_engine/async_proc.py
+index 822d8dc13..c102a33c7 100644
+--- a/atom/model_engine/async_proc.py
++++ b/atom/model_engine/async_proc.py
+@@ -46,6 +46,7 @@ from atom.model_engine.collective_rpc import (
+     checked_timeout,
+     is_plain_rpc_value,
+ )
++from atom.model_engine.early_handoff import EarlyT0Output
+ from atom.process_env import (
+     gpu_worker_env,
+     scoped_env,
+@@ -220,6 +221,13 @@ class AsyncIOProc:
+         runner_class = resolve_obj_by_qualname(runner_qualname)
+         self.runners: list[object] = []
+         self.runners = [runner_class(rank, *args, **kwargs)]
++        if output_addr is not None and envs.ATOM_PD_EARLY_T0_HANDOFF:
++            # Rank 0 sends its early final-chunk ids beside the forward
++            # replies, to the same channel (`ModelRunner.bind_early_t0`).
++            for runner in self.runners:
++                bind = getattr(runner, "bind_early_t0", None)
++                if callable(bind):
++                    bind(output_addr)
+         if side_kv_addr is not None:
+             self._kv_meta_lock = threading.Lock()
+             threading.Thread(
+@@ -461,6 +469,10 @@ class AsyncIOProcManager:
+     # each time `wake` is called meanwhile.
+     while_forward = None
+     _wake_queued = False
++    # Called on the calling thread by a `call_func` that waits for any reply,
++    # with each `EarlyT0Output` TP rank 0 sent meanwhile
++    # (`ATOM_PD_EARLY_T0_HANDOFF`); None drops them.
++    on_early_output = None
+ 
+     # The public collective_rpc runs only these.
+     _PUBLIC_RPC_METHODS: ClassVar[frozenset[str]] = COLLECTIVE_RPC_METHODS
+@@ -1012,13 +1024,24 @@ class AsyncIOProcManager:
+         self.rpc_broadcast_mq.enqueue(msg)
+         if wait_out:
+             ret = self.outputs_queue.get()
+-            while ret is _WAKE:
+-                self._wake_queued = False
+-                if func_name in _FORWARD_RPCS and self.while_forward is not None:
+-                    self.while_forward()
++            early_error = None
++            while ret is _WAKE or isinstance(ret, EarlyT0Output):
++                if ret is _WAKE:
++                    self._wake_queued = False
++                    if func_name in _FORWARD_RPCS and self.while_forward is not None:
++                        self.while_forward()
++                elif self.on_early_output is not None and early_error is None:
++                    try:
++                        self.on_early_output(ret)
++                    except BaseException as exc:  # noqa: BLE001 - raised below
++                        # Raised once the reply is taken, so the next call
++                        # does not read this one's reply as its own.
++                        early_error = exc
+                 ret = self.outputs_queue.get()
+             if isinstance(ret, SystemExit):
+                 raise ret
++            if early_error is not None:
++                raise early_error
+             return ret
+ 
+     def wake(self) -> None:
+@@ -1033,7 +1056,10 @@ class AsyncIOProcManager:
+         """Whether the reply a `call_func` waits for is already queued (a
+         queued wake is none)."""
+         with self.outputs_queue.mutex:
+-            return any(out is not _WAKE for out in self.outputs_queue.queue)
++            return any(
++                out is not _WAKE and not isinstance(out, EarlyT0Output)
++                for out in self.outputs_queue.queue
++            )
+ 
+     def send_side_kv(self, meta) -> None:
+         """Hand KV connector metadata to every worker's side channel, which a
+diff --git a/atom/model_engine/early_handoff.py b/atom/model_engine/early_handoff.py
+new file mode 100644
+index 000000000..88da6b3bf
+--- /dev/null
++++ b/atom/model_engine/early_handoff.py
+@@ -0,0 +1,285 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""Early T0 handoff on a deferred P/D producer (`ATOM_PD_EARLY_T0_HANDOFF`).
++
++Under deferred output (`defers_output`) the sampled ids of forward k reach the
++engine with the reply of forward k+1. A P/D producer's handoff request whose
++last prompt chunk ran in forward k is held for its T0
++(`Scheduler._inflight_token_block`) and finishes, so its answer leaves for the
++router, only when that reply arrives. On a prefill whose host waits for the
++GPU while preparing forward k+1 (the usual case), that is forward k+1's whole
++launch after forward k ended on the GPU: 0.2-0.6 s on Kimi-K3.1 TP8 prefill
++steps of 8-16K tokens.
++
++With the flag, TP rank 0 sends forward k's final-chunk ids as soon as their
++device-to-host copy has landed (`EarlyT0Notifier`, a thread that waits on the
++copy's own event), on the same channel as the forward replies. The engine
++takes the message while it waits for forward k+1 (`AsyncIOProcManager.
++call_func`) and finishes the held handoff requests among them right away
++(`EarlyT0Handoff`, `Scheduler.postprocess(early_t0=True)`), so their answers
++are queued while forward k+1 still runs. Nothing else changes:
++
++- the runner's deferred id queue is untouched on every rank; forward k+1's
++  reply still carries forward k's ids, and the scheduler skips the requests
++  that already finished;
++- the request's KV and state handoff is unchanged: its source registration
++  and state copy reach the workers with the next scheduling pass's connector
++  metadata (`process_kvconnector_output`), behind the final chunk's forward
++  (`ModelRunner._final_chunk_ready`), and the Mooncake send still waits for
++  that registration (`_wait_for_prefill_data`);
++- only a request that the landing ends is taken: held for its T0, a P/D
++  handoff, no logprobs; every other id keeps the normal path. A message that
++  arrives before its request is held (the step's own reply came later) waits
++  until that reply's postprocess holds it; one that arrives after the normal
++  path finished it is dropped.
++"""
++
++from __future__ import annotations
++
++import logging
++import queue
++import threading
++import time
++from dataclasses import dataclass, field
++
++import numpy as np
++
++logger = logging.getLogger("atom")
++
++# How often the engine logs its `[PD-EARLY-T0]` counters (when it took any).
++EARLY_T0_LOG_INTERVAL_S = 60.0
++# A pending id is dropped once this many engine steps passed without its
++# request becoming eligible: its output has landed through the normal path.
++_PENDING_MAX_STEPS = 4
++
++
++@dataclass
++class EarlyT0Output:
++    """One forward's final-chunk sampled ids, sent by TP rank 0 once they are
++    on the host, ahead of the forward reply that carries them."""
++
++    req_ids: list[int]
++    token_ids: list[tuple[int, ...]]
++    # `time.time()` when the ids were on the host (the forward's sampling done).
++    t_ready: float = 0.0
++
++
++def final_chunk_rows(batch) -> list[int]:
++    """The rows of `batch` whose prompt prefill ends in it (prefill rows only:
++    a mixed batch pads `is_final_chunk` for its decode rows)."""
++    final = getattr(batch, "is_final_chunk", None)
++    n_prefill = int(getattr(batch, "total_seqs_num_prefill", 0) or 0)
++    if final is None or n_prefill <= 0:
++        return []
++    return [i for i in range(min(n_prefill, len(final))) if final[i]]
++
++
++def rows_to_tokens(values, rows: list[int]) -> list[tuple[int, ...]]:
++    """`values` (the host ids of a forward, one row per request, flat or
++    `[n, k]` with -1 padding) at `rows`, as `prepare_sampled_ids` reads them."""
++    out = []
++    for i in rows:
++        row = values[i]
++        if isinstance(row, list):
++            cut = row.index(-1) if -1 in row else len(row)
++            out.append(tuple(int(t) for t in row[:cut]))
++        else:
++            out.append((int(row),))
++    return out
++
++
++class EarlyT0Notifier:
++    """TP rank 0 of a deferred P/D producer: sends each forward's final-chunk
++    ids to the engine as soon as their device-to-host copy completed.
++
++    `submit` is called on the runner's thread right after the copy is queued
++    (`tokenIDProcessor.prepare_sampled_ids`); a daemon thread waits on the
++    copy's event (a blocking-sync event, so the wait sleeps without the GIL),
++    reads the rows and sends one `EarlyT0Output` on its own PUSH socket to the
++    forward replies' channel. The runner's own queue entry is not touched.
++    """
++
++    def __init__(self, addr: str, sender_factory=None) -> None:
++        self._addr = addr
++        self._sender_factory = sender_factory
++        self._queue: queue.SimpleQueue = queue.SimpleQueue()
++        self._thread: threading.Thread | None = None
++        self.sent = 0
++        self.failed = 0
++
++    def submit(self, req_ids, rows, cpu_tensor, copy_done) -> None:
++        if not rows:
++            return
++        if self._thread is None:
++            self._thread = threading.Thread(
++                target=self._run, name="EarlyT0Notifier", daemon=True
++            )
++            self._thread.start()
++        # Holding `cpu_tensor` keeps its pinned host memory from being reused
++        # until the rows are read.
++        self._queue.put((list(req_ids), list(rows), cpu_tensor, copy_done))
++
++    def _make_sender(self):
++        if self._sender_factory is not None:
++            return self._sender_factory(self._addr)
++        from atom.utils.zmq_push import PushSender
++
++        return PushSender(self._addr)
++
++    def _run(self) -> None:
++        # Created on this thread: a ZMQ socket is used by one thread only.
++        sender = self._make_sender()
++        while True:
++            item = self._queue.get()
++            if item is None:
++                return
++            self.handle(item, sender)
++
++    def handle(self, item, sender) -> None:
++        req_ids, rows, cpu_tensor, copy_done = item
++        try:
++            copy_done.synchronize()
++            t_ready = time.time()
++            values = cpu_tensor.tolist()
++            msg = EarlyT0Output(
++                req_ids=req_ids,
++                token_ids=rows_to_tokens(values, rows),
++                t_ready=t_ready,
++            )
++            sender.send(msg)
++            self.sent += 1
++        except Exception:  # the normal path still delivers
++            self.failed += 1
++            if self.failed == 1 or self.failed % 1000 == 0:
++                logger.exception(
++                    "[PD-EARLY-T0] sending early ids failed (%d so far); the "
++                    "requests hand off with the next forward's reply",
++                    self.failed,
++                )
++
++    def close(self) -> None:
++        if self._thread is not None:
++            self._queue.put(None)
++
++
++@dataclass
++class _Pending:
++    token_ids: tuple[int, ...]
++    t_ready: float
++    step: int
++
++
++@dataclass
++class EarlyT0Stats:
++    """Counters of one `[PD-EARLY-T0]` window."""
++
++    # Requests finished from an early message, and their ready->queued times.
++    early: int = 0
++    lat_ms: list[float] = field(default_factory=list)
++    # Ids dropped: their request finished through the normal path first, or
++    # never became eligible (not a held handoff, logprobs, aborted).
++    dropped: int = 0
++    messages: int = 0
++
++
++class EarlyT0Handoff:
++    """Engine side: the ids early messages carried, until their request is
++    eligible (`Scheduler.early_t0_output`) or known to be done without them."""
++
++    def __init__(self, label: str = "Engine Core") -> None:
++        self.label = label
++        self.pending: dict[int, _Pending] = {}
++        self.step = 0
++        self.stats = EarlyT0Stats()
++        self.total_early = 0
++        self._log_at = time.monotonic() + EARLY_T0_LOG_INTERVAL_S
++
++    def add(self, msg: EarlyT0Output) -> None:
++        self.stats.messages += 1
++        for req_id, tokens in zip(msg.req_ids, msg.token_ids):
++            self.pending[req_id] = _Pending(tuple(tokens), msg.t_ready, self.step)
++
++    def take(self, scheduler):
++        """The `ScheduledBatchOutput` of every pending id whose request its
++        landing ends now, removed from pending; None when there is none."""
++        if not self.pending:
++            return None
++        ids = scheduler.early_t0_ids(self.pending)
++        if not ids:
++            return None
++        from atom.model_engine.scheduler import ScheduledBatchOutput
++
++        taken = [(rid, self.pending.pop(rid)) for rid in ids]
++        n = len(taken)
++        out = ScheduledBatchOutput(
++            req_ids=[rid for rid, _ in taken],
++            token_ids=[p.token_ids for _, p in taken],
++            num_rejected=np.zeros(n, dtype=np.int32),
++            num_bonus=np.zeros(n, dtype=np.int32),
++            draft_token_ids=None,
++            is_deferred_out=True,
++        )
++        out.early_t0_ready = {rid: p.t_ready for rid, p in taken}
++        return out
++
++    def note_finished(self, out, finished, now: float | None = None) -> None:
++        """`finished` (the requests `out` ended) were just queued for output."""
++        ready = getattr(out, "early_t0_ready", None) or {}
++        if now is None:
++            now = time.time()
++        for seq in finished:
++            t = ready.get(seq.id)
++            if t is None:
++                continue
++            self.stats.early += 1
++            self.total_early += 1
++            lat = max(0.0, (now - t) * 1000.0)
++            self.stats.lat_ms.append(lat)
++            logger.debug(
++                "[PD-EARLY-T0] req %s handed off %.1f ms after its T0 was on the host",
++                seq.id,
++                lat,
++            )
++
++    def end_step(self, scheduler, now: float | None = None) -> None:
++        """Once per engine step, after its postprocess: drop pending ids whose
++        request is no longer waiting for them; log the window's counters."""
++        self.step += 1
++        if self.pending:
++            stale = [
++                rid
++                for rid, p in self.pending.items()
++                if self.step - p.step > _PENDING_MAX_STEPS
++                or not scheduler.awaits_early_t0(rid)
++            ]
++            for rid in stale:
++                del self.pending[rid]
++            self.stats.dropped += len(stale)
++        self.maybe_log(now)
++
++    def maybe_log(self, now: float | None = None) -> str | None:
++        if now is None:
++            now = time.monotonic()
++        if now < self._log_at:
++            return None
++        self._log_at = now + EARLY_T0_LOG_INTERVAL_S
++        s = self.stats
++        self.stats = EarlyT0Stats()
++        if not (s.early or s.dropped or s.messages):
++            return None
++        lat = sorted(s.lat_ms)
++        if lat:
++            mean = sum(lat) / len(lat)
++            p50 = lat[len(lat) // 2]
++            p99 = lat[min(len(lat) - 1, int(0.99 * len(lat)))]
++            mx = lat[-1]
++        else:
++            mean = p50 = p99 = mx = 0.0
++        line = (
++            f"[PD-EARLY-T0] last {EARLY_T0_LOG_INTERVAL_S:.0f}s: early={s.early} "
++            f"(total {self.total_early}) t0_ready->queued_ms mean={mean:.1f} "
++            f"p50={p50:.1f} p99={p99:.1f} max={mx:.1f} dropped={s.dropped} "
++            f"msgs={s.messages}"
++        )
++        logger.info("%s: %s", self.label, line)
++        return line
+diff --git a/atom/model_engine/engine_core.py b/atom/model_engine/engine_core.py
+index 07c99bab2..237751161 100644
+--- a/atom/model_engine/engine_core.py
++++ b/atom/model_engine/engine_core.py
+@@ -28,6 +28,7 @@ from atom.model_engine.dynamic_chunking import (
+     DYNAMIC_CHUNKING_POLL_STEPS,
+     ChunkSizePredictor,
+ )
++from atom.model_engine.early_handoff import EarlyT0Handoff
+ from atom.model_engine.engine_core_protocol import EngineCoreRequestType
+ from atom.model_engine.engine_utility import (
+     EngineUtilityHandler,
+@@ -157,6 +158,9 @@ class EngineCore:
+     # Whether the engine reports its prefill backlog to the CoreManager
+     # (`share_cache` routing); the data-parallel engine turns it on.
+     _report_backlog = False
++    # `ATOM_PD_EARLY_T0_HANDOFF`: the early final-chunk ids of a deferred P/D
++    # producer, until their held requests finish (`EarlyT0Handoff`). None off.
++    _early_t0: EarlyT0Handoff | None = None
+     # Objects called around every step: `before_schedule()` ahead of
+     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
+     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
+@@ -345,6 +349,8 @@ class EngineCore:
+         self._next_idle_kv_drain = 0.0
+         # `ATOM_STEP_PROFILE`: per-step host phase times (None when off).
+         self._step_prof = EngineStepProfile() if envs.ATOM_STEP_PROFILE else None
++        if envs.ATOM_PD_EARLY_T0_HANDOFF:
++            self._init_early_t0()
+         if self.kv_transfer_enabled and self.runs_step_hooks:
+             self.step_hooks = kv_transfer_step_hooks(self, config)
+             # Physical: one output per launched worker, else this waits forever.
+@@ -367,6 +373,40 @@ class EngineCore:
+         self._send_ready_signal()
+         logger.info(f"{self.label}: EngineCore fully initialized and ready")
+ 
++    def _init_early_t0(self) -> None:
++        """`ATOM_PD_EARLY_T0_HANDOFF`: finish a held handoff request as soon as
++        TP rank 0 has its T0 on the host, while the next forward runs, instead
++        of with that forward's reply (`atom.model_engine.early_handoff`). Only
++        on a deferred P/D producer (`is_deferred_pd_producer`), whose scheduler
++        watches the holds."""
++        if getattr(self.scheduler, "_producer_watch", None) is None:
++            logger.warning(
++                "%s: ATOM_PD_EARLY_T0_HANDOFF is set but stays off: this engine "
++                "is not a P/D producer under deferred output "
++                "(ATOM_PD_PRODUCER_DEFER_OUTPUT=1 for recurrent-state models, PP=1)",
++                self.label,
++            )
++            return
++        self._early_t0 = EarlyT0Handoff(self.label)
++        self.runner_mgr.on_early_output = self._on_early_t0
++        logger.info(
++            "%s: ATOM_PD_EARLY_T0_HANDOFF on: held handoff requests finish as "
++            "soon as their T0 is on the host",
++            self.label,
++        )
++
++    def _on_early_t0(self, msg) -> None:
++        """A forward's early final-chunk ids, taken while this engine waits for
++        a runner reply (`AsyncIOProcManager.call_func`)."""
++        self._early_t0.add(msg)
++        self._finish_early_t0()
++
++    def _finish_early_t0(self) -> None:
++        """Finish every held handoff request whose T0 arrived early."""
++        out = self._early_t0.take(self.scheduler)
++        if out is not None:
++            self._postprocess((), out, None, early_t0=True)
++
+     def _init_prefill_delayer(self, config: Config, cpu_group=None):
+         if (
+             not envs.ATOM_ENABLE_PREFILL_DELAYER
+@@ -887,7 +927,7 @@ class EngineCore:
+         if self.input_queue.empty() and self.utility_queue.empty():
+             self._wake_event.wait(IDLE_WAIT_S)
+ 
+-    def _postprocess(self, seqs, fwd_out, batch):
++    def _postprocess(self, seqs, fwd_out, batch, early_t0: bool = False):
+         if self._report_backlog:
+             # Ahead of this step's outputs, which complete or release placements.
+             flush_dp_reuse(self.scheduler, self.output_queue)
+@@ -897,6 +937,7 @@ class EngineCore:
+             fwd_out,
+             stream_output_queue=self.stream_output_queue,
+             batch=batch,
++            **({"early_t0": True} if early_t0 else {}),
+         )
+ 
+         # Send stream outputs to main process via output_queue
+@@ -911,9 +952,18 @@ class EngineCore:
+         if finished_seqs:
+             prof = getattr(self, "_step_prof", None)
+             if prof is not None:
+-                prof.finished = len(finished_seqs)
++                # Added to: an early T0 finish (below) lands mid-step.
++                prof.finished += len(finished_seqs)
+             self._release_request_resources(finished_seqs)
+             self.output_queue.put_nowait(finished_seqs)
++        early = self._early_t0
++        if early is not None:
++            if early_t0:
++                early.note_finished(fwd_out, finished_seqs)
++            else:
++                # Ids that arrived before this reply held their request.
++                self._finish_early_t0()
++                early.end_step(self.scheduler)
+         # A chance for the sender before a switch interval (`yield_gil`).
+         yield_gil()
+ 
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index 820e61f5c..6156b10ff 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -67,6 +67,7 @@ from atom.model_engine.compute_stream import (
+     pool_fallback_stream,
+ )
+ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
++from atom.model_engine.early_handoff import EarlyT0Notifier, final_chunk_rows
+ from atom.model_engine.kv_block import STATE_SLOT_CLASS
+ from atom.model_engine.kv_cache_binding import kv_cache_bindings
+ from atom.model_engine.mixed_budget import max_schedulable_decode_bs
+@@ -320,6 +321,10 @@ class TokenLocations(NamedTuple):
+ 
+ 
+ class tokenIDProcessor:
++    # TP rank 0 under ATOM_PD_EARLY_T0_HANDOFF: sends each forward's
++    # final-chunk ids once on the host (`ModelRunner.bind_early_t0`).
++    early_t0: EarlyT0Notifier | None = None
++
+     def __init__(
+         self,
+         runner: "ModelRunner",
+@@ -581,12 +586,24 @@ class tokenIDProcessor:
+ 
+         token_ids = self.recv_async_output(self.token_ids_cpu)
+         logprobs = self.recv_logprobs()
++        early_rows = final_chunk_rows(batch) if self.early_t0 is not None else ()
+         self.send_to_cpu_async(
+             sampled_token_ids,
+             self.token_ids_cpu,
+             sync_event,
++            # Waited on by the notifier's thread too: a blocking-sync event
++            # lets that wait sleep instead of spinning a core.
++            copy_done=torch.cuda.Event(blocking=True) if early_rows else None,
+             gpu_logprobs=sampled_logprobs,
+         )
++        if early_rows:
++            cpu_tensor, copy_done, _ = self.token_ids_cpu[-1]
++            self.early_t0.submit(
++                [batch.req_ids[i] for i in early_rows],
++                early_rows,
++                cpu_tensor,
++                copy_done,
++            )
+         token_id_dict = {}
+         logprobs_map = None
+         self.prev_req_ids = None
+@@ -4750,6 +4767,33 @@ class ModelRunner:
+             is_deferred_out=self.tokenID_processor.is_deferred_out,
+         )
+ 
++    def bind_early_t0(self, output_addr: str) -> bool:
++        """`ATOM_PD_EARLY_T0_HANDOFF`, TP rank 0 (the one replying on
++        `output_addr`): send each forward's final-chunk ids to the engine as
++        soon as they are on the host (`EarlyT0Notifier`). Only on a deferred
++        P/D producer whose drafter, if any, never proposes (its handoff
++        carries no drafts) and whose model checks no served step before ids
++        leave (`_settle_outputs`). Whether it is on."""
++        proc = self.tokenID_processor
++        drafter = getattr(self, "drafter", None)
++        reason = None
++        if not (proc.is_pd_producer and proc.is_deferred_out):
++            reason = "not a P/D producer under deferred output"
++        elif proc.is_pipeline_parallel:
++            reason = "pipeline parallel"
++        elif drafter is not None and not drafter.context_kv_only:
++            reason = "the drafter proposes on the producer"
++        elif self._settle_outputs is not None:
++            reason = "the model settles its outputs before they leave"
++        if reason is not None:
++            logger.warning(
++                "ATOM_PD_EARLY_T0_HANDOFF is set but stays off on the runner: %s",
++                reason,
++            )
++            return False
++        proc.early_t0 = EarlyT0Notifier(output_addr)
++        return True
++
+     def _step_profile(self) -> RunnerStepProfile | None:
+         """TP rank 0's `ATOM_STEP_PROFILE` forward timer, None when off."""
+         prof = getattr(self, "_step_prof", False)
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 85563b053..8ad47cfc3 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -296,6 +296,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
+         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
+     ),
++    # Deferred P/D producer (the above, or a paged producer), PP=1: 1 = TP rank
++    # 0 sends each forward's final-chunk ids to the engine once they are on
++    # the host, and the engine finishes the held handoff requests among them
++    # while the next forward runs, instead of with that forward's reply
++    # (`atom.model_engine.early_handoff`). Default 0.
++    "ATOM_PD_EARLY_T0_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_T0_HANDOFF", "0"),
+     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
+     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
+     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index d30bae42f..fbd035120 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -871,6 +871,7 @@ rank configuration, deployment requirements, and registration lifetime.
+ | **ATOM_PD_WRITE_EVENT_FENCE** | bool | 1 | Mooncake P/D, read on the decode (`kv_consumer`). A write request may name pages a request that just finished freed while its last (deferred-output) forward still writes them, and a staging row the previous request's state copy (`_scatter_slot`) may still be reading, so the consumer posts it only after the GPU work queued ahead of that memory. 1: `start_load_kv` records one event per receive on the runner's current stream, once all of its destination memory (pages and staging row) is assigned, and the write-request thread polls it (every 0.2 ms) before posting that receive's write requests. 0: the write-request thread runs `torch.cuda.synchronize` on the device before each batch, which waits for the device to go idle and, while waiting, holds up the runner thread's next launch for the rest of the running step, so under DP attention every DP rank waits for that rank (a periodic decode stall) and each write request is delayed by tens of ms. |
+ | **ATOM_PD_EARLY_HANDOFF** | bool | 1 | Mooncake P/D, read on the prefill (`kv_producer`). On by default; `0` means P never offers it, so every pair keeps the legacy relay. 1: offer early handoff in `/kv_transfer_info` (`"early_handoff": {"version": 1}`) when this P can answer early (single-node DP, the routing `CoreManager`, a Mooncake producer, and no `enable_chunked_transfer`, whose concurrent router mode takes precedence). Nothing changes until the router asks for it per request (`kv_transfer_params.early_handoff`). The ATOM router asks only when the chosen D declares in its `/kv_transfer_info` that it can receive chunked transfer (`"chunked_receive": {"accepts": true, ...}`: a Mooncake consumer, D PP=1, no DCP decode of a model with per-request state) and D's TP is a multiple of P's; any other pair (an old or non-ATOM D, a Kimi-K3 or DeepSeek-V4.1 DCP decode, D PP>1) keeps the legacy relay, so no deployment needs a per-model opt-out. Asked, P answers when the batch first commits positive prefill work, after source allocation. A Store-only allocation on a HOLD tick may register its owned source internally with P's worker, but it sends no early answer and starts neither deadline. An unallocated queued request is neither answered nor registered, so a long P queue makes D reserve no pages and starts neither P's admission deadline (`chunked_admission_timeout_s`, 300 s) nor the lookup deadline (60 s, from D's write request). Allocation before D is allowed only while `pinned pages + prompt pages + largest other registered prompt pages <= usable P pool`, with the equivalent state-slot reservation for stateful requests. Otherwise the request remains unanswered until resources drain. Registered, unallocated requests belong to the legacy router-chunked D-first protocol; keeping room for the largest one prevents early P pins from deadlocking against those D reservations. A positive-prefill answer is immediately dispatched and cannot take the preadmission rollback path. The answer is an NDJSON body: line 1 is the usual prefill answer carrying chunked-transfer metadata (this P's endpoint, a fresh `transfer_id`, the DP rank) and no first token; line 2, `{"atom_pd_prefill_done": {"ok": ..., "finish_reason": ...}}`, is written when the prefill ends. A request that ends before it was scheduled (aborted, rejected) gets an error instead of line 1. The router relays line 1 to D at once and keeps P's load guard until line 2, so its P load accounting covers the queued and running prefill, and a P failure after the early answer (line 2 `ok: false`, or the body breaking) fails the request if D has not answered yet; after D's response headers the router only releases P, and D ends the request on its own timeouts. If the router hangs up first, P aborts the prefill. Because the router asks per pair, an incompatible D needs no opt-out: it keeps the legacy relay with the default on. Measured with the earlier answer at DP dispatch (DeepSeek-V4.1-Flash, MI355X): 1P1D on one node at c256, TTFT mean 543 -> 495 ms (-8.8%) with ITL and throughput flat; an earlier revision measured about -19% TTFT on 4P8D at c256. That answer at dispatch failed under a long P queue (one P at c1024, cold-start warmup: 3,196 of 11,339 responses empty), which answering at schedule addresses. C1024 functional validation on `ba3c7f0b`: 66,075 requests admitted over 900 s all eventually completed with text, 0 empty/failed/unexpected cancellations; 32 deliberate disconnects and fresh per-owner actual-zero drain within 65.59 s. That run had 103 router "P HTTP send" errors, all retried to successful completion; the flag-0 control on the same commit had 53 from the same call site, so they are not caused by early handoff. Their cause is a keep-alive mismatch: the API server's uvicorn closes idle connections after 5 s (its default `--timeout-keep-alive`), while the router's pool keeps them 50 s (`atom/mesh/src/app_context.rs`), so a request sent on a just-closed connection fails on its first write and is retried. The flag-1 rerun on `ea33b12` with `--timeout-keep-alive 75` on P and D had 0 such errors and 0 empty responses (72,108 requests). Not an A/B or formal performance point; GPU queue residence beyond 301 s was not exercised. Relies on #4044's startup rail registration. On a build without it, a cold rail can stall a chunked source past the 60 s lookup timeout and return empty responses; set `ATOM_PD_EARLY_HANDOFF=0` there, or warm every rail first. See [validation and limits](../recipes/DeepSeek-V4.1-Flash-PD.md#early-handoff-c1024-functional-lifecycle-validation-2026-12-01). The gRPC link takes it as well: `GetServerInfo` carries the offer, the unary Generate answers the handoff as a chunk before its complete, and the Session as an entry on the request's stream. |
+ | **ATOMESH_ATOM_PD_EARLY_HANDOFF** | bool | 1 | Read by the atomesh router (`atom/mesh`, `placement/backend/atom.rs`), not by ATOM. Router kill switch for early handoff: `0` makes the router never ask for it, so every pair keeps the legacy relay (P answers after its prefill) whatever P offers and D declares; unset or any other value lets the router ask per request when P offers `early_handoff` version 1, D declares `chunked_receive` with `accepts`, and D TP is a multiple of P TP. Read once per router process. It covers the router's gRPC pairs (`--atom-grpc-session` or not) as well as its HTTP ones. |
++| **ATOM_PD_EARLY_T0_HANDOFF** | bool | 0 | Read on a P/D prefill (`kv_producer`) that defers output (`ATOM_PD_PRODUCER_DEFER_OUTPUT=1` for a recurrent-state model such as Kimi-K3, or any paged producer), PP=1; anywhere else it stays off with a warning. Under deferred output a handoff request whose last prompt chunk ran in forward k is held for its first token (T0) and finishes, so P answers the router, only with forward k+1's reply: on a prefill whose host waits for the GPU while it prepares forward k+1, that is forward k+1's whole launch after forward k ended (0.2-0.6 s on Kimi-K3.1 TP8 prefill steps). With 1, TP rank 0 sends forward k's final-chunk ids to the engine as soon as their device-to-host copy lands (a thread waiting on the copy's event), and the engine finishes the held handoff requests among them while forward k+1 runs. The runner's deferred ids, the KV/state source registration (next scheduling pass's connector metadata, state copy behind the final chunk's forward) and the Mooncake send are unchanged; only a held P/D handoff request with no logprobs whose T0 is its whole budget is finished early, every other id keeps the normal path. Not with a drafter that proposes on P, PP, or a step-override model. Counters: one `[PD-EARLY-T0]` line a minute (requests finished early, T0-on-host to answer-queued ms, ids dropped). |
+ 
+ ## Mooncake PD MLA landing
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,82 @@
+From 5a2f44fcd118c7d6dfcf36a35f460f48bcfcdc8d Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 07:47:16 +0000
+Subject: [PATCH 53/57] fix(pd): keep the early T0 handoff apart from
+ mid-forward tier loads
+
+An early T0 finish frees a request's live state slot and unprotected blocks
+while a forward runs; ATOM_OFFLOAD_MIDFORWARD_LOAD's pass allocates and
+loads during that same wait. Rather than reason through that interleaving,
+ATOM_PD_EARLY_T0_HANDOFF stays off (with a warning) when the step hooks have
+claimed the forward wait. Initialised after the step hooks for that reason.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/engine_core.py  | 20 +++++++++++++++-----
+ tests/test_pd_early_t0_handoff.py |  4 ++++
+ 2 files changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/atom/model_engine/engine_core.py b/atom/model_engine/engine_core.py
+index 237751161..db1babbdd 100644
+--- a/atom/model_engine/engine_core.py
++++ b/atom/model_engine/engine_core.py
+@@ -349,12 +349,13 @@ class EngineCore:
+         self._next_idle_kv_drain = 0.0
+         # `ATOM_STEP_PROFILE`: per-step host phase times (None when off).
+         self._step_prof = EngineStepProfile() if envs.ATOM_STEP_PROFILE else None
+-        if envs.ATOM_PD_EARLY_T0_HANDOFF:
+-            self._init_early_t0()
+         if self.kv_transfer_enabled and self.runs_step_hooks:
+             self.step_hooks = kv_transfer_step_hooks(self, config)
+             # Physical: one output per launched worker, else this waits forever.
+             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
++        if envs.ATOM_PD_EARLY_T0_HANDOFF:
++            # After the step hooks, which may claim the forward wait.
++            self._init_early_t0()
+ 
+         self.utility_handler = EngineUtilityHandler(
+             self.runner_mgr,
+@@ -379,12 +380,21 @@ class EngineCore:
+         of with that forward's reply (`atom.model_engine.early_handoff`). Only
+         on a deferred P/D producer (`is_deferred_pd_producer`), whose scheduler
+         watches the holds."""
++        why = None
+         if getattr(self.scheduler, "_producer_watch", None) is None:
++            why = (
++                "this engine is not a P/D producer under deferred output "
++                "(ATOM_PD_PRODUCER_DEFER_OUTPUT=1 for recurrent-state models, PP=1)"
++            )
++        elif getattr(self.runner_mgr, "while_forward", None) is not None:
++            # Its pass would allocate, mid-forward, what an early finish
++            # frees mid-forward; kept apart rather than reasoned through.
++            why = "ATOM_OFFLOAD_MIDFORWARD_LOAD runs passes during the forward"
++        if why is not None:
+             logger.warning(
+-                "%s: ATOM_PD_EARLY_T0_HANDOFF is set but stays off: this engine "
+-                "is not a P/D producer under deferred output "
+-                "(ATOM_PD_PRODUCER_DEFER_OUTPUT=1 for recurrent-state models, PP=1)",
++                "%s: ATOM_PD_EARLY_T0_HANDOFF is set but stays off: %s",
+                 self.label,
++                why,
+             )
+             return
+         self._early_t0 = EarlyT0Handoff(self.label)
+diff --git a/tests/test_pd_early_t0_handoff.py b/tests/test_pd_early_t0_handoff.py
+index 1ecc9246d..89d134cfa 100644
+--- a/tests/test_pd_early_t0_handoff.py
++++ b/tests/test_pd_early_t0_handoff.py
+@@ -450,6 +450,10 @@ def test_the_engine_arms_only_on_a_deferred_producer(engine_mod, caplog):
+     assert core._early_t0 is None and core.runner_mgr.on_early_output is None
+     assert any("stays off" in r.getMessage() for r in caplog.records)
+     core.scheduler = SimpleNamespace(_producer_watch=object())
++    core.runner_mgr = SimpleNamespace(on_early_output=None, while_forward=print)
++    core._init_early_t0()  # mid-forward load passes: kept apart
++    assert core._early_t0 is None and core.runner_mgr.on_early_output is None
++    core.runner_mgr = SimpleNamespace(on_early_output=None, while_forward=None)
+     core._init_early_t0()
+     assert core._early_t0 is not None
+     assert core.runner_mgr.on_early_output == core._on_early_t0
+-- 
+2.43.0
+

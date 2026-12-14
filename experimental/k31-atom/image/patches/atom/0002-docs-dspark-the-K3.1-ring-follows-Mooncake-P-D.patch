@@ -1,7 +1,7 @@
 From 46c2970f6641bcf54628003ac74509a4184555e3 Mon Sep 17 00:00:00 2001
 From: rbrugaro <>
 Date: Fri, 4 Dec 2026 17:25:01 +0000
-Subject: [PATCH 02/42] docs(dspark): the K3.1 ring follows Mooncake P/D
+Subject: [PATCH 02/57] docs(dspark): the K3.1 ring follows Mooncake P/D
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 (cherry picked from commit 519334c0c2981285dc392d189904fcd938476d48)
