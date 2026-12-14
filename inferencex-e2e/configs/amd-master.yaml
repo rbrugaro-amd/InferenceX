@@ -1439,6 +1439,36 @@ kimik3.1-fp4-mi355x-sglang-agentic-dflash-disagg:
         prefill: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 1, dp-attn: false, dcp-size: 8 }
         decode: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 1, dp-attn: false, dcp-size: 8 }
 
+kimik3.1-fp4-mi355x-atom-agentic-dspark-disagg:
+  image: k3pd-atom-radixark:main-ar
+  model: moonshotai/Kimi-K3.1-Pro
+  model-prefix: kimik3.1
+  runner: cluster:mi355x-amds
+  precision: fp4
+  framework: atom
+  router: { name: atomesh, version: "c7484314cf4113eef6a1c9d25042734f88e5b840" }
+  kv-p2p-transfer: mooncake
+  multinode: true
+  disagg: true
+  srt-recipe-dir: kimik3.1/atom/mi355x-fp4/agentx
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - spec-decoding: draft_model
+        conc-list: [48]
+        kv-offloading: dram
+        kv-offload-backend: { name: lmcache }
+        srt-recipe: disagg-variants.yaml:override_2p1d_dp16_c48
+        prefill: { num-worker: 2, gpus-per-worker: 8, tp: 1, pp: 8, ep: 1, dp-attn: false }
+        decode: { num-worker: 1, gpus-per-worker: 16, tp: 16, ep: 16, dp-attn: true }
+      - spec-decoding: draft_model
+        conc-list: [48]
+        kv-offloading: dram
+        kv-offload-backend: { name: lmcache }
+        srt-recipe: disagg-variants.yaml:override_1p3d_tp8_c48
+        prefill: { num-worker: 1, gpus-per-worker: 8, tp: 8, dcp-size: 8, ep: 1, dp-attn: false }
+        decode: { num-worker: 3, gpus-per-worker: 8, tp: 8, dcp-size: 8, ep: 1, dp-attn: false }
+
 kimik3.1-fp4-mi355x-tokenspeed-agentic-dspark:
   image: lightseekorg/tokenspeed-runner-amd:rocm7.2.4-pytorch-2.14.0-gfx950@sha256:25949b7a6306e9fbc0165091cc67d9bded9965ed1d664b55f9966e7df0b05e51
   model: moonshotai/Kimi-K3.1-Pro
