@@ -2,5 +2,5 @@ name_suffix: -memfix
 roles:
   prefill:
     args:
-      # ROCm 10 MoE kernels without a tuned row spill to scratch; 0.95 left too little VRAM for it (HSA OUT_OF_RESOURCES).
+      # RCCL kernels allocate per-queue scratch lazily after KV sizing (HSA_NO_SCRATCH_RECLAIM=1); 0.95 left 292 MB free.
       gpu-memory-utilization: 0.92
