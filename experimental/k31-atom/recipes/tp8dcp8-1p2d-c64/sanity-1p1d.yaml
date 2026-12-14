@@ -1,0 +1,6 @@
+name_suffix: -sanity-1p1d
+duration: 900
+conc: 32
+roles:
+  decode:
+    nodes: 1
