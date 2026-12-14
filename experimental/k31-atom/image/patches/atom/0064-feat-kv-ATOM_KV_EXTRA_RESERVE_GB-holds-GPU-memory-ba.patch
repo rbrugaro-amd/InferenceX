@@ -1,0 +1,59 @@
+From bf66009bef3e56bc2e82e8854bf8570c39ce19cf Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 12:39:17 +0000
+Subject: [PATCH] feat(kv): ATOM_KV_EXTRA_RESERVE_GB holds GPU memory back from
+ the KV budget (default 0)
+
+---
+ atom/model_engine/model_runner.py | 6 +++---
+ atom/utils/envs.py                | 3 +++
+ docs/environment_variables.md     | 1 +
+ 3 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index 9de9baedc..4396aa1e0 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -1391,9 +1391,9 @@ class ModelRunner:
+ 
+     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
+         """Extra GPU bytes to hold back from the KV cache budget beyond the
+-        base overhead. Base runner reserves nothing; override point for
+-        setups that share the GPU with another process."""
+-        return 0
++        base overhead: `ATOM_KV_EXTRA_RESERVE_GB` (default 0); override point
++        for setups that share the GPU with another process."""
++        return int(envs.ATOM_KV_EXTRA_RESERVE_GB * (1 << 30))
+ 
+     def _setup_device_and_distributed(self, rank: int, config: Config):
+         self.device = init_model_env(config, rank)
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 5e5268c82..b295e15a3 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -309,6 +309,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # scheduling pass's connector metadata, so D's write request does not
+     # wait for them (`_wait_for_prefill_data`). Default 0.
+     "ATOM_PD_EARLY_T0_REGISTER": lambda: _flag_env("ATOM_PD_EARLY_T0_REGISTER", "0"),
++    # GPU memory (GiB) held back from the KV cache budget, for allocations made
++    # after KV sizing (RCCL per-queue scratch under HSA_NO_SCRATCH_RECLAIM=1).
++    "ATOM_KV_EXTRA_RESERVE_GB": lambda: float(os.getenv("ATOM_KV_EXTRA_RESERVE_GB", "0")),
+     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
+     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
+     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 0bfc56c30..5728d2ef2 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -874,6 +874,7 @@ rank configuration, deployment requirements, and registration lifetime.
+ | **ATOMESH_ATOM_PD_EARLY_HANDOFF** | bool | 1 | Read by the atomesh router (`atom/mesh`, `placement/backend/atom.rs`), not by ATOM. Router kill switch for early handoff: `0` makes the router never ask for it, so every pair keeps the legacy relay (P answers after its prefill) whatever P offers and D declares; unset or any other value lets the router ask per request when P offers `early_handoff` version 1, D declares `chunked_receive` with `accepts`, and D TP is a multiple of P TP. Read once per router process. It covers the router's gRPC pairs (`--atom-grpc-session` or not) as well as its HTTP ones. |
+ | **ATOM_PD_EARLY_T0_HANDOFF** | bool | 0 | Read on a P/D prefill (`kv_producer`) that defers output (`ATOM_PD_PRODUCER_DEFER_OUTPUT=1` for a recurrent-state model such as Kimi-K3, or any paged producer), PP=1; anywhere else it stays off with a warning. Under deferred output a handoff request whose last prompt chunk ran in forward k is held for its first token (T0) and finishes, so P answers the router, only with forward k+1's reply: on a prefill whose host waits for the GPU while it prepares forward k+1, that is forward k+1's whole launch after forward k ended (0.2-0.6 s on Kimi-K3.1 TP8 prefill steps). With 1, TP rank 0 sends forward k's final-chunk ids to the engine as soon as their device-to-host copy lands (a thread waiting on the copy's event), and the engine finishes the held handoff requests among them while forward k+1 runs. The runner's deferred ids, the KV/state source registration (next scheduling pass's connector metadata, state copy behind the final chunk's forward) and the Mooncake send are unchanged; only a held P/D handoff request with no logprobs whose T0 is its whole budget is finished early, every other id keeps the normal path. Not with a drafter that proposes on P, PP, or a step-override model. Counters: one `[PD-EARLY-T0]` line a minute (requests finished early, T0-on-host to answer-queued ms, ids dropped). |
+ | **ATOM_PD_EARLY_T0_REGISTER** | bool | 0 | Needs `ATOM_PD_EARLY_T0_HANDOFF=1`. A request that the early T0 finishes also has its source (prompt blocks, SWA ring and state slot) registered on every TP worker at once, instead of with the next scheduling pass's connector metadata: the scheduler's connector hands the queued registration over (`take_early_saves`; Mooncake, TP-TP, legacy relay, not chunked, not `ATOM_PD_SEND_PROCESS`) and drops it from the next metadata, the engine sends it on a per-worker side channel, and each worker's side thread waits for the final chunk's forward to end on the GPU (`_final_chunk_ready`, else a device-wide wait) before `cache_saved_prefills`. So D's write request, which reaches P earlier with the early answer, no longer waits in `_wait_for_prefill_data` for the next metadata (≈ one forward launch). Off with a warning when a TP rank is on another node (no side channel). `registered_total` on the `[PD-EARLY-T0]` line counts them. |
++| **ATOM_KV_EXTRA_RESERVE_GB** | float | 0 | GPU memory (GiB) held back from the KV cache budget on top of `gpu_memory_utilization`, for allocations that happen after KV sizing, such as RCCL's per-queue scratch under `HSA_NO_SCRATCH_RECLAIM=1`. |
+ 
+ ## Mooncake PD MLA landing
+ 
+-- 
+2.43.0
+

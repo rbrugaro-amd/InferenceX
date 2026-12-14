@@ -54,6 +54,7 @@ Dropped as dead experiments: stream priority, `DEFER_SYNC_SCHEDULE`, `ANCHOR_TIE
 | 0059-0060 | input AttnRes writes the KDA in_proj FP8 input (needs amd_kernels 0001; falls back to bf16 + quant) | `ATOM_K3_AKR_ATTNRES_INPUT_FP8` | TP8 decode | local | after A/B |
 | 0061, 0063 | supersede keeps each chain's last two state images (siblings and rewritten tails resume from the older one) | `OFFLOAD_STATE_SUPERSEDE_LAG` | prefill | local | with 0043 |
 | 0062 | `[TIER-LOOKUP]` carries the server request id | with `ATOM_TIER_LOOKUP_LOG` | prefill | local | with 0046 |
+| 0064 | GPU memory held back from the KV budget for post-sizing allocations (RCCL scratch) | `ATOM_KV_EXTRA_RESERVE_GB` | any | local | yes |
 
 ## amd_kernels (over b0f594c)
 
