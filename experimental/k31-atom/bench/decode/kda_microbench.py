@@ -73,6 +73,32 @@ def outputs(N):
     return s["o"].float().clone()
 
 
+def compiled_info():
+    import triton
+    from atom.model_ops.fla_ops import replayssm as R
+    k = R._replayssm_kda_fused_kernel
+    out = []
+    caches = getattr(k, "device_caches", None) or getattr(k, "cache", {})
+    for dev_cache in (caches.values() if isinstance(caches, dict) else []):
+        c = dev_cache[0] if isinstance(dev_cache, tuple) else dev_cache
+        for ck in (c.values() if isinstance(c, dict) else []):
+            md = getattr(ck, "metadata", None)
+            out.append(dict(n_regs=getattr(ck, "n_regs", None), n_spills=getattr(ck, "n_spills", None),
+                            num_warps=getattr(md, "num_warps", None), waves_per_eu=getattr(md, "waves_per_eu", None),
+                            shared=getattr(md, "shared", None), scratch=getattr(md, "scratch_size", getattr(md, "private_segment_size", None))))
+    return out, triton.__version__
+
+
+if os.environ.get("KDA_INFO_ONLY"):
+    for cfg in (sys.argv[1:] or [""]):
+        os.environ["ATOM_K3_KDA_FUSED_LAUNCH"] = cfg
+        launch(inputs(12, 0)); torch.cuda.synchronize()
+    info, tv = compiled_info()
+    print("triton", tv)
+    for i in info:
+        print(i)
+    sys.exit(0)
+
 configs = sys.argv[1:] or [""]
 NS = (4, 8, 12, 16, 18, 24)
 print("torch", torch.__version__, "hip", torch.version.hip)

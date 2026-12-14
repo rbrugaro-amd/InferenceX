@@ -1,0 +1,4 @@
+# Items on top of FlyDSL MLA + C2 (baseline: runs/20261214T1920Z_dbench-c2), tree atom-decode-run @95901ca87.
+kda_nw8   | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode-run | ATOM_TORCH_PROFILER_DIR= ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 ATOM_K3_KDA_FUSED_LAUNCH=num_warps=8 | - | -
+slotfold  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode-run | ATOM_TORCH_PROFILER_DIR= ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 ATOM_K3_AKR_MOE_SLOT_FOLD=1 | - | -
+triton39  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode-run | ATOM_TORCH_PROFILER_DIR= ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 @mount=/mnt/m2m_nobackup/rbrugaro/infx_k31_v2/triton39/triton:/opt/venv/lib/python3.12/site-packages/triton:ro | - | -

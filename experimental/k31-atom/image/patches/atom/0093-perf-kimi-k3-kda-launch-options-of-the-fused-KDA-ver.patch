@@ -1,0 +1,55 @@
+From 31c50650143b05e4587c879f3dd8905e1be29886 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 19:38:49 +0000
+Subject: [PATCH] perf(kimi-k3 kda): launch options of the fused KDA verify
+ kernel from ATOM_K3_KDA_FUSED_LAUNCH (default unchanged)
+
+On the ROCm 10 v2 image (Triton 3.8.0) _replayssm_kda_fused_kernel compiles to
+398 VGPRs at num_warps=4 and runs 35.3 us at 12 sequences (KDA microbench,
+bench/decode/kda_microbench.py), against 20.1 us in the ROCm 7.2 image
+(Triton 3.9.0, 301 VGPRs). num_warps=8 (218 VGPRs, no spills) takes it to
+29.2-29.4 us; 2 and 16 warps, waves_per_eu and num_stages do not help.
+ATOM_K3_KDA_FUSED_LAUNCH="num_warps=8" selects it; unset keeps num_warps=4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_ops/fla_ops/replayssm.py | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/atom/model_ops/fla_ops/replayssm.py b/atom/model_ops/fla_ops/replayssm.py
+index 916eb2085..e56045a53 100644
+--- a/atom/model_ops/fla_ops/replayssm.py
++++ b/atom/model_ops/fla_ops/replayssm.py
+@@ -36,6 +36,8 @@ Reference: https://tridao.me/blog/2026/replayssm/
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import torch
+ import triton
+ import triton.language as tl
+@@ -2441,6 +2443,18 @@ def replayssm_kda_fused_update(
+         HAS_NUM_ACCEPTED=num_accepted_tokens is not None,
+         USE_LOWER_BOUND=lower_bound is not None,
+         DOT_MODE=_replay_dot_mode(buf_u.dtype),
+-        num_warps=4,
++        **_kda_fused_launch_config(),
+     )
+     return o
++
++
++def _kda_fused_launch_config() -> dict:
++    """Launch options of `_replayssm_kda_fused_kernel`: num_warps 4 (the tuned
++    default), or ATOM_K3_KDA_FUSED_LAUNCH="num_warps=..,num_stages=..,waves_per_eu=.."
++    (a tuning knob; read per call, which only a capture or an eager step pays)."""
++    spec = os.environ.get("ATOM_K3_KDA_FUSED_LAUNCH", "")
++    cfg = {"num_warps": 4}
++    for item in filter(None, spec.split(",")):
++        k, _, v = item.partition("=")
++        cfg[k.strip()] = int(v)
++    return cfg
+-- 
+2.43.0
+

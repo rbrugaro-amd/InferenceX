@@ -1,0 +1,8 @@
+name_suffix: -decode-b4
+roles:
+  decode:
+    env:
+      ATOM_K3_DSA_FLYDSL_MLA: "1"
+      ATOM_K3_AKR_ATTNRES_INPUT_FP8: "1"
+      # Triton 3.8 compiles the fused KDA verify kernel to 398 VGPRs at the default 4 warps.
+      ATOM_K3_KDA_FUSED_LAUNCH: num_warps=8

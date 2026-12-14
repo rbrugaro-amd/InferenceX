@@ -71,6 +71,7 @@ Dropped as dead experiments: stream priority, `DEFER_SYNC_SCHEDULE`, `ANCHOR_TIE
 | 0087-0088 | DP decode load placement | `--dp-decode-ctx-tokens-per-request` | DP16 decode | ROCm/ATOM#4107 head (open) | is upstream PR |
 | 0089-0090 | KDA f_a strided; fused ring prep | `ATOM_K3_KDA_F_A_STRIDED`, `ATOM_K3_DSPARK_FUSED_RING_PREP` | decode | local | yes |
 | 0092 | opus flat-row MLA decode on aiter `mla_flat` (declines DSA layers, so inert for K3.1) | `ATOM_OPUS_MLA` | dense-MLA decode | ROCm/ATOM#2961 net diff (open) | is upstream PR |
+| 0093 | launch options of the fused KDA verify kernel (Triton 3.8 in the ROCm 10 image spills it: 398 VGPRs; `num_warps=8` -> 218) | `ATOM_K3_KDA_FUSED_LAUNCH` | TP8 decode | local | yes |
 
 aiter 0007-0017 (PP8 / DP16-EP16): 0007 MegaMoEInternode stale-L1 fix (ROCm/aiter#9157, ours, open); 0008-0012
 MegaMoEInternode test options, skip empty experts, live-row rail, deferred reap (`AITER_MEGAMOE_INTERNODE_*`, local);
