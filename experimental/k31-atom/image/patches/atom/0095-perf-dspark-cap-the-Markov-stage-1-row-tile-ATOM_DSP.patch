@@ -1,0 +1,52 @@
+From 102bdf50027adbf1a9cc473819ecc1f3bf046e6c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 20:23:53 +0000
+Subject: [PATCH] perf(dspark): cap the Markov stage-1 row tile
+ (ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP, default unchanged)
+
+A draft batch just past a power of two runs the stage-1 GEMV as one half-empty
+32-row tile at 8 warps: in the ROCm 10 decode trace _markov_sample_stage1 took
+74 us a launch at 18 rows against 31 us at 12 (4 launches a step). A cap of 16
+runs 17-31 rows as 16-row tiles (ROWS_FIRST grid). Unset keeps MAX_BLOCK_ROW.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_ops/dspark_markov_stage1.py | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/atom/model_ops/dspark_markov_stage1.py b/atom/model_ops/dspark_markov_stage1.py
+index e757cc562..4b42a9784 100644
+--- a/atom/model_ops/dspark_markov_stage1.py
++++ b/atom/model_ops/dspark_markov_stage1.py
+@@ -10,6 +10,7 @@ differ only in what they keep of it, so the tile, its constants and its
+ launch live here, once: retuning the GEMV retunes both.
+ """
+ 
++import os
+ from typing import NamedTuple
+ 
+ import triton
+@@ -41,9 +42,18 @@ class MarkovGeometry(NamedTuple):
+     num_warps: int
+ 
+ 
++def _block_row_cap() -> int:
++    """ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP (default MAX_BLOCK_ROW): a smaller cap
++    splits a batch just past a power of two (17-31 rows) into 16-row tiles
++    instead of one half-empty 32-row tile at 8 warps (on the ROCm 10 image the
++    sampled op's stage 1 ran 74 us at 18 rows against 31 us at 12)."""
++    v = os.environ.get("ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP")
++    return MAX_BLOCK_ROW if not v else max(MIN_BLOCK_ROW, min(MAX_BLOCK_ROW, int(v)))
++
++
+ def markov_launch_geometry(num_rows: int, vocab_size: int) -> MarkovGeometry:
+     """The stage-1 grid ``(v_tiles, row_tiles)`` and its row tile and warps."""
+-    block_row = min(MAX_BLOCK_ROW, max(MIN_BLOCK_ROW, triton.next_power_of_2(num_rows)))
++    block_row = min(_block_row_cap(), max(MIN_BLOCK_ROW, triton.next_power_of_2(num_rows)))
+     return MarkovGeometry(
+         block_row,
+         triton.cdiv(num_rows, block_row),
+-- 
+2.43.0
+

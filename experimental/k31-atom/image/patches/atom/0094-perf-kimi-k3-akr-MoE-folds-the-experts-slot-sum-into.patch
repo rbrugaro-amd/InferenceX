@@ -1,0 +1,91 @@
+From 95901ca87ddcc8a2aa45a6fda7d0ebc5ca91ae25 Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Mon, 14 Dec 2026 19:42:17 +0000
+Subject: [PATCH] perf(kimi-k3): akr MoE folds the experts' slot sum into the
+ latent tail at <= 64 rows (ATOM_K3_AKR_MOE_SLOT_FOLD, default off)
+
+vLLM's SLOT_FOLD (models/kimi_k3/amd/akr_moe.py): at <= 64 rows the routed
+experts return their slot buffer (mxfp4_moe_experts(reduce=False)) and
+allreduce_slots_rmsnorm_up_proj sums the 16 slots inside the 8-rank latent
+tail, instead of moe_reduce_slots + allreduce_latent_rmsnorm_up_proj. In the
+ROCm 10 decode traces at B=12 vLLM's latent_tail..._slots takes 17.6 us against
+ATOM's moe_reduce_slots 4.0 + latent_tail 20.4 us, 92 layers a step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/models/kimi_k3/akr_moe.py | 46 ++++++++++++++++++++++++++--------
+ 1 file changed, 36 insertions(+), 10 deletions(-)
+
+diff --git a/atom/models/kimi_k3/akr_moe.py b/atom/models/kimi_k3/akr_moe.py
+index 8b2cd9e98..444d1067e 100644
+--- a/atom/models/kimi_k3/akr_moe.py
++++ b/atom/models/kimi_k3/akr_moe.py
+@@ -48,6 +48,17 @@ def enabled() -> bool:
+     return os.environ.get("ATOM_K3_AKR_MOE", "0") == "1"
+ 
+ 
++# vLLM's SLOT_FOLD (models/kimi_k3/amd/akr_moe.py): at <= 64 rows the experts
++# hand back their slot buffer and the tail kernel sums the 16 slots itself
++# (allreduce_slots_rmsnorm_up_proj), one launch (moe_reduce_slots) fewer.
++SLOT_FOLD_MAX_M = 64
++
++
++def slot_fold_enabled() -> bool:
++    """ATOM_K3_AKR_MOE_SLOT_FOLD (default off)."""
++    return os.environ.get("ATOM_K3_AKR_MOE_SLOT_FOLD", "0") == "1"
++
++
+ def max_rows() -> int:
+     """Rows up to which a layer runs the chain (``ATOM_K3_AKR_MOE_MAX_M``, 1 .. 192;
+     default 192)."""
+@@ -224,21 +235,36 @@ class LayerChain:
+                 shared = moe.shared_experts(x)
+         else:
+             shared = moe.shared_experts(x)
+-        routed = lib.mxfp4_moe_experts(codes, scales, self.weights, sort, reduce=True)
++        fold = slot_fold_enabled() and m <= SLOT_FOLD_MAX_M
++        routed = lib.mxfp4_moe_experts(
++            codes, scales, self.weights, sort, reduce=not fold
++        )
+         if alt is not None:
+             # join before the 8-rank tail kernel spins: no aux-stream kernel may
+             # be in flight beside it (co-residency), and it reads ``shared``
+             current.wait_stream(alt)
+             shared.record_stream(current)
+-        lib.allreduce_latent_rmsnorm_up_proj(
+-            self.comm,
+-            routed,
+-            self.norm_w,
+-            self.up_w,
+-            shared.narrow(1, self.rank * UP_ROWS, UP_ROWS),
+-            None,
+-            self.eps,
+-        )
++        view = shared.narrow(1, self.rank * UP_ROWS, UP_ROWS)
++        if fold:
++            _log_once(
++                "akr:slotfold",
++                "Kimi-K3 akr MoE: slot sum folded into the latent tail (<= %d rows)",
++                SLOT_FOLD_MAX_M,
++            )
++            lib.allreduce_slots_rmsnorm_up_proj(
++                self.comm,
++                routed,
++                sort.reverse_sorted,
++                self.norm_w,
++                self.up_w,
++                view,
++                None,
++                self.eps,
++            )
++        else:
++            lib.allreduce_latent_rmsnorm_up_proj(
++                self.comm, routed, self.norm_w, self.up_w, view, None, self.eps
++            )
+         if defer:
+             return shared
+         return tensor_model_parallel_all_reduce(shared)
+-- 
+2.43.0
+
