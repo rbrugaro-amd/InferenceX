@@ -1,0 +1,12 @@
+# name | atom_src (dir with atom/, or image) | env vs the rendered decode ("K=V", "K=" unsets; "-" none) | bs ("-" = run's BS) | prof_bs
+# The rendered C64 decode env already has ATOM_HIGH_PRIORITY_COMPUTE_STREAM=1 GPU_MAX_HW_QUEUES=2 (R13).
+# Directives in the env field: @connector=keep|drop (this arm only), @mount=<host>:<container>[:ro] (repeatable).
+r13     | image | - | - | -
+d1b     | image | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=0 GPU_MAX_HW_QUEUES= | - | -
+hp_q4   | image | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=1 GPU_MAX_HW_QUEUES= | - | -
+q2only  | image | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=0 GPU_MAX_HW_QUEUES=2 | - | -
+cand    | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | CANDIDATE_ENV_PLACEHOLDER=1 | - | -
+# Optional: the P/D decode's Mooncake consumer + HIP GEM KV pool kept (measures drop-vs-keep), and a closing baseline
+# repeat (restart-to-restart noise and drift; compare r13 vs r13_end).
+# r13_pd  | image | @connector=keep | - | -
+# r13_end | image | - | - | 16

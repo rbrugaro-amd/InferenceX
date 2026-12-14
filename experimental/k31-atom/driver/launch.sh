@@ -14,6 +14,8 @@ ips() { for e in $1; do printf '%s ' ${e##*:}; done; }
 python3 $DRV/render.py --config-key $CONFIG_KEY --srt-recipe $SRT_RECIPE --prefill-ips "$(ips "$PREFILL")" \
   --decode-ips "$(ips "$DECODE")" --out $RUN_DIR/plan.json --local-override $LOCAL_OVERRIDE --image "$IMAGE" \
   --synthetic-al $SYNTHETIC_AL
+# PLAN_PATCH (optional): a script run on the rendered plan, e.g. a per-node env A/B inside one run.
+if [ -n "$PLAN_PATCH" ]; then python3 $PLAN_PATCH $RUN_DIR/plan.json; cp $PLAN_PATCH $RUN_DIR/; fi
 { git -C $INFX_REPO log -1 --format='infx %H %s'; git -C $INFX_REPO status --short; git -C $INFX_REPO diff HEAD; } > $RUN_DIR/SOURCES
 [ "$LOCAL_OVERRIDE" = none ] || cp $LOCAL_OVERRIDE $RUN_DIR/local_override.yaml
 printf 'PREFILL="%s"\nDECODE="%s"\n' "$PREFILL" "$DECODE" > $RUN_DIR/TOPOLOGY

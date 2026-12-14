@@ -1,0 +1,20 @@
+# DECODE_GAP_V2 A/B matrix (notes: /shared_nfs/rbrugaro/infx_k31_atom_v2/notes/DECODE_GAP_V2.md §5).
+# name | atom_src | env vs the rendered C64 decode env ("K=" unsets K) | bs ("-" = run's BS) | prof_bs
+# The rendered decode env is R13's: ATOM_HIGH_PRIORITY_COMPUTE_STREAM=1 GPU_MAX_HW_QUEUES=2.
+# Every arm mounts the same tree (atom-decode = the image's 42 ATOM patches + the candidates, all default off),
+# so arms differ only by env (and the amd_kernels overlay where named).
+# Hour 1 (run in this order): ARMS='r13 d1b mla_fp8pv attnres_fp8 topk_oneblock' BS='8 11 12 15 16 20'
+r13           | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | - | - | -
+d1b           | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=0 GPU_MAX_HW_QUEUES= | - | -
+mla_fp8pv     | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_K3_DSA_FLYDSL_MLA=fp8pv | - | -
+attnres_fp8   | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 @mount=/shared_nfs/rbrugaro/infx_k31_atom_v2/src/amd-kernels-decode/amd_kernels:/opt/venv/lib/python3.12/site-packages/amd_kernels:ro | - | -
+topk_oneblock | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | AITER_TOPK_DECODE_LONG_ROW_SPLIT=0 | - | -
+# Hour 2: queue/HIP variants, the other PV mode, the stack, and a closing repeat of the baseline.
+hp_q4         | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=1 GPU_MAX_HW_QUEUES= | 10 11 12 14 15 16 18 | -
+q2only        | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=0 GPU_MAX_HW_QUEUES=2 | - | -
+mla_fp16pv    | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_K3_DSA_FLYDSL_MLA=1 | - | -
+topk_noextra  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | AITER_TOPK_DECODE_LONG_ROW_SPLIT_EXTRA_CTAS=0 | - | -
+# stack_*: fill the stream config from hour 1 (d1b's env if it won, nothing if r13 won) and drop any candidate that lost.
+stack_r13     | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_K3_DSA_FLYDSL_MLA=fp8pv ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 AITER_TOPK_DECODE_LONG_ROW_SPLIT=0 @mount=/shared_nfs/rbrugaro/infx_k31_atom_v2/src/amd-kernels-decode/amd_kernels:/opt/venv/lib/python3.12/site-packages/amd_kernels:ro | - | 12
+stack_d1b     | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_HIGH_PRIORITY_COMPUTE_STREAM=0 GPU_MAX_HW_QUEUES= ATOM_K3_DSA_FLYDSL_MLA=fp8pv ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 AITER_TOPK_DECODE_LONG_ROW_SPLIT=0 @mount=/shared_nfs/rbrugaro/infx_k31_atom_v2/src/amd-kernels-decode/amd_kernels:/opt/venv/lib/python3.12/site-packages/amd_kernels:ro | - | 12
+r13_end       | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | - | - | -
