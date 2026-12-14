@@ -1,0 +1,2 @@
+# C2 on top of FlyDSL MLA (baseline = runs/20261214T1835Z_dbench-mlae2e arm mla_fp16pv, same node/tree/image).
+c2_fp8in | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_TORCH_PROFILER_DIR= ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 | - | -

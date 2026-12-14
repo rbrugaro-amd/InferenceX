@@ -1,0 +1,3 @@
+# End-to-end check of ATOM_K3_DSA_FLYDSL_MLA on the v2 image (da3bdbd38) with the atom-decode tree mounted (both arms).
+mount_base | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_TORCH_PROFILER_DIR= | - | -
+mla_fp16pv | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode | ATOM_TORCH_PROFILER_DIR= ATOM_K3_DSA_FLYDSL_MLA=1 | - | -
