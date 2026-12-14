@@ -1,0 +1,6 @@
+name_suffix: -memfix
+roles:
+  prefill:
+    args:
+      # ROCm 10 MoE kernels without a tuned row spill to scratch; 0.95 left too little VRAM for it (HSA OUT_OF_RESOURCES).
+      gpu-memory-utilization: 0.92
