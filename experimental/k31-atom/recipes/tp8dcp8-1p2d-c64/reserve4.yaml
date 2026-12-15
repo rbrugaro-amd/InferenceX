@@ -1,0 +1,6 @@
+name_suffix: -reserve4
+roles:
+  prefill:
+    env:
+      # 2 GiB left too little for RCCL's lazily allocated scratch after ~37 min (HSA OUT_OF_RESOURCES, run 20261215T2142Z).
+      ATOM_KV_EXTRA_RESERVE_GB: "4"
