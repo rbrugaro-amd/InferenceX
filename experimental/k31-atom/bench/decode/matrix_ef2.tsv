@@ -1,0 +1,5 @@
+# Experts-first from 60 rows (B>=12), ABAB, scored mode, AgentX chat.
+ef60_off1 | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= | 8 12 16 18 | -
+ef60_on1  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= ATOM_K3_AKR_MOE_EXPERTS_FIRST=60 | 8 12 16 18 | -
+ef60_off2 | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= | 8 12 16 18 | -
+ef60_on2  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= ATOM_K3_AKR_MOE_EXPERTS_FIRST=60 | 8 12 16 18 | -

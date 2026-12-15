@@ -1,0 +1,5 @@
+# Experts-first capture order (ATOM_K3_AKR_MOE_EXPERTS_FIRST), ABAB, scored mode, AgentX chat; atom/ from infx/v2/decode3 (= image ATOM + this commit).
+ef_off1 | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= | 8 12 18 | -
+ef_on1  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= ATOM_K3_AKR_MOE_EXPERTS_FIRST=1 | 8 12 18 | -
+ef_off2 | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= | 8 12 18 | -
+ef_on2  | /shared_nfs/rbrugaro/infx_k31_atom_v2/src/atom-decode2 | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_K3_AKR_MOE_EXPERTS_FIRST=1 ATOM_TORCH_PROFILER_DIR=/logs/torch_prof @mount=/mnt/m2m_nobackup/rbrugaro/infx_k31_v2/dprof/ef:/logs/torch_prof | 8 12 18 | 8
