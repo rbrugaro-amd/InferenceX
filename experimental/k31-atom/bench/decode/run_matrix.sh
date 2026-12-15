@@ -22,7 +22,7 @@
 #
 #   Matrix: one arm a line, "name | atom_src | env | bs | prof_bs" (see decode_plan.py; "-" = none/default).
 #   Knobs (defaults): IMAGE, CONFIG_KEY, SRT_RECIPE, LOCAL_OVERRIDE=none, BS="8 11 12 15 16 19 20 24", ARMS (names to
-#   run, default all), CONNECTOR=drop|keep, MAX_SEQS=24, MNBT=8192, STEP_PROFILE=1, PROMPTS, PWARM_CONC=4, WIN=12,
+#   run, default all), CONNECTOR=drop|keep, MAX_SEQS=24, MNBT=16384 (8192 corrupts long-context prefill on ATOM standalone), STEP_PROFILE=1, PROMPTS, PWARM_CONC=4, WIN=12,
 #   PROMPTS_DIR (optional: each B decodes PROMPTS_DIR/prompts_b<B>.json, e.g. realistic context mixes),
 #   SETTLE=2, COOL=5, MAX_TOKENS=8192, TEMP=none (AgentX's default sampling), REPS=1 (passes over BS, interleaved),
 #   PROF_WIN=2, GSM8K_N=0, GSM8K_MIN=0, PREWARM=0 (1: cat the weights into page cache before the first arm),
@@ -41,7 +41,7 @@ CONFIG_KEY=${CONFIG_KEY:-kimik3.1-fp4-mi355x-atom-agentic-dspark-disagg}
 SRT_RECIPE=${SRT_RECIPE:-override_1p2d_tp8dcp8_c64}
 LOCAL_OVERRIDE=${LOCAL_OVERRIDE:-none}
 BS_DEFAULT=${BS:-8 11 12 15 16 19 20 24}
-CONNECTOR=${CONNECTOR:-drop}; MAX_SEQS=${MAX_SEQS:-24}; MNBT=${MNBT:-8192}; STEP_PROFILE=${STEP_PROFILE:-1}
+CONNECTOR=${CONNECTOR:-drop}; MAX_SEQS=${MAX_SEQS:-24}; MNBT=${MNBT:-16384}; STEP_PROFILE=${STEP_PROFILE:-1}
 PROMPTS=${PROMPTS:-/shared_nfs/rbrugaro/infx_k31_atom/runs/k2bw/agentx_prompts.json}
 PWARM_CONC=${PWARM_CONC:-4}; WIN=${WIN:-12}; SETTLE=${SETTLE:-2}; COOL=${COOL:-5}; MAX_TOKENS=${MAX_TOKENS:-8192}
 TEMP=${TEMP:-none}; REPS=${REPS:-1}; PROF_WIN=${PROF_WIN:-2}; GSM8K_N=${GSM8K_N:-0}; GSM8K_MIN=${GSM8K_MIN:-0}

@@ -66,3 +66,7 @@ for api in ("cmpl", "chat"):
     ok = [r for r in res["gen"] if r.get("api") == api and r.get("mean_top1_p") is not None]
     if ok:
         print("ALL %s mean_lp %.4f top1_p %.4f top5_mass %.4f" % ((api,) + tuple(statistics.fmean([r[k] for r in ok]) for k in ("mean_lp", "mean_top1_p", "mean_top5_mass"))))
+# Then the long-context output text and T=0 repeatability check, next to out.
+import os, subprocess
+subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "textcheck.py"), ep, model,
+                out.replace(".json", "_textcheck.json")], check=False)

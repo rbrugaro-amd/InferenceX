@@ -1,0 +1,2 @@
+# Coding prompts (100-140K token ids), T=1 real verification, mnbt 16384: the acceptance comparison re-measured on uncorrupted prefill.
+acc16k | image | ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 ATOM_K3_KDA_FUSED_LAUNCH=num_warps=8 ATOM_K3_AKR_MOE_SLOT_FOLD=1 ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP=16 | 8 16 | -
