@@ -1,0 +1,76 @@
+From 3e9648c230c96a110be2a32bca1e6e7b02c15c4d Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Tue, 15 Dec 2026 08:07:44 +0000
+Subject: [PATCH 2/3] perf(dsa dcp): ship fewer local top-k candidates to the
+ decode merge's score all-gather (ATOM_K3_DSA_DCP_SHIP_K, default unchanged)
+
+The DCP8 decode top-k gathers every rank's local top-2048 fp32 scores
+([rows, 8 x 2048]) between the local top-k and flydsl_dcp_topk_merge: 24-25
+us a layer at B=18 (90 rows), 24 a step, on the critical path (+0.35 ms/step
+vs vLLM, whose gather overlaps its indexer stream). Under the round-robin KV
+interleave a rank owns ~256 of a row's global top-2048, so shipping the local
+top-k_loc with k_loc 1024 (or 512) halves (quarters) the exchange and the
+merge's candidate count. The merge already derives k_loc from the gathered
+shape. Exact unless a rank owns more than k_loc of the global winners; then
+its surplus is replaced by the next-best shipped candidates. Default unset:
+k_loc = topk_tokens, as before.
+
+UNTESTED on GPU (written on a login node).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_ops/dcp_ops.py | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/atom/model_ops/dcp_ops.py b/atom/model_ops/dcp_ops.py
+index 5d53fe79d..56fcf36ec 100644
+--- a/atom/model_ops/dcp_ops.py
++++ b/atom/model_ops/dcp_ops.py
+@@ -23,6 +23,7 @@ which all-gathers the step's KV rows instead and needs no merge.
+ """
+ 
+ import logging
++import os
+ from dataclasses import dataclass
+ 
+ import numpy as np
+@@ -1627,7 +1628,7 @@ def dcp_decode_candidate_exchange_fused(
+     # k_loc is the constant `topk_tokens`, never the live local length: the
+     # exchanged size must be static for CUDAGraph. Short contexts therefore ship
+     # (-inf, -1) padding, which the merge drops without any masking here.
+-    k_loc = topk_tokens
++    k_loc = _dcp_ship_k(topk_tokens)
+     local_idx = torch.empty(
+         num_decode_tokens, k_loc, dtype=torch.int32, device=local_logits.device
+     )
+@@ -1672,6 +1673,26 @@ def dcp_decode_candidate_exchange_fused(
+     )
+ 
+ 
++def _dcp_ship_k(topk_tokens: int) -> int:
++    """``ATOM_K3_DSA_DCP_SHIP_K`` (default unset = ``topk_tokens``): how many of
++    its local top-k candidates each DCP rank ships to the score all-gather of
++    the decode top-k merge. The all-gather moves ``rows x world x k_loc`` fp32
++    (24 us a layer at 90 rows, k_loc 2048, on the critical path between the
++    local top-k and the merge); the merge takes any ``k_loc`` (``n_cand //
++    world``). Exact while no rank owns more than ``k_loc`` of a row's global
++    top ``topk_tokens``: under the round-robin KV interleave a rank owns
++    ~topk/world (256 of 2048 at DCP8) with a spread of a few tens, so 1024 is
++    exact in practice and 512 nearly so. A rank past ``k_loc`` drops its
++    lowest-scoring surplus winners (the next candidates fill in)."""
++    v = os.environ.get("ATOM_K3_DSA_DCP_SHIP_K", "")
++    if not v:
++        return topk_tokens
++    k = int(v)
++    if k <= 0:
++        return topk_tokens
++    return min(k, topk_tokens)
++
++
+ # ---------------------------------------------------------------------------
+ # DCP sparse index filter + round-robin localize (sparse PREFILL).
+ # Two-pass compacting filter: count this rank's owned top-k, then pack the
+-- 
+2.43.0
+

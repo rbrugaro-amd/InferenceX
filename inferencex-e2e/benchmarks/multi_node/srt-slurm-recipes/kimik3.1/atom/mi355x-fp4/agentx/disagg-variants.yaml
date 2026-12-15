@@ -305,6 +305,8 @@ override_1p2d_tp8dcp8_c64:
         ATOM_K3_KDA_FUSED_LAUNCH: num_warps=8
         ATOM_K3_AKR_MOE_SLOT_FOLD: "1"
         ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP: "16"
+        # Each DCP rank owns ~256 of a row's top-2048 under round-robin KV, so 512 local candidates keep the merge exact.
+        ATOM_K3_DSA_DCP_SHIP_K: "512"
         # With the high-priority compute stream, 3+ HW queues run the B = 2 mod 4 verify graphs ~3x slow.
         GPU_MAX_HW_QUEUES: "2"
       args:
