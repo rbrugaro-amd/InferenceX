@@ -13,6 +13,7 @@ Upstream status checked 2026-12-14. Candidate = worth proposing upstream (generi
 |---|---|---|---|---|---|
 | 0001-0002 | HIP QuickReduce reduce-scatter for 8 ranks (gfx950) | used by ATOM row tail | TP8 prefill | ROCm/aiter#8968 open, approved | is upstream PR |
 | 0003 | Lamport quick reduce-scatter / all-gather (FlyDSL) | ATOM `ATOM_K3_ROW_TAIL_COMM=fly` | TP8 prefill | squash of ROCm/aiter#9522 earlier head (PR is draft; its head dropped `quick_rs_ag.py`) | is upstream PR; see BACKLOG |
+| 0018 | FlashKDA segmented scan keeps the segment transition A in bf16 and b in fp32 (fp8/bf16 since aiter #8043 corrupt long chunked prefills: >= ~32 chunks garbage) | always (gfx950 Gluon route) | prefill | local fix of upstream aiter #8043; not on aiter main | yes: correctness fix, PR draft in notes/CHUNKED_PREFILL_BUG.md |
 | 0004-0006 | decode top-k long-row split (multi-CTA rows) | `AITER_TOPK_DECODE_LONG_ROW_SPLIT` | TP8/DCP8 decode | local (follow-up of merged #6329) | yes: bit-identical, helps >500K rows |
 
 ## ATOM (over 4677a6122)

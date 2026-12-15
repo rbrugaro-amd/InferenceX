@@ -1,0 +1,107 @@
+From 8c42f7f3d8bf9b23f01de8a278bdefcb41cac97c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas <Rita.BrugarolasBrufau@amd.com>
+Date: Tue, 15 Dec 2026 07:06:53 +0000
+Subject: [PATCH] [Triton/Gluon] [gfx950] FlashKDA: keep the segmented scan's A
+ in bf16 and b in fp32
+
+The gfx950 Gluon pipeline stored the segment scan's linear part A_seg in fp8
+e4m3 and its affine part b_seg in bf16 (#8043). The scan multiplies the
+carried recurrent state by A_seg at every segment boundary, so the rounding
+compounds with the number of boundaries a token's state crosses. A chunked
+prefill restarts the segment plan in every call, so smaller prefill chunks
+put more boundaries in front of every token, and the channels whose gate
+barely decays (long memory) carry the error to the end of the context.
+
+In Kimi-K3.1 serving (ATOM, TP8/DCP8, one long request per step) this turns
+long prompts to garbage or repetition loops: 4K-token chunks at 110K tokens
+and 8K-token chunks at 255K generate garbage, 16K-token chunks at 510K loop,
+while the same prompts are coherent with CHUNK_DELTA_ATTN_FLASH_KDA_SEG=0
+(no segmentation), with the default pipeline (AITER_FDA_ENABLE=0), or with
+this change.
+
+Use bf16 A and fp32 b on every route, as the Triton scan already does. The
+Gluon pass A stores and the merged scan loads both by element index and
+convert on load (A to the bf16 MFMA operand, b to fp32), so only the scratch
+dtypes change. Prefill step time in that serving setup is unchanged within
+noise (4K-token steps: 231 ms before, 225 ms after).
+
+Test: test_segmented_chunked_prefill_long_memory threads one sequence
+through 8 segmented calls with half the gate channels undecayed; 3.9e-2 off
+the fp32 recurrence before (unsegmented: 3.9e-3), 5.5e-3 after.
+---
+ .../kimi_delta_attn/flash_kda.py              | 14 ++++++--
+ .../kimi_delta_attn/test_flash_kda.py         | 33 +++++++++++++++++++
+ 2 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/aiter/ops/triton/_triton_kernels/kimi_delta_attn/flash_kda.py b/aiter/ops/triton/_triton_kernels/kimi_delta_attn/flash_kda.py
+index 28887db77..95d188a15 100644
+--- a/aiter/ops/triton/_triton_kernels/kimi_delta_attn/flash_kda.py
++++ b/aiter/ops/triton/_triton_kernels/kimi_delta_attn/flash_kda.py
+@@ -1947,9 +1947,17 @@ def flash_kda_fwd(
+     if max_segs > 1:
+         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
+         # parallel across segments. Neither writes outputs.
+-        # The Gluon scan takes bf16 b and fp8 A.
+-        b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
+-        A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
++        # bf16 A and fp32 b on every route, the Gluon scan included (it reads
++        # either width: A is converted to its bf16 MFMA operand and b to fp32
++        # on load). The scan multiplies the carried state by A once per
++        # segment boundary, so the storage error compounds with the number of
++        # boundaries a token's state crosses, and a chunked prefill restarts
++        # the segment plan in every chunk: at fp8 A / bf16 b, 4K-token chunks
++        # of a 110K prompt corrupt the long-memory channels of the state
++        # enough that Kimi-K3.1 generates garbage, where an unsegmented walk
++        # is clean.
++        b_ty = torch.float32
++        A_ty = torch.bfloat16
+         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
+         A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
+         if use_gluon_k2a and _IS_GFX1250_FAMILY:
+diff --git a/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py b/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py
+index c5daa5d5b..1603fff58 100644
+--- a/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py
++++ b/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py
+@@ -387,6 +387,39 @@ def test_segmented_agrees_with_unsegmented():
+         assert rel_err(ht_seg, ht_plain) < 5e-3, m
+ 
+ 
++def test_segmented_chunked_prefill_long_memory():
++    """A chunked prefill: one sequence in 8 calls threaded through
++    `initial_state`, every call segmented (one chunk a segment), with half the
++    gate channels barely decaying -- the long-memory channels a real model
++    carries across its whole context. Every segment boundary multiplies the
++    carried state by the scan's stored A, so its storage error compounds with
++    the boundaries a token's state crosses, and each call adds its own. With
++    fp8 A / bf16 b this was 3.9e-2 off the fp32 recurrence (Kimi-K3.1 at 4K
++    prefill chunks over 110K tokens: garbage); bf16 A / fp32 b is 5.5e-3, the
++    unsegmented walk 3.9e-3."""
++    T, H, calls = 4096, 4, 8
++    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
++    g = g.clone()
++    g[..., : K_DIM // 2] -= 8.0  # sigmoid(...) ~ 0: those channels keep their state
++    args = (q, k, v, g, beta, A_log, dt_bias, scale)
++    kw = {"output_final_state": True, "state_v_first": True}
++    gold, _ = fp32_gold(*args, **kw)
++    o_plain, ht_plain = run_flash(*args, **kw, chunks_per_seg=0)
++    h = torch.zeros(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
++    outs, step = [], T // calls
++    for lo in range(0, T, step):
++        part = [x[:, lo : lo + step] for x in (q, k, v, g, beta)]
++        o, h = run_flash(
++            *part, A_log, dt_bias, scale, **kw, initial_state=h, chunks_per_seg=1
++        )
++        outs.append(o)
++    o_split = torch.cat(outs, dim=1)
++    e_split, e_plain = rel_err(o_split, gold), rel_err(o_plain, gold)
++    assert e_split < 1e-2, f"chunked segmented {e_split:.2e} against the fp32 recurrence"
++    assert e_split < 1.5 * e_plain, f"chunked segmented {e_split:.2e} vs unsegmented {e_plain:.2e}"
++    assert rel_err(h, ht_plain) < 1e-2
++
++
+ def _patch_gluon_schedule(monkeypatch, replace):
+     """Make ``_published_gluon_schedule`` return ``replace[name]`` for those names."""
+     published = _flash_kda._published_gluon_schedule
+-- 
+2.43.0
+
