@@ -1,0 +1,2 @@
+# Real AgentX conversation prefixes (scratch/agentx_real, aiperf cache of the scored dataset), P/D-like mix (one 661K + 17 x 120-220K), max-num-seqs 18 / mnbt 256 as the P/D decode; scored (syn) and real acceptance.
+ax_real | image | ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 ATOM_K3_KDA_FUSED_LAUNCH=num_warps=8 ATOM_K3_AKR_MOE_SLOT_FOLD=1 ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP=16 ATOM_TORCH_PROFILER_DIR=/logs/torch_prof @mount=/mnt/m2m_nobackup/rbrugaro/infx_k31_v2/dprof/ax_real:/logs/torch_prof | 8 12 16 18 | 18

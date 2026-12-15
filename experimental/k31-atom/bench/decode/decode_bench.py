@@ -66,6 +66,21 @@ def load_prompts(path):
     return json.load(open(path))["prompts"]
 
 
+def endpoint(p, **kw):
+    """(path, body) for prompt ``p``: a dict {"messages": [...], "tools": [...]?} goes to /v1/chat/completions (the
+    server's chat template, as the scored AgentX client), a string / token-id list to /v1/completions."""
+    if isinstance(p, dict):
+        body = {"messages": p["messages"], **kw}
+        if p.get("tools"):
+            body["tools"] = p["tools"]
+        return "/v1/chat/completions", body
+    return "/v1/completions", {"prompt": p, **kw}
+
+
+def plen(p):
+    return sum(len(json.dumps(m.get("content"))) for m in p["messages"]) if isinstance(p, dict) else len(p)
+
+
 def pwarm(a):
     P = load_prompts(a.prompts)[: a.n]
     lock = threading.Lock()
@@ -73,7 +88,7 @@ def pwarm(a):
 
     def one(i):
         t0 = time.time()
-        d = json.loads(post(a.ep, "/v1/completions", {"model": a.model, "prompt": P[i], "max_tokens": 1, "temperature": 0}))
+        d = json.loads(post(a.ep, *endpoint(P[i], model=a.model, max_tokens=1, temperature=0)))
         u = d.get("usage") or {}
         r = {"i": i, "prompt_tokens": u.get("prompt_tokens"), "s": round(time.time() - t0, 2),
              "cached": (u.get("prompt_tokens_details") or {}).get("cached_tokens", u.get("num_cached_tokens"))}
@@ -97,10 +112,10 @@ def pwarm(a):
     for th in threads:
         th.join()
     dt = time.time() - t0
-    toks = sum(len(p) for p in P)
+    toks = sum(plen(p) for p in P)
     check = {}
     t1 = time.time()
-    d = json.loads(post(a.ep, "/v1/completions", {"model": a.model, "prompt": P[0], "max_tokens": 1, "temperature": 0}))
+    d = json.loads(post(a.ep, *endpoint(P[0], model=a.model, max_tokens=1, temperature=0)))
     u = d.get("usage") or {}
     check = {"s": round(time.time() - t1, 2), "prompt_tokens": u.get("prompt_tokens"),
              "cached": (u.get("prompt_tokens_details") or {}).get("cached_tokens", u.get("num_cached_tokens"))}
@@ -254,10 +269,10 @@ def decode(a):
     all_first = threading.Event()
 
     def stream(i):
-        body = {"model": a.model, "prompt": P[i], "max_tokens": a.max_tokens, "ignore_eos": True, "stream": True}
+        path, body = endpoint(P[i], model=a.model, max_tokens=a.max_tokens, ignore_eos=True, stream=True)
         if a.temp != "none":
             body["temperature"] = float(a.temp)
-        req = urllib.request.Request(f"http://{a.ep}/v1/completions", json.dumps(body).encode(),
+        req = urllib.request.Request(f"http://{a.ep}{path}", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         t_sent[i] = time.time()
         try:
