@@ -1,18 +1,14 @@
 # Backlog
 
-## TOP PRIORITY: upstream ATOM chunked-prefill corruption at long context (found 2026-12-15)
+## FIXED 2026-12-15: aiter FlashKDA segmented scan corrupted long chunked prefills
 
-Kimi-K3.1-Pro, TP8/DCP8, ROCm 10 nightly: a prompt prefilled in >= ~32 chunks decodes to garbage or repetition loops;
-~16 chunks is visibly degraded, ~8 near-clean. Reproduces on the UNPATCHED base image (rocm/atom-dev@sha256:e7bb05bb,
-ATOM 4677a6122 + aiter 641abec0c), so it is upstream. Not DSpark (no-spec reproduces), not ReplaySSM, not state-checkpoint
-demand, not the MoE quant env, not FP8 prefill attention, not cudagraph/compile. `ATOM_GDN_SSM_DTYPE=fp32` (recipe uses
-fp16) improves it but does not fix it. Our P/D prefill hits it: 16K budget plus `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=8192`
-keeps long prefills at 8K chunks; P/D loops at ~510K. Quality metric: vLLM teacher-forced argmax share and
->1-nat tokens per 128 (vLLM self 0.96 / 0). Repro and data: `/shared_nfs/rbrugaro/infx_k31_atom_v2/notes/LONGCTX_EQUIVALENCE.md`.
-Next: locate the per-chunk-boundary state carried wrongly (KDA state precision is one part; DSA index cache, conv
-state, cached-prefix metadata are candidates), file an upstream issue with the minimal repro (needs user OK), and until
-fixed prefer large chunks (32K) and no 8K partial reserve on the prefill; re-baseline the scored C=64 hour after.
-Benchmarks: every standalone ATOM number at >100K with 8K chunks (before 2026-12-15 02:20) was on corrupted contexts.
+Root cause: the gfx950 Gluon FlashKDA segmented scan stored the cross-segment state operator `A_seg` in fp8 e4m3 and
+`b_seg` in bf16 (aiter #8043, 85f4f667f, unchanged on aiter main). ~21 segments per prefill call, so error grows with
+context / chunk size; >= ~550 boundaries garbage. Fix: image patch aiter/0018 (bf16 `A_seg`, fp32 `b_seg`), unit test
+included; verified by vLLM teacher-forcing (e.g. ~260K at 8K chunks 0.56 -> 0.89-0.93 argmax share). Prefill speed
+unchanged. Upstream PR draft: `/shared_nfs/rbrugaro/infx_k31_atom_v2/notes/CHUNKED_PREFILL_BUG.md` (needs user review
+before posting). Workaround without the patch: `CHUNK_DELTA_ATTN_FLASH_KDA_SEG=0`. Open: re-baseline scored C=64 on the
+fixed image; greedy first-token nondeterminism (separate, unexplained).
 
 Deferred upgrades and candidate items. Each one names what would close it.
 
