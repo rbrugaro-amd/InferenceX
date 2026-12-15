@@ -95,3 +95,7 @@ MegaMoEInternode test options, skip empty experts, live-row rail, deferred reap 
 | patch | what | upstream | candidate |
 |---|---|---|---|
 | mooncake-206d634-plus-pr5584.as-built.diff | HIP GEM allocator (`HipGemAllocator`) | kvcache-ai/Mooncake#5584 open; new head 48f01a89 reworks it (BACKLOG) | is upstream PR |
+
+## Tuned tables
+
+`tuned/decode/a8w8_bpreshuffle_tuned_gemm_kimik31kdainproj.csv`: FlyDSL rows for the KDA in_proj FP8 GEMM (N padded to 6400, K 7168) at exact M 5..90; the base tables only have power-of-two M, so M 65-90 fell back to a CK row tuned for M=128 (31 us -> 18 us a launch, -1.2 ms/step at B=18).

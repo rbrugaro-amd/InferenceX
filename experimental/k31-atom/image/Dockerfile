@@ -88,6 +88,7 @@ COPY tuned/ ${INFX_ROOT}/tuned/
 RUN set -eux; \
     cp -v ${INFX_ROOT}/tuned/prefill/a8w8_bpreshuffle_tuned_gemm_kimik31tp8prefill.csv \
           ${INFX_ROOT}/tuned/decode/a8w8_bpreshuffle_tuned_gemm_kimik31tp8decode.csv \
+          ${INFX_ROOT}/tuned/decode/a8w8_bpreshuffle_tuned_gemm_kimik31kdainproj.csv \
           /app/aiter-test/aiter/configs/model_configs/; \
     python3 -c "from aiter.jit.core import AITER_CONFIGS as C; print(C.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE)"; \
     rm -rf /tmp/aiter_configs
