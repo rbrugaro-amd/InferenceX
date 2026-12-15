@@ -1,0 +1,2 @@
+# Acceptance over generated length: full stack (image 70b9d7cd4), real verification, one long window (AL trend per MTP interval).
+acc_long | image | ATOM_K3_DSA_FLYDSL_MLA=1 ATOM_K3_AKR_ATTNRES_INPUT_FP8=1 ATOM_K3_KDA_FUSED_LAUNCH=num_warps=8 ATOM_K3_AKR_MOE_SLOT_FOLD=1 ATOM_DSPARK_MARKOV_BLOCK_ROW_CAP=16 | 8 | -

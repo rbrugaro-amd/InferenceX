@@ -135,6 +135,10 @@ run_arm() {  # <n> <name> <atom_src> <env> <bs> <prof_bs>
     if [ -z "$ACC" ] || awk -v a="$ACC" -v m="$GSM8K_MIN" 'BEGIN{exit !(a<m)}'; then say "$NAME: FATAL gsm8k ${ACC:-none} < $GSM8K_MIN"; return 1; fi
   fi
 
+  if [ -n "${PROBE:-}" ]; then  # e.g. PROBE=$BENCH/lp_probe.py: <ep> <model> <out.json>, before the prompts are prefilled
+    python3 -I $PROBE $EP "$SERVED" $AD/probe.json > $AD/probe.log 2>&1 || true; say "$NAME: probe $(tail -1 $AD/probe.log)"
+  fi
+
   local D="python3 -I $BENCH/decode_bench.py"
   maxb=$(printf '%s\n' $ABS $APROF | sort -n | tail -1)
   local COMMON=(--ep $EP --model "$SERVED" --prompts $PROMPTS)

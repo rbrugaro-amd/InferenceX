@@ -42,13 +42,13 @@ def set_arg(argv: list[str], flag: str, value: str | None) -> list[str]:
             takes_value = i + 1 < len(argv) and not argv[i + 1].startswith("--")
             i += 2 if takes_value else 1
             if value is not None and not done:
-                out += [flag, value]
+                out += [flag] + ([value] if value != "" else [])
                 done = True
             continue
         out.append(argv[i])
         i += 1
     if value is not None and not done:
-        out += [flag, value]
+        out += [flag] + ([value] if value != "" else [])
     return out
 
 

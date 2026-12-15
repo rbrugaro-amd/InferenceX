@@ -117,9 +117,10 @@ if [ -z "$JITM" ]; then  # keep this launch's AITER JIT builds for the next one
 fi
 out=$(curl -s -m 300 $EP/v1/completions -H 'Content-Type: application/json' -d "{\"model\":\"$MODEL\",\"prompt\":\"Question: What is 17*23?\\nAnswer:\",\"max_tokens\":16,\"temperature\":0}")
 say "smoke: $(echo "$out" | head -c 300)"
+if [ -n "${PROBE:-}" ]; then python3 -I $PROBE $EP $MODEL $RUN/probe.json > $RUN/probe.log 2>&1 || true; say "probe: $(tail -1 $RUN/probe.log)"; fi
 
 D="python3 -I $BENCH/decode_bench.py"; COMMON=(--ep $EP --model $MODEL --prompts $PROMPTS)
-DEC=(--log $L --k 4 --settle $SETTLE --max-tokens 8192 --temp none)
+DEC=(--log $L --k 4 --settle $SETTLE --max-tokens ${MAX_TOKENS:-8192} --temp none)
 maxb=$(printf '%s\n' $BS $([ "$PROF" = 1 ] && echo $PROF_BS) | sort -n | tail -1)
 $D pwarm "${COMMON[@]}" --n $maxb --conc 4 --out $RUN/pwarm.json > $RUN/bench_pwarm.log 2>&1 || { say "pwarm failed: $(tail -3 $RUN/bench_pwarm.log | tr '\n' ' ')"; exit 1; }
 say "$(tail -1 $RUN/bench_pwarm.log | cut -c1-220)"
