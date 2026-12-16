@@ -60,6 +60,9 @@ roles:
       OPUS_MLA_DCP1: null
       OPUS_MLA_ACTIVE: null
       # MegaMoEInternode NIC rings / per-QP atomic buffer in pinned host memory (was serve.sh's gcc + LD_PRELOAD).
+      # ATOM #4336 defaults workers to HSA_USERPTR_FOR_PAGED_MEM=0, which puts hipHostMalloc memory in GTT that the
+      # ionic NIC cannot pin (MoRI CQ creation and RCCL NET/IB registration fail with errno 14).
+      HSA_USERPTR_FOR_PAGED_MEM: "1"
       LD_PRELOAD: /opt/infx/lib/ringshim3.so
       MORI_SOCKET_IFNAME: ens3
       MORI_JIT_CACHE_DIR: /scratch/mori-jit
