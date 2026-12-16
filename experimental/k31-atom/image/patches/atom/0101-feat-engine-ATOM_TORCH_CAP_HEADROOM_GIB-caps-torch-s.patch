@@ -1,0 +1,267 @@
+From 744c6b1fc8cfeb071d304b26d0b99053e5de151c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Wed, 16 Dec 2026 00:53:00 +0000
+Subject: [PATCH] feat(engine): ATOM_TORCH_CAP_HEADROOM_GIB caps torch's
+ caching allocator, also under --enforce-eager (port of ROCm/ATOM#4375,
+ default off)
+
+Port of #4375's allocator cap (fc08a8887 + f29f71389: torch_reserved_cap.py,
+its test, the profiled activation floor). Upstream applies it only after
+CUDA-graph capture; the Kimi-K3.1 prefill runs --enforce-eager, so the cap is
+also applied after the eager KV-cache priming pass (warmup_kv_cache).
+
+On ROCm 10 the TP8/DCP8 prefill's torch reserve grows past the memory plan
+while serving (+1.8 GiB in its first 4 min of long prompts, non_torch flat),
+until the lazily allocated RCCL scratch finds nothing left
+(HSA_STATUS_ERROR_OUT_OF_RESOURCES). With H GiB set, the allocator frees its
+unused blocks at total - outside_torch - H instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/model_runner.py | 18 +++++++-
+ atom/utils/envs.py                |  9 ++++
+ atom/utils/torch_reserved_cap.py  | 68 +++++++++++++++++++++++++++++
+ docs/environment_variables.md     |  1 +
+ tests/test_torch_reserved_cap.py  | 72 +++++++++++++++++++++++++++++++
+ 5 files changed, 167 insertions(+), 1 deletion(-)
+ create mode 100644 atom/utils/torch_reserved_cap.py
+ create mode 100644 tests/test_torch_reserved_cap.py
+
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index e86f23a97..24f5ed5bb 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -175,6 +175,7 @@ from atom.utils import (
+     get_hf_text_config,
+     init_exit_handler,
+     resolve_obj_by_qualname,
++    torch_reserved_cap,
+     worker_process_name,
+ )
+ from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
+@@ -2672,6 +2673,9 @@ class ModelRunner:
+                 mixed_non_torch,
+                 (total - free) - torch.cuda.memory_reserved(),
+             )
++        # The activation high-water alone: what a torch cap must leave room for
++        # (`torch_reserved_cap`, ATOM_TORCH_CAP_HEADROOM_GIB).
++        self.profiled_activation_bytes = max(peak_torch - current, 0)
+         # A weight cache daemon's weights count here, as a disk load's would;
+         # what it holds beside them is left out (the headroom holds it).
+         non_torch = max(non_torch - daemon_load_extra(), 0)
+@@ -5782,6 +5786,7 @@ class ModelRunner:
+                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
+                 f"Consider reducing gpu_memory_utilization."
+             )
++        self._cap_torch_reserved()
+ 
+         return time.time() - start_time, self.capture_sizes, _pool_bytes
+ 
+@@ -5791,7 +5796,18 @@ class ModelRunner:
+         Rollout recapture repeats this pass: sleep may release both serving KV
+         and its free allocator cache, so the earlier priming cannot be reused.
+         """
+-        return warmup_mixed_cache(self)
++        primed = warmup_mixed_cache(self)
++        if self.enforce_eager:
++            # No graph capture follows: the engine is built now.
++            self._cap_torch_reserved()
++        return primed
++
++    def _cap_torch_reserved(self) -> None:
++        """ATOM_TORCH_CAP_HEADROOM_GIB (`torch_reserved_cap`)."""
++        torch_reserved_cap.apply(
++            envs.ATOM_TORCH_CAP_HEADROOM_GIB,
++            room=getattr(self, "profiled_activation_bytes", 0),
++        )
+ 
+     def _record_prefill_graphs(self) -> None:
+         """Record what a prefill replays: the model's token graphs, then the
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index f9b992f20..541b73644 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -333,6 +333,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_WARMUP_COLLECTIVES_MB": lambda: float(
+         os.getenv("ATOM_WARMUP_COLLECTIVES_MB", "64")
+     ),
++    # Once the engine is built, cap torch's caching allocator so the device
++    # keeps this many GiB free beside what lives outside torch: past it the
++    # allocator frees its unused blocks and retries, instead of growing its
++    # cache to the device's end (ROCm/ATOM#4375). 0 (default): no cap.
++    # Applied after CUDA-graph capture, and under --enforce-eager after the
++    # KV-cache priming pass (atom/utils/torch_reserved_cap.py).
++    "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
++        os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
++    ),
+     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
+     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
+     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
+diff --git a/atom/utils/torch_reserved_cap.py b/atom/utils/torch_reserved_cap.py
+new file mode 100644
+index 000000000..fe4138825
+--- /dev/null
++++ b/atom/utils/torch_reserved_cap.py
+@@ -0,0 +1,68 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Cap torch's caching allocator once the engine is built (`ATOM_TORCH_CAP_HEADROOM_GIB`).
++
++Serving grows the caching allocator past the memory plan: prefill temporaries the profile never ran (the DCP
++indexer plane, the row-parallel gathers, ...) come in sizes the cache cannot reuse, so it reserves more and keeps
++it. Unbounded, it stops only at the device's end, where it frees its cache and retries -- but RCCL, ROCr scratch
++and HIP graph allocations made then find nothing left, and hipMalloc near a full device can hang
++(LLM-Booster#564). A per-process fraction stops the cache that much earlier: past it the allocator frees its
++unused blocks and retries (an OOM error, not a hang, if live tensors alone pass it), so the device keeps
++`headroom` GiB beside what lives outside torch now.
++"""
++
++import logging
++
++logger = logging.getLogger("atom")
++
++GIB = 1 << 30
++
++
++def cap_fraction(
++    total: int, free: int, reserved: int, headroom: int, room: int = 0
++) -> float | None:
++    """The allocator fraction that leaves `headroom` bytes free beside the memory
++    outside torch now (``total - free - reserved``), or None when the cap would
++    not leave torch `room` bytes (the profiled activation peak; at least a GiB)
++    above what it has reserved already."""
++    outside = max(total - free - reserved, 0)
++    cap = total - outside - headroom
++    if cap < reserved + max(room, GIB):
++        return None
++    return cap / total
++
++
++def apply(headroom_gib: float, device=None, room: int = 0) -> float | None:
++    """Set the fraction for `headroom_gib` (0: off); return it, or None.
++    `room`: bytes torch must still be able to grow by (the activation peak)."""
++    if headroom_gib <= 0:
++        return None
++    import torch
++
++    free, total = torch.cuda.mem_get_info(device)
++    reserved = torch.cuda.memory_reserved(device)
++    fraction = cap_fraction(total, free, reserved, int(headroom_gib * GIB), room)
++    if fraction is None:
++        # A capture rerun (e.g. after a rollout wake) must not keep an older cap.
++        torch.cuda.set_per_process_memory_fraction(1.0, device)
++        logger.warning(
++            "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, free %.2f GiB "
++            "leave no %.2f GiB of activation room under it)",
++            headroom_gib,
++            reserved / GIB,
++            free / GIB,
++            max(room, GIB) / GIB,
++        )
++        return None
++    torch.cuda.set_per_process_memory_fraction(fraction, device)
++    logger.info(
++        "Torch allocator capped at %.2f GiB (%.4f of %.2f GiB): %.2f GiB stays free beside "
++        "the %.2f GiB outside torch (ATOM_TORCH_CAP_HEADROOM_GIB)",
++        fraction * total / GIB,
++        fraction,
++        total / GIB,
++        headroom_gib,
++        (total - free - reserved) / GIB,
++    )
++    return fraction
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index d39ef1f21..fd750fe06 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -893,6 +893,7 @@ rank configuration, deployment requirements, and registration lifetime.
+ | **ATOM_KV_EXTRA_RESERVE_GB** | float | 0 | GPU memory (GiB) held back from the KV cache budget on top of `gpu_memory_utilization`, for allocations that happen after KV sizing, such as RCCL's per-queue scratch under `HSA_NO_SCRATCH_RECLAIM=1`. |
+ | **ATOM_WARMUP_COLLECTIVES** | bool | 0 | Before KV sizing, run each collective (all-reduce on its custom, quick and RCCL paths, all-gather, reduce-scatter) on every parallel group and on every torch stream (current, default, the Normal and High pools), so the per-queue scratch RCCL kernels fault in under `HSA_NO_SCRATCH_RECLAIM=1` is held before `non_torch` is measured. Replaces a hand-set `ATOM_KV_EXTRA_RESERVE_GB`. |
+ | **ATOM_WARMUP_COLLECTIVES_MB** | float | 64 | Large size class (MiB) of `ATOM_WARMUP_COLLECTIVES`, big enough for RCCL to use its full channel count. |
++| **ATOM_TORCH_CAP_HEADROOM_GIB** | float | 0 | Once the engine is built, cap torch's caching allocator (`torch.cuda.set_per_process_memory_fraction`) so the device keeps this many GiB free beside the memory outside torch: past the cap the allocator frees its unused blocks and retries instead of growing to the device's end, where lazily allocated scratch (RCCL, ROCr) and hipMalloc then fail. Never below the profiled activation peak. Applied after graph capture, and under `--enforce-eager` after the KV-cache priming pass. From ROCm/ATOM#4375. |
+ 
+ ## Mooncake PD MLA landing
+ 
+diff --git a/tests/test_torch_reserved_cap.py b/tests/test_torch_reserved_cap.py
+new file mode 100644
+index 000000000..81c467934
+--- /dev/null
++++ b/tests/test_torch_reserved_cap.py
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""ATOM_TORCH_CAP_HEADROOM_GIB: the allocator fraction that keeps a headroom free."""
++
++import pytest
++
++from atom.utils import envs, torch_reserved_cap
++
++GIB = 1 << 30
++
++
++def test_the_cap_leaves_the_headroom_beside_what_is_outside_torch():
++    total, free, reserved = 288 * GIB, 34 * GIB, 228 * GIB  # 26 GiB outside torch
++    f = torch_reserved_cap.cap_fraction(total, free, reserved, 3 * GIB)
++    assert f * total == pytest.approx(total - 26 * GIB - 3 * GIB)
++
++
++def test_no_cap_when_torch_could_not_grow_by_a_gib():
++    total, free, reserved = 288 * GIB, 4 * GIB, 250 * GIB
++    assert torch_reserved_cap.cap_fraction(total, free, reserved, 3.5 * GIB) is None
++
++
++def test_off_by_default(monkeypatch):
++    monkeypatch.delenv("ATOM_TORCH_CAP_HEADROOM_GIB", raising=False)
++    assert envs.ATOM_TORCH_CAP_HEADROOM_GIB == 0
++    assert torch_reserved_cap.apply(envs.ATOM_TORCH_CAP_HEADROOM_GIB) is None
++
++
++def test_apply_sets_the_fraction(monkeypatch):
++    import torch
++
++    seen = {}
++    monkeypatch.setattr(
++        torch.cuda, "mem_get_info", lambda device=None: (34 * GIB, 288 * GIB)
++    )
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 228 * GIB)
++    monkeypatch.setattr(
++        torch.cuda,
++        "set_per_process_memory_fraction",
++        lambda fraction, device=None: seen.setdefault("f", fraction),
++    )
++    f = torch_reserved_cap.apply(3.0)
++    assert seen["f"] == f == pytest.approx((288 - 26 - 3) / 288)
++
++
++def test_no_cap_below_the_profiled_activation_peak():
++    """28 GiB of headroom at 0.95 leaves torch 2.16 GiB: a 10 GiB activation
++    peak would OOM at the first full-size prefill, so no cap is set."""
++    total, free, reserved = 288 * GIB, int(30.16 * GIB), int(232 * GIB)
++    assert torch_reserved_cap.cap_fraction(total, free, reserved, 28 * GIB) is not None
++    assert (
++        torch_reserved_cap.cap_fraction(total, free, reserved, 28 * GIB, 10 * GIB)
++        is None
++    )
++
++
++def test_a_refused_cap_lifts_an_earlier_one(monkeypatch):
++    import torch
++
++    seen = []
++    monkeypatch.setattr(
++        torch.cuda, "mem_get_info", lambda device=None: (4 * GIB, 288 * GIB)
++    )
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 250 * GIB)
++    monkeypatch.setattr(
++        torch.cuda,
++        "set_per_process_memory_fraction",
++        lambda fraction, device=None: seen.append(fraction),
++    )
++    assert torch_reserved_cap.apply(3.5) is None
++    assert seen == [1.0]
+-- 
+2.43.0
+
