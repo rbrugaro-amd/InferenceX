@@ -1,0 +1,12 @@
+name_suffix: -torchcap-ef-mns16
+roles:
+  prefill:
+    env:
+      ATOM_TORCH_CAP_HEADROOM_GIB: "4"
+  decode:
+    env:
+      ATOM_K3_AKR_MOE_EXPERTS_FIRST: "60"
+    args:
+      # The vLLM reference decodes run --max-num-seqs 16; ours ran 18 (R13h). Full-load per-request ITL follows the
+      # largest batch: same node, scored mode, B=18 costs ~2 ms/step over vLLM's B=16 (bench/decode matrix_hib).
+      max-num-seqs: 16
