@@ -1,0 +1,10 @@
+name_suffix: -torchcap-ef
+roles:
+  prefill:
+    env:
+      ATOM_TORCH_CAP_HEADROOM_GIB: "4"
+  decode:
+    env:
+      # MoE experts-first issue order (patches 0098/0099): -0.3..-1.3 ms/step at B >= 12 standalone; the C=64 P90 tail
+      # sits in the full-load steps (notes/itltail in the workspace). b6's hour with it lost a decode to preemption.
+      ATOM_K3_AKR_MOE_EXPERTS_FIRST: "60"
