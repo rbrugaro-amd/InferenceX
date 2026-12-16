@@ -1,0 +1,80 @@
+From 01e7fb1cd2c23fdf2f7734e0d05f4906416bc1ca Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Tue, 15 Dec 2026 12:59:22 +0000
+Subject: [PATCH 98/99] perf(kimi-k3): akr MoE captures the routed experts
+ before the shared branch (ATOM_K3_AKR_MOE_EXPERTS_FIRST, default off)
+
+Clean AgentX B=8 and B=18 traces: every MoE layer's moe_experts starts
+0.1 us after the shared branch's input quant ends (5.6 us after the latent
+down), i.e. the experts -- the critical branch at both B (the shared branch
+ends 47 / 98 us before the tail) -- wait on the side stream's first kernel.
+Record the fork event, launch the experts on the current stream first,
+then fork the shared branch from the event. Same dependencies; only the
+capture order changes. Default off.
+
+UNTESTED on GPU (written on a login node).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/models/kimi_k3/akr_moe.py | 34 +++++++++++++++++++++++++++-------
+ 1 file changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/atom/models/kimi_k3/akr_moe.py b/atom/models/kimi_k3/akr_moe.py
+index 444d1067e..ff40f3650 100644
+--- a/atom/models/kimi_k3/akr_moe.py
++++ b/atom/models/kimi_k3/akr_moe.py
+@@ -59,6 +59,12 @@ def slot_fold_enabled() -> bool:
+     return os.environ.get("ATOM_K3_AKR_MOE_SLOT_FOLD", "0") == "1"
+ 
+ 
++def experts_first_enabled() -> bool:
++    """ATOM_K3_AKR_MOE_EXPERTS_FIRST (default off): issue the routed experts
++    before forking the shared-expert branch onto the side stream."""
++    return os.environ.get("ATOM_K3_AKR_MOE_EXPERTS_FIRST", "0") == "1"
++
++
+ def max_rows() -> int:
+     """Rows up to which a layer runs the chain (``ATOM_K3_AKR_MOE_MAX_M``, 1 .. 192;
+     default 192)."""
+@@ -229,16 +235,30 @@ class LayerChain:
+         # sensitive kernel (and the router) never run beside them (as vLLM)
+         current = torch.cuda.current_stream()
+         alt = moe.alt_stream
+-        if alt is not None:
+-            alt.wait_stream(current)
++        fold = slot_fold_enabled() and m <= SLOT_FOLD_MAX_M
++        if alt is not None and experts_first_enabled():
++            # ATOM_K3_AKR_MOE_EXPERTS_FIRST: capture the routed experts before
++            # the shared branch. Captured second, the experts started only when
++            # the shared branch's first kernel (its 5 us input quant) ended:
++            # 5.6 us after the latent down at B=8 and B=18, every MoE layer.
++            fork = torch.cuda.Event()
++            fork.record(current)
++            routed = lib.mxfp4_moe_experts(
++                codes, scales, self.weights, sort, reduce=not fold
++            )
++            alt.wait_event(fork)
+             with torch.cuda.stream(alt):
+                 shared = moe.shared_experts(x)
+         else:
+-            shared = moe.shared_experts(x)
+-        fold = slot_fold_enabled() and m <= SLOT_FOLD_MAX_M
+-        routed = lib.mxfp4_moe_experts(
+-            codes, scales, self.weights, sort, reduce=not fold
+-        )
++            if alt is not None:
++                alt.wait_stream(current)
++                with torch.cuda.stream(alt):
++                    shared = moe.shared_experts(x)
++            else:
++                shared = moe.shared_experts(x)
++            routed = lib.mxfp4_moe_experts(
++                codes, scales, self.weights, sort, reduce=not fold
++            )
+         if alt is not None:
+             # join before the 8-rank tail kernel spins: no aux-stream kernel may
+             # be in flight beside it (co-residency), and it reads ``shared``
+-- 
+2.43.0
+

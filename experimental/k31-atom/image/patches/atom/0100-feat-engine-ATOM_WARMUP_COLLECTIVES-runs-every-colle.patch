@@ -1,0 +1,365 @@
+From 539cec84aca95f7f555e246f2ee0e64609ef728c Mon Sep 17 00:00:00 2001
+From: Rita Brugarolas Brufau
+ <rbrugaro@crsuse2-slog-005.us-east2-a.compute.internal>
+Date: Wed, 16 Dec 2026 00:24:42 +0000
+Subject: [PATCH] feat(engine): ATOM_WARMUP_COLLECTIVES runs every collective
+ on every stream before KV sizing (default off)
+
+Under HSA_NO_SCRATCH_RECLAIM=1 ROCr gives each HW queue its scratch on the
+first dispatch that needs it; RCCL's generic kernel takes 1 KiB/lane, up to
+~0.5 GiB per queue. On ROCm 10 the prefill hit that first time on a queue
+after get_num_blocks() had measured non_torch, and died with
+HSA_STATUS_ERROR_OUT_OF_RESOURCES in ncclDevKernel_Generic_1 once KV filled
+the device (ATOM_KV_EXTRA_RESERVE_GB was the stopgap).
+
+With the flag, warmup_model() first runs all-reduce (custom, quick and RCCL
+paths), reduce-scatter and all-gather (custom and RCCL) at a small and a
+full-channel size on each multi-rank group, on the current and default
+streams and on each of torch's 32 Normal and 32 High pool streams, one
+stream at a time. Their scratch then lands in non_torch and the budget
+holds it back. ATOM_WARMUP_COLLECTIVES_MB (64) sets the large size.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ atom/model_engine/collective_warmup.py | 148 +++++++++++++++++++++++++
+ atom/model_engine/model_runner.py      |   4 +
+ atom/utils/envs.py                     |   7 ++
+ docs/environment_variables.md          |   2 +
+ tests/test_collective_warmup.py        | 117 +++++++++++++++++++
+ 5 files changed, 278 insertions(+)
+ create mode 100644 atom/model_engine/collective_warmup.py
+ create mode 100644 tests/test_collective_warmup.py
+
+diff --git a/atom/model_engine/collective_warmup.py b/atom/model_engine/collective_warmup.py
+new file mode 100644
+index 000000000..83f5e49ad
+--- /dev/null
++++ b/atom/model_engine/collective_warmup.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 ATOM Project Contributors
++"""ATOM_WARMUP_COLLECTIVES: fault in the scratch of every collective before
++the KV cache is sized.
++
++ROCr gives each HW queue its scratch the first time a dispatch on that queue
++needs it, and with `HSA_NO_SCRATCH_RECLAIM=1` keeps it. RCCL's generic kernel
++takes 1 KiB per lane, so the first collective a queue serves allocates up to
++~0.5 GiB there. Such a first hit can come long after `get_num_blocks()`
++measured `non_torch`, on a side stream the warmup forward never used, and then
++fails with HSA_STATUS_ERROR_OUT_OF_RESOURCES once KV fills the device.
++
++This runs every collective the model can issue (all-reduce over its custom,
++quick and RCCL paths, all-gather and reduce-scatter, custom and RCCL) on each
++parallel group, on every stream a torch caller can get: the current and
++default streams and each stream of torch's Normal and High priority pools
++(`torch.cuda.Stream()` hands those out round-robin; ProcessGroupNCCL takes its
++streams from them too). Each queue those streams sit on then holds its scratch
++before `non_torch` is measured, so the budget counts it.
++"""
++
++from __future__ import annotations
++
++import logging
++import time
++
++import torch
++
++from atom.utils import envs
++
++logger = logging.getLogger("atom")
++
++# torch's per-device, per-priority stream pool size (kStreamsPerPool).
++TORCH_STREAM_POOL_SIZE = 32
++# Small enough for the custom / quick all-reduce paths.
++SMALL_BYTES = 64 << 10
++_skipped: set = set()
++
++
++def _groups() -> list:
++    """The initialized multi-rank groups with a device communicator, in an
++    order every rank shares."""
++    from aiter.dist import parallel_state as ps
++
++    out, seen = [], set()
++    for name in ("tp", "dcp", "pcp", "ep", "dp", "pp"):
++        try:
++            g = getattr(ps, f"get_{name}_group")()
++        except Exception:  # noqa: BLE001 - group not initialized in this setup
++            continue
++        if g is None or g.world_size <= 1 or g.unique_name in seen:
++            continue
++        if getattr(g, "device_communicator", None) is None:
++            continue
++        seen.add(g.unique_name)
++        out.append(g)
++    return out
++
++
++def warmup_streams(device) -> list[torch.cuda.Stream]:
++    """The current and default streams and every stream of torch's pools at
++    the Normal and High priorities, without duplicates."""
++    streams = [torch.cuda.current_stream(device), torch.cuda.default_stream(device)]
++    _, high = torch.cuda.Stream.priority_range()
++    for priority in sorted({0, high}):
++        for _ in range(TORCH_STREAM_POOL_SIZE):
++            streams.append(torch.cuda.Stream(device, priority=priority))
++    out, seen = [], set()
++    for s in streams:
++        if s.cuda_stream not in seen:
++            seen.add(s.cuda_stream)
++            out.append(s)
++    return out
++
++
++def _collectives(group, large_bytes: int, dtype: torch.dtype, device) -> None:
++    """One of each collective the model issues on `group`, at a size for the
++    custom / quick paths and at one that takes RCCL at its full channel count."""
++    ws = group.world_size
++    esz = torch.empty((), dtype=dtype).element_size()
++    for nbytes in (SMALL_BYTES, large_bytes):
++        # Rows divisible by the world size, 7168-wide like the hidden state.
++        cols = 7168
++        rows = max(ws, (nbytes // (esz * cols)) // ws * ws)
++        x = torch.ones(rows, cols, dtype=dtype, device=device)
++        part = x[: rows // ws]
++        ops = (
++            ("all_reduce", lambda: group.all_reduce(x)),
++            ("all_reduce/prefill", lambda: group.all_reduce(x, prefill_support=True)),
++            ("reduce_scatter/custom", lambda: group.reduce_scatter_tensor(x, True, 0)),
++            ("reduce_scatter/rccl", lambda: group.reduce_scatter_tensor(x, False, 0)),
++            ("all_gather/custom", lambda: group.all_gather(part, True, 0)),
++            ("all_gather/rccl", lambda: group.all_gather(part, False, 0)),
++            ("all_gather/rccl-last", lambda: group.all_gather(part, False, -1)),
++        )
++        for name, op in ops:
++            # Shapes are the same on every rank, so a path that rejects one
++            # rejects it everywhere and no rank is left in a collective.
++            try:
++                op()
++            except Exception as e:  # noqa: BLE001
++                key = (group.unique_name, name, nbytes)
++                if key not in _skipped:
++                    _skipped.add(key)
++                    logger.info(
++                        "ATOM_WARMUP_COLLECTIVES: %s %s at %d B skipped: %s",
++                        group.unique_name, name, nbytes, e,
++                    )
++
++
++def _non_torch_bytes() -> int:
++    free, total = torch.cuda.mem_get_info()
++    return max((total - free) - torch.cuda.memory_reserved(), 0)
++
++
++def warmup_collectives(device, dtype: torch.dtype = torch.bfloat16) -> None:
++    """Run each group's collectives once on every stream (see module doc).
++    No-op unless ATOM_WARMUP_COLLECTIVES=1."""
++    if not envs.ATOM_WARMUP_COLLECTIVES:
++        return
++    groups = _groups()
++    if not groups:
++        return
++    t0 = time.perf_counter()
++    large_bytes = int(envs.ATOM_WARMUP_COLLECTIVES_MB * (1 << 20))
++    torch.cuda.synchronize(device)
++    before = _non_torch_bytes()
++    streams = warmup_streams(device)
++    for s in streams:
++        with torch.cuda.stream(s):
++            for g in groups:
++                _collectives(g, large_bytes, dtype, device)
++        # One stream at a time: collectives in flight on two streams of one
++        # communicator could interleave differently across ranks.
++        torch.cuda.synchronize(device)
++    torch.cuda.empty_cache()
++    after = _non_torch_bytes()
++    logger.info(
++        "ATOM_WARMUP_COLLECTIVES: %d groups (%s) x %d streams in %.1fs, "
++        "non_torch %.2f -> %.2f GiB (+%.2f)",
++        len(groups),
++        ",".join(g.unique_name for g in groups),
++        len(streams),
++        time.perf_counter() - t0,
++        before / (1 << 30),
++        after / (1 << 30),
++        (after - before) / (1 << 30),
++    )
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index e1417ed55..e86f23a97 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -63,6 +63,7 @@ from atom.kv_transfer.disaggregation import (
+ )
+ from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
++from atom.model_engine.collective_warmup import warmup_collectives
+ from atom.model_engine.compute_stream import (
+     enter_compute_stream,
+     pool_fallback_stream,
+@@ -1780,6 +1781,9 @@ class ModelRunner:
+ 
+     def warmup_model(self):
+         start_time = time.time()
++        # Before the forward and the peak reset: its temporaries stay out of
++        # peak_torch, and its scratch lands in non_torch.
++        warmup_collectives(self.device)
+         torch.cuda.empty_cache()
+         torch.cuda.reset_peak_memory_stats()
+         max_model_len = self.config.max_model_len
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index e50dbfa12..f9b992f20 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -326,6 +326,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # GPU memory (GiB) held back from the KV cache budget, for allocations made
+     # after KV sizing (RCCL per-queue scratch under HSA_NO_SCRATCH_RECLAIM=1).
+     "ATOM_KV_EXTRA_RESERVE_GB": lambda: float(os.getenv("ATOM_KV_EXTRA_RESERVE_GB", "0")),
++    # Run every collective once on each parallel group and on every torch
++    # stream before KV sizing, so RCCL's per-queue scratch is allocated (and
++    # counted in non_torch) first. Default 0. Large size class in MiB.
++    "ATOM_WARMUP_COLLECTIVES": lambda: _flag_env("ATOM_WARMUP_COLLECTIVES", "0"),
++    "ATOM_WARMUP_COLLECTIVES_MB": lambda: float(
++        os.getenv("ATOM_WARMUP_COLLECTIVES_MB", "64")
++    ),
+     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
+     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
+     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 261116acc..d39ef1f21 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -891,6 +891,8 @@ rank configuration, deployment requirements, and registration lifetime.
+ | **ATOM_PD_EARLY_T0_HANDOFF** | bool | 0 | Read on a P/D prefill (`kv_producer`) that defers output (`ATOM_PD_PRODUCER_DEFER_OUTPUT=1` for a recurrent-state model such as Kimi-K3, or any paged producer), PP=1; anywhere else it stays off with a warning. Under deferred output a handoff request whose last prompt chunk ran in forward k is held for its first token (T0) and finishes, so P answers the router, only with forward k+1's reply: on a prefill whose host waits for the GPU while it prepares forward k+1, that is forward k+1's whole launch after forward k ended (0.2-0.6 s on Kimi-K3.1 TP8 prefill steps). With 1, TP rank 0 sends forward k's final-chunk ids to the engine as soon as their device-to-host copy lands (a thread waiting on the copy's event), and the engine finishes the held handoff requests among them while forward k+1 runs. The runner's deferred ids, the KV/state source registration (next scheduling pass's connector metadata, state copy behind the final chunk's forward) and the Mooncake send are unchanged; only a held P/D handoff request with no logprobs whose T0 is its whole budget is finished early, every other id keeps the normal path. Not with a drafter that proposes on P, PP, or a step-override model. Counters: one `[PD-EARLY-T0]` line a minute (requests finished early, T0-on-host to answer-queued ms, ids dropped). |
+ | **ATOM_PD_EARLY_T0_REGISTER** | bool | 0 | Needs `ATOM_PD_EARLY_T0_HANDOFF=1`. A request that the early T0 finishes also has its source (prompt blocks, SWA ring and state slot) registered on every TP worker at once, instead of with the next scheduling pass's connector metadata: the scheduler's connector hands the queued registration over (`take_early_saves`; Mooncake, TP-TP, legacy relay, not chunked, not `ATOM_PD_SEND_PROCESS`) and drops it from the next metadata, the engine sends it on a per-worker side channel, and each worker's side thread waits for the final chunk's forward to end on the GPU (`_final_chunk_ready`, else a device-wide wait) before `cache_saved_prefills`. So D's write request, which reaches P earlier with the early answer, no longer waits in `_wait_for_prefill_data` for the next metadata (≈ one forward launch). Off with a warning when a TP rank is on another node (no side channel). `registered_total` on the `[PD-EARLY-T0]` line counts them. |
+ | **ATOM_KV_EXTRA_RESERVE_GB** | float | 0 | GPU memory (GiB) held back from the KV cache budget on top of `gpu_memory_utilization`, for allocations that happen after KV sizing, such as RCCL's per-queue scratch under `HSA_NO_SCRATCH_RECLAIM=1`. |
++| **ATOM_WARMUP_COLLECTIVES** | bool | 0 | Before KV sizing, run each collective (all-reduce on its custom, quick and RCCL paths, all-gather, reduce-scatter) on every parallel group and on every torch stream (current, default, the Normal and High pools), so the per-queue scratch RCCL kernels fault in under `HSA_NO_SCRATCH_RECLAIM=1` is held before `non_torch` is measured. Replaces a hand-set `ATOM_KV_EXTRA_RESERVE_GB`. |
++| **ATOM_WARMUP_COLLECTIVES_MB** | float | 64 | Large size class (MiB) of `ATOM_WARMUP_COLLECTIVES`, big enough for RCCL to use its full channel count. |
+ 
+ ## Mooncake PD MLA landing
+ 
+diff --git a/tests/test_collective_warmup.py b/tests/test_collective_warmup.py
+new file mode 100644
+index 000000000..0176949eb
+--- /dev/null
++++ b/tests/test_collective_warmup.py
+@@ -0,0 +1,117 @@
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 ATOM Project Contributors
++"""ATOM_WARMUP_COLLECTIVES runs each collective on every group and stream,
++one stream at a time, and is a no-op when off."""
++
++import contextlib
++import sys
++import types
++
++import pytest
++import torch
++
++from atom.model_engine import collective_warmup as cw
++
++
++class _Group:
++    def __init__(self, name, ws, calls, fail=()):
++        self.unique_name, self.world_size = name, ws
++        self.device_communicator = object()
++        self.calls, self.fail = calls, fail
++
++    def _rec(self, op, t):
++        self.calls.append((self.unique_name, op, tuple(t.shape)))
++        if op in self.fail:
++            raise RuntimeError("unsupported")
++
++    def all_reduce(self, x, prefill_support=False):
++        self._rec("ar_prefill" if prefill_support else "ar", x)
++
++    def reduce_scatter_tensor(self, x, use_custom=True, dim=0):
++        assert x.shape[dim] % self.world_size == 0
++        self._rec("rs_custom" if use_custom else "rs", x)
++
++    def all_gather(self, x, use_custom=False, dim=-1):
++        self._rec(f"ag_{'custom' if use_custom else 'rccl'}_{dim}", x)
++
++
++class _Stream:
++    def __init__(self, sid):
++        self.cuda_stream = sid
++
++
++@pytest.fixture
++def fake(monkeypatch):
++    calls, events = [], []
++    tp = _Group("tp:0", 8, calls, fail=("ag_custom_0",))
++    dcp = _Group("dcp:0", 8, calls)
++    single = _Group("dp:0", 1, calls)
++    ps = types.SimpleNamespace(
++        get_tp_group=lambda: tp,
++        get_dcp_group=lambda: dcp,
++        get_pcp_group=lambda: (_ for _ in ()).throw(AssertionError("no pcp")),
++        get_ep_group=lambda: tp,  # same group under another getter: once
++        get_dp_group=lambda: single,
++        get_pp_group=lambda: single,
++    )
++    dist = types.ModuleType("aiter.dist")
++    dist.parallel_state = ps
++    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
++    monkeypatch.setitem(sys.modules, "aiter.dist", dist)
++    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
++
++    pool = {0: iter(range(1000)), -1: iter(range(1000))}
++
++    def stream(device=None, priority=0):
++        # torch's pool hands out 32 streams per priority round-robin.
++        base = 1000 if priority < 0 else 500
++        return _Stream(base + next(pool[priority]) % 32)
++
++    stream.priority_range = staticmethod(lambda: (0, -1))
++    monkeypatch.setattr(torch.cuda, "Stream", stream)
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda d=None: _Stream(7))
++    monkeypatch.setattr(torch.cuda, "default_stream", lambda d=None: _Stream(0))
++    def enter(s):
++        events.append(("enter", s.cuda_stream))
++        return contextlib.nullcontext()
++
++    monkeypatch.setattr(torch.cuda, "stream", enter)
++    monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: events.append(("sync",)))
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (10 << 30, 100 << 30))
++    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 80 << 30)
++    monkeypatch.setenv("ATOM_WARMUP_COLLECTIVES_MB", "1")
++    cw._skipped.clear()
++    return calls, events
++
++
++def test_off_by_default(fake, monkeypatch):
++    calls, events = fake
++    monkeypatch.delenv("ATOM_WARMUP_COLLECTIVES", raising=False)
++    cw.warmup_collectives("cpu")
++    assert calls == [] and events == []
++
++
++def test_every_group_stream_and_op(fake, monkeypatch):
++    calls, events = fake
++    monkeypatch.setenv("ATOM_WARMUP_COLLECTIVES", "1")
++    cw.warmup_collectives("cpu")
++    entered = [e[1] for e in events if e[0] == "enter"]
++    # current + default + 32 Normal + 32 High, each once.
++    assert len(entered) == len(set(entered)) == 66
++    # Each stream entry is followed by a device sync before the next one.
++    kinds = [e[0] for e in events]
++    assert kinds[0] == "sync" and kinds[1:] == ["enter", "sync"] * 66
++    groups = {c[0] for c in calls}
++    assert groups == {"tp:0", "dcp:0"}  # single-rank and failing getters skipped
++    ops = {c[1] for c in calls}
++    assert ops == {
++        "ar", "ar_prefill", "rs_custom", "rs",
++        "ag_custom_0", "ag_rccl_0", "ag_rccl_-1",
++    }
++    # Two size classes per op, per group, per stream.
++    assert len(calls) == 66 * 2 * 2 * 7
++    shapes = {c[2] for c in calls if c[1] == "ar"}
++    assert len(shapes) == 2 and all(s[0] % 8 == 0 for s in shapes)
++    # A rejected path is skipped (and logged once), the rest still run.
++    assert len(cw._skipped) == 2
+-- 
+2.43.0
+
