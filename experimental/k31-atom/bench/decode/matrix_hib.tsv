@@ -1,0 +1,2 @@
+# High-B same-node ATOM (image 04f5ac13c, recipe point) vs vLLM, scored mode, AgentX chat; run by scratch/dprof/chain_hib.sh.
+a1 | image | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR= | 18 20 24 | -
