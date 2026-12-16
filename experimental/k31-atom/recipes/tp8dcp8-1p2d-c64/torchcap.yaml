@@ -1,0 +1,11 @@
+name_suffix: -torchcap
+roles:
+  prefill:
+    env:
+      # Recipe reserve (2 GiB) plus a cap on torch's caching allocator instead of the 4 GiB reserve: run 20261216T0139Z's
+      # memlog put the growth in torch's reserved pool (+6-9.5 GiB, allocated +0.8) beside ~2.4 GiB runtime scratch.
+      ATOM_TORCH_CAP_HEADROOM_GIB: "4"
+      INFX_MEMLOG_S: "30"
+  decode:
+    env:
+      INFX_MEMLOG_S: "30"
