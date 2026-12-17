@@ -1,0 +1,20 @@
+name_suffix: -torchcap-ef-mns16-ca
+frontend:
+  args:
+    # round_robin (20261216T2359Z) halved the decode imbalance (6.25 -> ~4.4 requests) but stays blind to load.
+    # cache_aware routes to the least-loaded decode (router request count) whenever loads differ by >= 2
+    # (max - min > abs and max > min * rel), else by prefix affinity. Only decode uses cache_aware (prefill: dp_sticky).
+    decode-policy: cache_aware
+    balance-abs-threshold: 1
+    balance-rel-threshold: 1.0
+roles:
+  prefill:
+    env:
+      ATOM_TORCH_CAP_HEADROOM_GIB: "4"
+    args:
+      max-num-batched-tokens: 18432
+  decode:
+    env:
+      ATOM_K3_AKR_MOE_EXPERTS_FIRST: "60"
+    args:
+      max-num-seqs: 16

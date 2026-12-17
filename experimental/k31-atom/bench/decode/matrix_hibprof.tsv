@@ -1,0 +1,2 @@
+# ATOM decode traces at B=18 and B=20 (step 18 -> 20 is ~3 ms on ATOM vs ~2 ms on vLLM; HIB_2026-12-16.md).
+p1 | image | ATOM_SPEC_LOSSLESS_SAMPLING= @arg=--spec-decode-acceptance-length:3.363 ATOM_TORCH_PROFILER_DIR=/logs/torch_prof @mount=/mnt/m2m_nobackup/rbrugaro/infx_k31_v2/dprof/hibprof:/logs/torch_prof | 18 20 | 18 20
