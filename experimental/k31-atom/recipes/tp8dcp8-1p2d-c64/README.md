@@ -41,3 +41,29 @@ Results: `<run>/results/*_conc64.json` (`request_metrics.throughput.per_gpu.tota
 Experiment overrides used on the way (`bundle*.yaml`, `scratch-headroom.yaml`, `patches/*.py` per-node A/B plan
 patches passed as `PLAN_PATCH`). The recipe point already contains the bundle3 settings plus the 0.95 / 2 GiB memory
 reserve; use `LOCAL_OVERRIDE=none` to run it.
+
+## Best results and how to reproduce them (image `...-04f5ac13c`)
+
+Scored hours on Spur (24 x MI355X), all with the base recipe point plus one overlay from this folder. The rendered
+server plans of these runs were re-rendered from this branch on 2026-12-18: identical except the weight paths.
+
+| overlay (`LOCAL_OVERRIDE=`) | tok/s/GPU | P90 intvty | TTFT mean | run |
+|---|---:|---:|---:|---|
+| `torchcap-ef.yaml` (torch-allocator cap 4 GiB + decode MoE experts-first) | **15,348** | 98.69 | 3.09 s | 20261216T1826Z |
+| `torchcap-ef-mns16.yaml` (+ decode max-num-seqs 16, vLLM's value) | 15,079 | 102.52 | 3.62 s | 20261216T2124Z |
+| `torchcap-ef-mns16-rr.yaml` (+ decode round_robin, prefill budget 18432) | 15,009 | **102.86** | 3.84 s | 20261216T2359Z |
+| vLLM reference (Spur repro) | 15,697 | 102.89 | 2.63 s | v1 20261211T0214Z |
+
+Run the scored hour as above with `LOCAL_OVERRIDE=$PWD/experimental/k31-atom/recipes/tp8dcp8-1p2d-c64/<overlay>` and
+`IMAGE=rocm/mlperf-inference:infx-k31-atom-nightly_202612131458-rocm10.0-04f5ac13c`. Client: `agentx-harness==1.0.14`
+(`inferencex-e2e/infx/bench/agentic/requirements.txt`), dataset `semianalysisai/cc-traces-weka-062126` snapshot
+`23f152f6f0f9399a85901b89a6458def0ef16729`.
+
+Weights (what the site env's `MODEL_PATH` / `MODEL_MAP` must point at):
+
+- Target: `moonshotai/Kimi-K3.1-Pro`. Revisions d9e99b07 / 80aff651 / c51ef076 differ only in `encoding_k3.py`; the
+  runs above used a local copy that is gone; 80aff651's encoder is the likely match (`models/Kimi-K3.1-Pro-80aff651`
+  in the Spur workspace = HF-cache weights + that encoder).
+- Drafter: `Inferact/Kimi-K3.1-Pro-DSpark` main (50f5a10c, sliding-window drafter, `model.safetensors` sha256
+  83a4f35d...). NOT `Inferact/Kimi-K3.1-Pro-DSpark-preview` (full-attention, paged draft KV): with it the P/D prefill's
+  prefix reuse collapses (prompt tokens cached at first prefill schedule ~7 % instead of ~70-80 %).
