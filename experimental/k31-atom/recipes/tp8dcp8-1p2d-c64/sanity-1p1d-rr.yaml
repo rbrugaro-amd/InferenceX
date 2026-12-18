@@ -1,0 +1,10 @@
+# sanity-1p1d.yaml with decode-policy round_robin: the recipe's power_of_two needs at least two decode workers.
+name_suffix: -sanity-1p1d-rr
+duration: 900
+conc: 32
+roles:
+  decode:
+    nodes: 1
+frontend:
+  args:
+    decode-policy: round_robin
