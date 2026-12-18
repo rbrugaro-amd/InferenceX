@@ -1,0 +1,91 @@
+# ep-2p8-1d16-c256.yaml with the PP8 prefill chunk budget at 16384.
+# C=256 point of ep-2p8-1d16-c384.yaml (v1 C=384 was dominated by the C=128 1P1D point: cache-tier collapse, TTFT 86 s).
+name_suffix: -ep-v2-2p8-1d16-c256-mnbt16k
+conc: 256
+duration: 3600
+roles:
+  prefill:
+    nodes: 2
+    env:
+      # Wins over ATOM_PP_LAYER_PARTITION=kv_balanced (recipe base), as in the old run: the DSpark GQA tap of layer L
+      # needs L+1 on the same stage (kimi_k3_dspark_gqa.target_aux_capture_spec).
+      VLLM_PP_LAYER_PARTITION: "12,12,12,12,12,12,12,9"
+      # ROCm/ATOM#4373 (ours, open) head; the old run had its earlier cut 1adc57412+a8cb93326.
+      ATOM_DSA_PREFILL_DENSE_HIP: "1"
+      AITER_MLA_USE_OPUS: "1"
+      ATOM_MLA_PREFILL_DEVICE_PLAN: "1"
+      # Re-implemented on upstream #3700's one-LRU store (was REFRESH_FIRST_RESTORE=0 + DEMOTE=1 pre-#3700). A/B it:
+      # #3700 already demotes a predecessor when its successor is restored.
+      ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE: "1"
+      ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE: null     # removed (superseded by #3700)
+      ATOM_PP_STATE_CHECKPOINT_SLOTS: "256"
+      ATOM_PD_PREBUILD_RAILS: null                          # upstream registers all matched rails at start-up
+      OFFLOAD_SKIP_DRAFT_PAGES: null                        # inert with the window-ring drafter (no paged draft pool)
+      ATOM_AUTO_NUMA_BIND: null                             # removed upstream; ATOM_NUMA_BIND/NODE stay (recipe base)
+      # GTT-backed LMCache KV + KDA-state CPU tier, as the old run (96 GB/rank: every rank's pool lands on NUMA 0).
+      # #4336 (in the image) moved runners off userptr host memory; keep the HSA env until a run shows it is not needed.
+      HSA_USERPTR_FOR_PAGED_MEM: "0"
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_NUMA_MODE: null
+      LMCACHE_LOCAL_CPU: "True"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "96"
+      LMCACHE_CHUNK_SIZE: "1024"
+      OFFLOAD_STATE_CPU_SIZE: "16"
+      OFFLOAD_LOAD_WORKERS: "1"
+      ATOM_OFFLOAD_POOL_STAGE_WEIGHTS: "1,1,1,1,1,1,1,1"
+      # Measured on HIP 7.2.4 (stage 4/5 saves stuck behind the forward). ROCm 10 HIP may ignore stream priority
+      # (DEBUG_HIP_IGNORE_STREAM_PRIORITY): check [OFFLOAD-SAVE-PROF] queue_ms before trusting it.
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      OFFLOAD_PROFILE: "1"
+      ATOM_CAUSAL_CONV1D_TILE: "32x512"
+      # Old run: endpoints k3pd 0204 blocking copy (unconditional there). Unset = upstream non-blocking.
+      ATOM_K3_NUM_ACC_ASYNC: blocking
+      # Not in the old run (recipe base added it since): mirror the measured config; A/B separately.
+      ATOM_SPEC_LOSSLESS_SAMPLING: null
+    args:
+      max-num-seqs: 128
+      # Prefill-bound at C=256 (queues up to ~90, TTFT ~10 s, notes C256_ANALYSIS_2026-12-18.md). Base is 8192; the
+      # PP8 prefill is eager (required for PP > 1), so twice the tokens per step halves the per-step host and PP
+      # hand-off cost. The tuned PP8 a8w8 rows cover M 8192-18432.
+      max-num-batched-tokens: 16384
+      extra-kv-connectors:
+        - {kv_connector: lmcache_offload, kv_role: offload}
+  decode:
+    nodes: 2
+    env:
+      # aiter infx/v2/aiter-ep tgemm row-strided A + ATOM 41356552f; bitwise.
+      ATOM_K3_KDA_F_A_STRIDED: "1"
+      ATOM_K3_DSPARK_FUSED_RING_PREP: "1"
+      ATOM_K3_NUM_ACC_ASYNC: blocking
+      ATOM_SPEC_LOSSLESS_SAMPLING: null
+      # The old runs set ATOM_OPUS_MLA=1 + OPUS_MLA_DCP1/ACTIVE (private endpoints hook), but it never engaged: K3.1's MLA
+      # builder is sparse (DSA), which the hook skips (no [opus-mla] line in their logs). ATOM_OPUS_MLA now selects the
+      # public #2961 flat-row decode, which skips DSA too: leave it off. The decode MLA kernel that ran is aiter's own
+      # opus path, AITER_MLA_USE_OPUS=1 (recipe base, kept).
+      ATOM_OPUS_MLA: null
+      OPUS_MLA_DCP1: null
+      OPUS_MLA_ACTIVE: null
+      # MegaMoEInternode NIC rings / per-QP atomic buffer in pinned host memory (was serve.sh's gcc + LD_PRELOAD).
+      # ATOM #4336 defaults workers to HSA_USERPTR_FOR_PAGED_MEM=0, which puts hipHostMalloc memory in GTT that the
+      # ionic NIC cannot pin (MoRI CQ creation and RCCL NET/IB registration fail with errno 14).
+      HSA_USERPTR_FOR_PAGED_MEM: "1"
+      LD_PRELOAD: /opt/infx/lib/ringshim3.so
+      MORI_SOCKET_IFNAME: ens3
+      MORI_JIT_CACHE_DIR: /scratch/mori-jit
+      RINGSHIM_MODE: lib
+      # aiter-ep decode options (default on; listed for the record): skip empty experts, live-row rail transfers,
+      # deferred return reap. Set "0" to bisect. CCO_UNCACHED_WINDOW (aiter #9502) defaults to 1: if decode hangs or
+      # returns wrong rows, set CCO_UNCACHED_WINDOW=0.
+      AITER_MEGAMOE_INTERNODE_SKIP_EMPTY_EXPERTS: "1"
+      AITER_MEGAMOE_INTERNODE_LIVE_RAIL_ROWS: "1"
+      AITER_MEGAMOE_INTERNODE_DEFER_RETURN_REAP: "1"
+    args:
+      # MegaMoEInternode cost follows its per-rank capacity (= max-num-batched-tokens): 24 seqs x 5 = 120 <= 128.
+      max-num-batched-tokens: 128
+      max-num-seqs: 24
+      cudagraph-capture-sizes: '[1,2,4,8,16,24]'
+kv-offload-backend: {name: lmcache}
+benchmark:
+  env:
+    # Prefill only: LMCACHE_MAX_LOCAL_CPU_SIZE 96 + OFFLOAD_STATE_CPU_SIZE 16 GiB per rank, 8 ranks per prefill.
+    KV_OFFLOAD_DRAM_SIZE: '1792GiB'
