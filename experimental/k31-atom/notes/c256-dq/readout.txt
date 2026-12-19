@@ -1,0 +1,45 @@
+window 60.5 min, 23649 requests: 27028 tok/s/GPU, P90 intvty 42.54, ITL mean 22.29 / p90 23.51 ms, TTFT mean 5.96 / p90 12.76 s
+
+10-min bins (by request start): n, TTFT mean, ITL p90, tok/s/GPU of requests ending in the bin
+    0- 10 min  n  3943  TTFT  8.59 s  ITL p90 23.07 ms    18660
+   10- 20 min  n  4258  TTFT  7.09 s  ITL p90 23.22 ms    27939
+   20- 30 min  n  4128  TTFT  5.53 s  ITL p90 23.33 ms    28238
+   30- 40 min  n  3939  TTFT  6.05 s  ITL p90 23.40 ms    28077
+   40- 50 min  n  3724  TTFT  4.29 s  ITL p90 23.68 ms    30221
+   50- 60 min  n  3656  TTFT  3.91 s  ITL p90 23.78 ms    29242
+
+decode0: 8 engine(s), 2888 samples
+    0- 10 min  running mean   6.7 max  19  waiting mean   1.3 max  12  gen tok/s/engine    316  frac(waiting>0) 0.60
+   10- 20 min  running mean  10.1 max  19  waiting mean   1.4 max  12  gen tok/s/engine    444  frac(waiting>0) 0.68
+   20- 30 min  running mean   9.8 max  18  waiting mean   1.4 max  11  gen tok/s/engine    430  frac(waiting>0) 0.70
+   30- 40 min  running mean   9.7 max  20  waiting mean   1.2 max   7  gen tok/s/engine    422  frac(waiting>0) 0.64
+   40- 50 min  running mean   9.7 max  18  waiting mean   1.1 max   9  gen tok/s/engine    417  frac(waiting>0) 0.61
+   50- 60 min  running mean   9.9 max  16  waiting mean   1.0 max  10  gen tok/s/engine    426  frac(waiting>0) 0.56
+   60- 70 min  running mean   7.2 max  14  waiting mean   0.0 max   0  gen tok/s/engine    343  frac(waiting>0) 0.00
+
+decode1: 8 engine(s), 2887 samples
+    0- 10 min  running mean   6.3 max  19  waiting mean   1.2 max   8  gen tok/s/engine    290  frac(waiting>0) 0.58
+   10- 20 min  running mean  10.3 max  21  waiting mean   1.5 max   9  gen tok/s/engine    451  frac(waiting>0) 0.65
+   20- 30 min  running mean  10.0 max  23  waiting mean   1.2 max   9  gen tok/s/engine    435  frac(waiting>0) 0.64
+   30- 40 min  running mean   9.0 max  16  waiting mean   1.1 max   8  gen tok/s/engine    396  frac(waiting>0) 0.61
+   40- 50 min  running mean   9.0 max  22  waiting mean   0.9 max   8  gen tok/s/engine    385  frac(waiting>0) 0.54
+   50- 60 min  running mean   8.8 max  18  waiting mean   1.0 max   9  gen tok/s/engine    383  frac(waiting>0) 0.56
+   60- 70 min  running mean   6.2 max  14  waiting mean   0.0 max   0  gen tok/s/engine    313  frac(waiting>0) 0.00
+
+prefill0: 1 engine(s), 359 samples
+    0- 10 min  running mean   4.8 max  28  waiting mean   4.1 max  56  prompt tok/s mean    22173  hit  83.0%
+   10- 20 min  running mean   5.7 max  16  waiting mean   4.8 max  33  prompt tok/s mean    33186  hit  84.1%
+   20- 30 min  running mean   5.7 max  17  waiting mean   7.9 max  47  prompt tok/s mean    34143  hit  83.3%
+   30- 40 min  running mean   5.1 max  20  waiting mean   9.4 max  51  prompt tok/s mean    31522  hit  82.1%
+   40- 50 min  running mean   6.0 max  26  waiting mean   5.1 max  44  prompt tok/s mean    29396  hit  83.2%
+   50- 60 min  running mean   4.7 max  25  waiting mean   3.1 max  32  prompt tok/s mean    24071  hit  82.1%
+   60- 70 min  running mean   0.0 max   0  waiting mean   0.0 max   0  prompt tok/s mean    24748  hit  81.3%
+
+prefill1: 1 engine(s), 359 samples
+    0- 10 min  running mean   6.3 max  44  waiting mean  28.6 max 137  prompt tok/s mean    33615  hit  81.3%
+   10- 20 min  running mean   8.6 max  38  waiting mean  17.2 max  74  prompt tok/s mean    38274  hit  81.4%
+   20- 30 min  running mean   5.2 max  25  waiting mean   6.3 max  52  prompt tok/s mean    28275  hit  85.1%
+   30- 40 min  running mean   4.6 max  32  waiting mean   7.7 max  50  prompt tok/s mean    28420  hit  84.4%
+   40- 50 min  running mean   4.1 max  28  waiting mean   2.1 max  23  prompt tok/s mean    22402  hit  84.9%
+   50- 60 min  running mean   4.9 max  18  waiting mean   2.7 max  23  prompt tok/s mean    22991  hit  82.6%
+   60- 70 min  running mean   0.0 max   0  waiting mean   0.0 max   0  prompt tok/s mean     7566  hit  83.7%

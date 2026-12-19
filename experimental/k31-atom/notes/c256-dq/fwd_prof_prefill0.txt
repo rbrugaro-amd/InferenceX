@@ -1,0 +1,15 @@
+forwards with all 8 stages: 21611 in 3540 s = 6.10/s
+stage  gpu busy  gpu_ms mean  host_ms mean  prep_ms(final) prep_ms(mid)  gpu idle before
+  0    63.1%      103.3        87.9         26.7       57.3       60.5
+  1    74.0%      121.3       110.7         31.5       63.2       42.6
+  2    80.1%      131.3       121.2         33.0       65.0       32.6
+  3    84.6%      138.6       128.6         32.2       65.4       25.3
+  4    88.4%      144.8       136.7         36.6       68.0       19.0
+  5    91.4%      149.7       141.2         36.4       68.9       14.2
+  6    93.0%      152.3       143.1         33.2       66.5       11.6
+  7    91.9%      150.6       145.8         18.4       48.2       13.3
+  toks [0,1024) share 26.1%: gpu_ms   65.7  host_ms   78.3
+  toks [1024,2048) share  9.1%: gpu_ms   97.5  host_ms   97.1
+  toks [2048,4096) share 10.0%: gpu_ms  141.5  host_ms  122.8
+  toks [4096,7000) share  5.5%: gpu_ms  188.1  host_ms  154.5
+  toks [7000,9000) share 49.3%: gpu_ms  174.3  host_ms  155.9
