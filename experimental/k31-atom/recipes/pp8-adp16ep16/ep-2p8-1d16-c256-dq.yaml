@@ -47,6 +47,10 @@ roles:
       ATOM_K3_NUM_ACC_ASYNC: blocking
       # Not in the old run (recipe base added it since): mirror the measured config; A/B separately.
       ATOM_SPEC_LOSSLESS_SAMPLING: null
+      # Observability only (GPU events read back without host waits; on in the scored C=64 runs): [PD-SEND-PROF]
+      # queued / wait_data / rdma per transfer and [STEP-PROF]/[FWD-PROF] per stage, to split the decode's KV wait
+      # (C=384 steady state: 3.3 s of its 7.0 s receipt -> first forward; the other 3.8 s are the admission holds).
+      ATOM_STEP_PROFILE: "1"
     args:
       max-num-seqs: 128
       extra-kv-connectors:
