@@ -1,0 +1,63 @@
+kernels 89,072; streams [(3, 89072)]
+group sizes (kernels per launch) most common: [(1, 2698), (2193, 38), (80, 38)]
+verify graph: 2193 kernels, 38 replays in window 3.07 s
+step (verify start -> next verify start) ms: p50 80.76 mean 80.86 min 80.35 max 82.30
+kernels > 3x their name's median: 0.2% (naming-bug check)
+per step: wall 80.86 ms, GPU busy (union of streams) 80.24 ms, kernel-sum 80.24 ms
+
+category (kernel-sum, ms a step; streams overlap, so the sum can exceed wall):
+  MoE internode dispatch/combine (cco)       26.83
+  router / top-k gate                         0.55
+  DSA indexer + top-k                        22.22
+  sparse MLA                                  1.47
+  KDA / recurrent                             4.03
+  dense GEMM                                 18.68
+  sampling / spec                             0.02
+  norm / elementwise / other                  6.43
+
+top 45 kernel names by time a step:
+   26.391 ms  x  92.0/step  p50    287.2 us  megamoe_one_stage1_situv2_b4p0_lb25p0_rord_bsdefer_r0_h3584_i3072_e896_k16_mt128_rpc16_cf8_tg2_fos12_nsl_se_lr
+   17.026 ms  x  24.0/step  p50    710.1 us  _gluon_deepgemm_fp8_paged_mqa_logits_preshuffle
+   11.585 ms  x 420.0/step  p50     23.5 us  kernel_gemm_0
+    5.044 ms  x  24.0/step  p50    189.9 us  radix_topk_one_block_decode_mixed_k2048_b1024_w64_v0_s0
+    3.244 ms  x  69.0/step  p50     47.1 us  _replayssm_kda_fwd_kernel
+    3.049 ms  x 184.0/step  p50     16.5 us  hgemm_bf16_t128x128x64x4_kst5_w4x4x1_gm0_bias0_lnt_pft_0
+    1.928 ms  x 186.0/step  p50     10.5 us  _attn_res_fused_kernel
+    0.858 ms  x  92.0/step  p50      9.3 us  hgemm_bf16_t96x32x64x7_kst5_w2x2x1_gm0_bias0_lnt_pft_0
+    0.849 ms  x  24.0/step  p50     35.4 us  opus_mla_decode_a8w8_32mx4_64nx1_nc
+    0.786 ms  x  69.0/step  p50     11.4 us  _causal_conv1d_update_kernel
+    0.659 ms  x  92.0/step  p50      7.1 us  void aiter::topk_reg_kernel<hip_bfloat16, 14, true, false, true, false, float>(hip_bfloat16*, float const*, fl
+    0.552 ms  x 116.0/step  p50      4.7 us  _ZN5aiter37dynamic_per_token_scaled_quant_kernelIDF16bDB8_Li32EEEvPT0_PfPT_PKfiPKii
+    0.547 ms  x  69.0/step  p50      8.0 us  _rmsnorm_gated_fp8_per_token_kernel
+    0.463 ms  x  24.0/step  p50     19.2 us  _batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant_kernel_HAS_BIAS_0_BLOCK_SIZE_M_32_BLO
+    0.448 ms  x  93.0/step  p50      4.7 us  __amd_rocclr_copyBuffer
+    0.444 ms  x  92.0/step  p50      4.7 us  void aiter::add_rmsnorm_quant_kernel<std::bfloat16_t, std::bfloat16_t, 256, 16, false, false, true, 1, false>(
+    0.435 ms  x  92.0/step  p50      4.6 us  _ZN5aiter27situv2_and_mul_quant_kernelILi768ELi8ELi0ELb1ELb0EEEvPDB8_PKDF16bPfiffff
+    0.435 ms  x  92.0/step  p50      4.6 us  per_1x32_mx_quant_fp4_n3584_railrec_k16_r2048_pad128
+    0.425 ms  x   1.0/step  p50    424.6 us  hgemm_bf16_t128x256x64x2_ks1_w2x4x1_gm4_bias0_lnt_phti_0
+    0.423 ms  x  74.0/step  p50      5.7 us  void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::direc
+    0.385 ms  x   1.0/step  p50    385.6 us  hgemm_bf16_t64x128x64x4_ks1_w2x4x1_gm4_bias0_lnt_pft_0
+    0.355 ms  x  24.0/step  p50     14.8 us  void kn_mla_reduce_v1_ps<MlaReduceKernelV1Traits<512, 96, 1>, float, std::bfloat16_t>(MlaReduceKernelV1Params,
+    0.350 ms  x  69.0/step  p50      4.8 us  hgemm_bf16_t96x64x64x3_ks1_w2x2x1_gm0_bias0_lnt_pft_0
+    0.341 ms  x   5.0/step  p50     68.2 us  Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x64x128_MI16x16x1_SN_LDSB1_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_AF
+    0.316 ms  x   5.0/step  p50     63.3 us  kernel_unified_attention_3d_num_query_heads_96_num_queries_per_kv_6_BLOCK_SIZE_64_TILE_SIZE_64_HEAD_SIZE_64_V_
+    0.308 ms  x  24.0/step  p50     12.8 us  hgemm_bf16_t96x64x64x4_kst5_w2x2x1_gm0_bias0_lnt_pft_0
+    0.290 ms  x  24.0/step  p50     12.0 us  _batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant_kernel_HAS_BIAS_0_BLOCK_SIZE_M_64_BLO
+    0.219 ms  x  24.0/step  p50      9.2 us  _fused_sigmoid_mul_fp8_per_token_quant_kernel
+    0.211 ms  x   5.0/step  p50     42.0 us  Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT64x64x256_MI16x16x1_SN_LDSB0_AFC0_AG1_AGGSUA0_AGNTAB0_AFEM1_AFE
+    0.141 ms  x  24.0/step  p50      5.8 us  _ZN5aiter45fused_qk_rope_concat_and_cache_mla_seg_kernelIDF16bDB8_S1_Li512ELi64ELi0ELb1ELb1ELi8ELi4ELb0ELb1ELb
+    0.133 ms  x  24.0/step  p50      5.7 us  _gather_kv_indices_sparse_kernel
+    0.130 ms  x   5.0/step  p50     25.9 us  hgemm_bf16_t64x64x64x6_kst5_w2x2x1_gm0_bias0_lnt_pft_0
+    0.130 ms  x  24.0/step  p50      5.6 us  _indexer_nope_quant_and_cache
+    0.122 ms  x   1.0/step  p50    122.3 us  hgemm_bf16_t128x64x64x5_kst5_w4x2x1_gm0_bias0_lnt_pft_0
+    0.116 ms  x   4.0/step  p50     27.5 us  _markov_stage1
+    0.113 ms  x  24.0/step  p50      4.6 us  _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li256ELi8ELi1ELb0ELb0ELb0ELb0ELb1ELb1ELb0EEEvPT0_PvPT_
+    0.108 ms  x   1.0/step  p50    107.6 us  void kn_get_mla_metadata_v1_2<MlaMetadataV12Traits<128, true, 0, true, false> >(MlaMetadataV1KernelParameter)
+    0.106 ms  x   5.0/step  p50     21.0 us  hgemm_bf16_t64x128x128x3_kst5_w2x4x1_gm0_bias0_lnt_pft_0
+    0.106 ms  x   5.0/step  p50     21.2 us  void aiter::kn_entry_2c_sbhd_cached_indirect_inplace<aiter::OpCachedFwd, 0, true, false, true, true, 1, true, 
+    0.073 ms  x  10.0/step  p50      7.1 us  void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::(anon
+    0.058 ms  x   5.0/step  p50     11.7 us  hgemm_bf16_t64x64x64x5_kst5_w4x2x1_gm0_bias0_lnt_pft_0
+    0.050 ms  x  10.0/step  p50      4.8 us  void aiter::add_rmsnorm_quant_kernel<std::bfloat16_t, std::bfloat16_t, 256, 32, true, false, true, 1, false>(s
+    0.048 ms  x  10.0/step  p50      4.7 us  _ZN5aiter30reshape_and_cache_flash_kernelIDF16bDB8_LN4vllm18Fp8KVCacheDataTypeE1EEEvPKT_S6_PT0_S8_PKvNS_14Slot
+    0.047 ms  x  10.0/step  p50      4.6 us  void at::native::vectorized_elementwise_kernel<8, at::native::(anonymous namespace)::launch_clamp_scalar(at::T
+    0.042 ms  x   5.0/step  p50      8.3 us  void aiter::kn_entry_1c_sbhd_cached_indirect_inplace<aiter::OpCachedFwd, 0, true, false, true, 1, hip_bfloat16
