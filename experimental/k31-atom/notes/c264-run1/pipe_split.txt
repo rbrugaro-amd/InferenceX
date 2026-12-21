@@ -1,0 +1,10 @@
+20261221T1957Z_v2-ep2p-c264-dq-cg-b-1h: joined 19789
+  last chunk sched -> stage 0 save               mean   0.41 p50   0.00 p90   2.00 p99   3.00
+  stage 0 save -> stage 7 save (7 hops)          mean   1.23 p50   1.00 p90   2.00 p99   3.00
+  last chunk sched -> stage 7 save (pipeline)    mean   1.64 p50   1.00 p90   3.00 p99   5.00
+  stage 7 save -> client first token (tail)      mean   1.92 p50   1.80 p90   3.19 p99   3.97
+  by uncached tokens: pipeline / tail means
+   [    0,      1024) n=    6    1.83    2.71
+   [ 1024,      4096) n=13993    1.37    2.09
+   [ 4096,      8192) n= 2911    1.92    1.71
+   [ 8192,1073741824) n= 2879    2.65    1.30

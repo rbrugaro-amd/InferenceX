@@ -1,0 +1,25 @@
+profiling requests 23940  window 3630 s  req/s 6.60
+time-avg in flight 185.1  (waiting for first token 45.2, decoding 139.9)
+  TTFT s                             n= 23940 mean      6.85 p50      3.42 p90     16.25 p99     44.42 
+  decode time (lat-TTFT) s           n= 23940 mean     21.21 p50      8.86 p90     48.92 p99    193.15 
+  request latency s                  n= 23940 mean     28.06 p50     15.56 p90     60.41 p99    203.09 
+  ISL                                n= 23940 mean 132497.67 p50  93869.00 p90 279297.00 p99 646868.00 
+  cached (usage) tok                 n= 23940 mean 123270.15 p50  86016.00 p90 269312.00 p99 635904.00 
+  uncached tok (ISL-cached)          n= 23940 mean   9227.52 p50   2357.00 p90  10676.00 p99 163173.00 
+  OSL                                n= 23940 mean    967.40 p50    406.00 p90   2245.00 p99   8806.00 
+  per-request mean ITL ms (osl>8)    n= 23827 mean     21.77 p50     22.29 p90     23.36 p99     24.08 
+tokens: input 873,863/s (cached 93.0%, uncached 60,858/s)  output 6,380/s  total/GPU(32) 27,508
+  inter-turn gap (next start - prev end) s n= 20627 mean    -27.13 p50      2.33 p90     41.62 p99    300.00 
+source kinds [('weka_subagent', 10811), ('weka_main', 9775), ('weka_flat', 3354)]
+  uncached [     0,    1000) n= 3847 share 16.1% TTFT mean   6.17 p50   3.06 p90  15.35  ISL mean   122714
+  uncached [  1000,    4000) n=14070 share 58.8% TTFT mean   6.70 p50   3.33 p90  15.98  ISL mean   140654
+  uncached [  4000,   16000) n= 4273 share 17.8% TTFT mean   6.95 p50   3.53 p90  15.83  ISL mean   120746
+  uncached [ 16000,   64000) n= 1138 share  4.8% TTFT mean   7.30 p50   3.73 p90  15.89  ISL mean    72142
+  uncached [ 64000,1000000000) n=  612 share  2.6% TTFT mean  12.98 p50   8.54 p90  25.77  ISL mean   200771
+per 10-min bin: req/s  in(tok/s)  out(tok/s)  TTFT mean  ITLreq p50  uncached/s
+  bin0   6.72   667,377   5,983    8.72   20.80    56,394
+  bin1   6.97   888,026   6,895    9.45   22.08    77,679
+  bin2   7.03   927,681   7,123    6.41   22.34    68,150
+  bin3   6.50   919,210   6,485    5.21   22.31    56,219
+  bin4   6.62 1,000,532   6,620    4.49   22.75    52,868
+  bin5   6.06   883,832   5,493    6.63   22.65    56,867
