@@ -1,0 +1,16 @@
+== pp0_rank_0: window 1127 ms, GPU busy 31.6% (2744 kernels), cats {'cpu_op': 19021, 'ac2g': 12484, 'cuda_runtime': 9586, 'kernel': 2744, 'gpu_memcpy': 148, 'user_annotation': 102}
+   annotations ms: ATOM::run_model 233.2, ATOM::forward tokens=794 prefill=1 decode=0 122.1, ATOM::prepare_model 109.7, ATOM::forward tokens=861 prefill=1 decode=0 72.6, prefill[bs=1 tok=861 ctx=541533 nctx=465.9M] 53.3, ATOM::for
+== pp1_rank_0: window 1227 ms, GPU busy 49.5% (3807 kernels), cats {'cpu_op': 26033, 'ac2g': 17114, 'cuda_runtime': 13104, 'kernel': 3807, 'gpu_memcpy': 195, 'user_annotation': 144}
+   annotations ms: ATOM::run_model 573.5, ATOM::prepare_model 178.2, ATOM::forward tokens=2459 prefill=2 decode=0 169.5, prefill[bs=2 tok=2459 ctx=[106907, 362496] nctx=784.1M] 126.9, ATOM::forward tokens=794 prefill=1 decode=0 11
+== pp2_rank_0: window 1251 ms, GPU busy 82.2% (4347 kernels), cats {'cpu_op': 29483, 'ac2g': 19286, 'cuda_runtime': 14716, 'kernel': 4347, 'gpu_memcpy': 214, 'user_annotation': 162}
+   annotations ms: ATOM::run_model 760.2, ATOM::prepare_model 235.4, ATOM::forward tokens=8192 prefill=2 decode=0 170.4, prefill[bs=2 tok=8192 ctx=[106496, 360448] nctx=2666.5M] 166.3, ATOM::forward tokens=7168 prefill=1 decode=0 
+== pp3_rank_0: window 1304 ms, GPU busy 83.0% (4345 kernels), cats {'cpu_op': 29483, 'ac2g': 19198, 'cuda_runtime': 14650, 'kernel': 4345, 'gpu_memcpy': 194, 'user_annotation': 162}
+   annotations ms: ATOM::run_model 854.7, ATOM::forward tokens=8192 prefill=2 decode=0 300.9, prefill[bs=2 tok=8192 ctx=[106496, 360448] nctx=2666.5M] 297.2, ATOM::prepare_model 258.3, ATOM::forward tokens=7168 prefill=1 decode=0 
+== pp4_rank_0: window 1313 ms, GPU busy 85.2% (3884 kernels), cats {'cpu_op': 26196, 'ac2g': 17045, 'cuda_runtime': 12983, 'kernel': 3884, 'gpu_memcpy': 170, 'user_annotation': 144}
+   annotations ms: ATOM::run_model 886.9, ATOM::forward tokens=8192 prefill=2 decode=0 385.8, prefill[bs=2 tok=8192 ctx=[106496, 360448] nctx=2666.5M] 381.9, ATOM::forward tokens=7168 prefill=1 decode=0 210.2, prefill[bs=1 tok=716
+== pp5_rank_0: window 1288 ms, GPU busy 75.1% (3848 kernels), cats {'cpu_op': 26049, 'ac2g': 17284, 'cuda_runtime': 13264, 'kernel': 3848, 'gpu_memcpy': 164, 'user_annotation': 144}
+   annotations ms: ATOM::run_model 873.5, ATOM::forward tokens=8192 prefill=2 decode=0 492.6, prefill[bs=2 tok=8192 ctx=[106496, 360448] nctx=2666.5M] 489.4, ATOM::prepare_model 178.1, ATOM::forward tokens=2459 prefill=2 decode=0 
+== pp6_rank_0: window 1206 ms, GPU busy 76.9% (2902 kernels), cats {'cpu_op': 19603, 'ac2g': 13188, 'cuda_runtime': 10150, 'kernel': 2902, 'gpu_memcpy': 130, 'user_annotation': 108}
+   annotations ms: ATOM::run_model 877.4, ATOM::forward tokens=8192 prefill=2 decode=0 535.7, prefill[bs=2 tok=8192 ctx=[106496, 360448] nctx=2666.5M] 530.4, ATOM::forward tokens=2459 prefill=2 decode=0 158.4, ATOM::forward tokens
+== pp7_rank_0: window 1081 ms, GPU busy 86.0% (1363 kernels), cats {'cpu_op': 8821, 'ac2g': 5746, 'cuda_runtime': 4318, 'kernel': 1363, None: 72, 'gpu_memcpy': 62}
+   annotations ms: ATOM::run_model 844.7, ATOM::forward tokens=8192 prefill=2 decode=0 676.3, prefill[bs=2 tok=8192 ctx=[106496, 360448] nctx=2666.5M] 671.8, ATOM::forward tokens=2459 prefill=2 decode=0 176.7, ATOM::forward tokens
