@@ -1,0 +1,119 @@
+# ep-2p8-1d16-c264-dq-cg-mv16.yaml with session-move margin 8 instead of 16 (~256K context tokens, ~1.7 ms of indexer a step):
+# margin 16 moved 17 % of returning turns and cut per-rank context max/mean to 1.10-1.19 (3-min means), but the
+# busiest rank's indexer still set the step (trace: 16.6 ms vs mean 11.1). A lower margin balances more often.
+# ep-2p8-1d16-c264-dq-cg.yaml + decode session moves (--dp-session-move-margin 16).
+# C=264 decode trace (run 20261221T1957Z, 3 s at scored minute 25): the step is 80.9 ms on every rank, but the DSA
+# indexer (paged MQA logits + radix top-k, cost ~ the rank's context) takes 4.8-22.1 ms by rank and MegaMoE absorbs the
+# difference (indexer + MegaMoE = ~48 ms on all 8 ranks of decode0): every rank waits for the one holding the most
+# context. Sessions are sticky (ATOM_DP_SESSION_AFFINITY=1) and never leave their first rank by default.
+# C=264 point of ep-2p8-1d16-c256-dq.yaml (validated 20261219T0201Z: 27,028 tok/s/GPU, P90 42.54, TTFT 5.96 s), the
+# concurrency of the NVIDIA and vLLM reference points, plus decode graphs at 12 and 20 rows.
+# ep-2p8-1d16-c256.yaml with a queue-age bound on the decode's PrefillDelayer.
+# C=256 deep dive (notes/C256_ANALYSIS_2026-12-18.md): of 9.2 s mean TTFT, 5.6 s pass between the prefill's last stage
+# finishing a request and its first token. On the DP16 decode a P/D request is admitted only on a delayer FIRE tick, twice:
+# once to allocate pages and park for the KV pull, once to join the running batch after the KV lands (the early-load path
+# that bypasses this covers offload connectors only). FIREs came every ~3.65 s (fire_fill, waiting for all 16 ranks to align);
+# decode-side prefill steps carry 0 tokens and no inter-chunk gap exceeds 150 ms, so the coalescing protects nothing here.
+# C=256 point of ep-2p8-1d16-c384.yaml (v1 C=384 was dominated by the C=128 1P1D point: cache-tier collapse, TTFT 86 s).
+name_suffix: -ep-v2-2p8-1d16-c264-dq-cg-mv8
+conc: 264
+duration: 3600
+roles:
+  prefill:
+    nodes: 2
+    env:
+      # Wins over ATOM_PP_LAYER_PARTITION=kv_balanced (recipe base), as in the old run: the DSpark GQA tap of layer L
+      # needs L+1 on the same stage (kimi_k3_dspark_gqa.target_aux_capture_spec).
+      VLLM_PP_LAYER_PARTITION: "12,12,12,12,12,12,12,9"
+      # ROCm/ATOM#4373 (ours, open) head; the old run had its earlier cut 1adc57412+a8cb93326.
+      ATOM_DSA_PREFILL_DENSE_HIP: "1"
+      AITER_MLA_USE_OPUS: "1"
+      ATOM_MLA_PREFILL_DEVICE_PLAN: "1"
+      # Re-implemented on upstream #3700's one-LRU store (was REFRESH_FIRST_RESTORE=0 + DEMOTE=1 pre-#3700). A/B it:
+      # #3700 already demotes a predecessor when its successor is restored.
+      ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE: "1"
+      ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE: null     # removed (superseded by #3700)
+      ATOM_PP_STATE_CHECKPOINT_SLOTS: "256"
+      ATOM_PD_PREBUILD_RAILS: null                          # upstream registers all matched rails at start-up
+      OFFLOAD_SKIP_DRAFT_PAGES: null                        # inert with the window-ring drafter (no paged draft pool)
+      ATOM_AUTO_NUMA_BIND: null                             # removed upstream; ATOM_NUMA_BIND/NODE stay (recipe base)
+      # GTT-backed LMCache KV + KDA-state CPU tier, as the old run (96 GB/rank: every rank's pool lands on NUMA 0).
+      # #4336 (in the image) moved runners off userptr host memory; keep the HSA env until a run shows it is not needed.
+      HSA_USERPTR_FOR_PAGED_MEM: "0"
+      HSA_SVM_FOR_PAGED_MEM: "0"
+      LMCACHE_NUMA_MODE: null
+      LMCACHE_LOCAL_CPU: "True"
+      LMCACHE_MAX_LOCAL_CPU_SIZE: "96"
+      LMCACHE_CHUNK_SIZE: "1024"
+      OFFLOAD_STATE_CPU_SIZE: "16"
+      OFFLOAD_LOAD_WORKERS: "1"
+      ATOM_OFFLOAD_POOL_STAGE_WEIGHTS: "1,1,1,1,1,1,1,1"
+      # Measured on HIP 7.2.4 (stage 4/5 saves stuck behind the forward). ROCm 10 HIP may ignore stream priority
+      # (DEBUG_HIP_IGNORE_STREAM_PRIORITY): check [OFFLOAD-SAVE-PROF] queue_ms before trusting it.
+      ATOM_OFFLOAD_STREAM_PRIORITY: high
+      OFFLOAD_PROFILE: "1"
+      ATOM_CAUSAL_CONV1D_TILE: "32x512"
+      # Old run: endpoints k3pd 0204 blocking copy (unconditional there). Unset = upstream non-blocking.
+      ATOM_K3_NUM_ACC_ASYNC: blocking
+      # Not in the old run (recipe base added it since): mirror the measured config; A/B separately.
+      ATOM_SPEC_LOSSLESS_SAMPLING: null
+      # Observability only (GPU events read back without host waits; on in the scored C=64 runs): [PD-SEND-PROF]
+      # queued / wait_data / rdma per transfer and [STEP-PROF]/[FWD-PROF] per stage, to split the decode's KV wait
+      # (C=384 steady state: 3.3 s of its 7.0 s receipt -> first forward; the other 3.8 s are the admission holds).
+      ATOM_STEP_PROFILE: "1"
+    args:
+      max-num-seqs: 128
+      extra-kv-connectors:
+        - {kv_connector: lmcache_offload, kv_role: offload}
+  decode:
+    nodes: 2
+    env:
+      # aiter infx/v2/aiter-ep tgemm row-strided A + ATOM 41356552f; bitwise.
+      ATOM_K3_KDA_F_A_STRIDED: "1"
+      ATOM_K3_DSPARK_FUSED_RING_PREP: "1"
+      ATOM_K3_NUM_ACC_ASYNC: blocking
+      ATOM_SPEC_LOSSLESS_SAMPLING: null
+      # The old runs set ATOM_OPUS_MLA=1 + OPUS_MLA_DCP1/ACTIVE (private endpoints hook), but it never engaged: K3.1's MLA
+      # builder is sparse (DSA), which the hook skips (no [opus-mla] line in their logs). ATOM_OPUS_MLA now selects the
+      # public #2961 flat-row decode, which skips DSA too: leave it off. The decode MLA kernel that ran is aiter's own
+      # opus path, AITER_MLA_USE_OPUS=1 (recipe base, kept).
+      ATOM_OPUS_MLA: null
+      OPUS_MLA_DCP1: null
+      OPUS_MLA_ACTIVE: null
+      # MegaMoEInternode NIC rings / per-QP atomic buffer in pinned host memory (was serve.sh's gcc + LD_PRELOAD).
+      # ATOM #4336 defaults workers to HSA_USERPTR_FOR_PAGED_MEM=0, which puts hipHostMalloc memory in GTT that the
+      # ionic NIC cannot pin (MoRI CQ creation and RCCL NET/IB registration fail with errno 14).
+      HSA_USERPTR_FOR_PAGED_MEM: "1"
+      LD_PRELOAD: /opt/infx/lib/ringshim3.so
+      MORI_SOCKET_IFNAME: ens3
+      MORI_JIT_CACHE_DIR: /scratch/mori-jit
+      RINGSHIM_MODE: lib
+      # aiter-ep decode options (default on; listed for the record): skip empty experts, live-row rail transfers,
+      # deferred return reap. Set "0" to bisect. CCO_UNCACHED_WINDOW (aiter #9502) defaults to 1: if decode hangs or
+      # returns wrong rows, set CCO_UNCACHED_WINDOW=0.
+      AITER_MEGAMOE_INTERNODE_SKIP_EMPTY_EXPERTS: "1"
+      AITER_MEGAMOE_INTERNODE_LIVE_RAIL_ROWS: "1"
+      AITER_MEGAMOE_INTERNODE_DEFER_RETURN_REAP: "1"
+      # FIRE once the oldest admittable waiting request is 500 ms old (any_queue_hot, ahead of the alignment gate): a
+      # fresh arrival parks within 0.5 s (the PP8 prefill takes ~1.5 s), a request whose KV landed is admitted on the next
+      # tick. Default unset (only fill / stall / 200-tick TTFT bounds).
+      ATOM_PREFILL_DELAYER_MAX_QUEUE_MS: "500"
+    args:
+      # MegaMoEInternode cost follows its per-rank capacity (= max-num-batched-tokens): 24 seqs x 5 = 120 <= 128.
+      max-num-batched-tokens: 128
+      max-num-seqs: 24
+      # Every DP rank replays the graph of the smallest capture size holding the BUSIEST rank's batch
+      # (forward_context.py: searchsorted on max_bs_across_dp). C=256 dq: a rank has > 8 rows in 55-74 % of forwards,
+      # > 16 in ~1 %, so ~85 % of steps run 16-row graphs and ~15 % (some rank > 16) run 24 for every rank. 20 cuts
+      # those to 20; 12 serves low-load periods. Padding can only shrink; MegaMoEInternode capacity stays 128.
+      cudagraph-capture-sizes: '[1,2,4,8,12,16,20,24]'
+      # Move a session's new turn to the lightest rank when its owner's decode load (in-flight requests + context /
+      # 32000 tokens, --dp-decode-ctx-tokens-per-request of the recipe base) exceeds the lightest by more than 16
+      # request-equivalents (~512K context tokens, ~3.5 ms of indexer a step); at most once a minute per session
+      # (--dp-session-move-cooldown default 60). A moved turn pulls its whole prompt's KV from the producer.
+      dp-session-move-margin: 8
+kv-offload-backend: {name: lmcache}
+benchmark:
+  env:
+    # Prefill only: LMCACHE_MAX_LOCAL_CPU_SIZE 96 + OFFLOAD_STATE_CPU_SIZE 16 GiB per rank, 8 ranks per prefill.
+    KV_OFFLOAD_DRAM_SIZE: '1792GiB'
