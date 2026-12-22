@@ -1,0 +1,32 @@
+joined 24380 of 24381 profiling requests
+  client start -> prefill arrive               mean  -0.41 p50  -0.42 p90  -0.02 p99   0.22
+  prefill queue (arrive -> 1st sched)          mean   3.10 p50   1.00 p90   9.00 p99  31.00
+  1st sched -> decode arrive (router hop)      mean   0.06 p50   0.00 p90   0.00 p99   1.00
+  prefill sched span (1st -> last chunk)       mean   0.25 p50   0.00 p90   1.00 p99   3.00
+  last chunk sched -> first token              mean   3.56 p50   3.30 p90   5.72 p99   6.83
+  TTFT (client)                                mean   6.51 p50   3.68 p90  15.28 p99  36.98
+  prefill-side hit (done at 1st sched)/ISL: 92.9%  client cached/ISL: 92.9%
+by prefill instance:
+ prefill0: n=11896 uncached-at-prefill tok 100,776,017
+  prefill queue (arrive -> 1st sched)          mean   2.16 p50   0.00 p90   6.00 p99  26.00
+  1st sched -> decode arrive (router hop)      mean   0.05 p50   0.00 p90   0.00 p99   1.00
+  prefill sched span (1st -> last chunk)       mean   0.21 p50   0.00 p90   1.00 p99   3.00
+  last chunk sched -> first token              mean   3.14 p50   2.89 p90   5.20 p99   6.57
+ prefill1: n=12484 uncached-at-prefill tok 129,771,221
+  prefill queue (arrive -> 1st sched)          mean   4.00 p50   1.00 p90  12.00 p99  33.00
+  1st sched -> decode arrive (router hop)      mean   0.06 p50   0.00 p90   0.00 p99   1.00
+  prefill sched span (1st -> last chunk)       mean   0.29 p50   0.00 p90   1.00 p99   4.00
+  last chunk sched -> first token              mean   3.97 p50   3.91 p90   5.94 p99   6.98
+by uncached-at-prefill tokens (mean s): pre-arrive queue hop span last->1st-token TTFT
+  [     0,      1024) n= 4111   -0.42    2.87    0.06    0.01    3.35    5.81
+  [  1024,      4096) n=14240   -0.41    3.15    0.06    0.14    3.51    6.40
+  [  4096,      8192) n= 2962   -0.41    3.23    0.04    0.18    3.67    6.68
+  [  8192,     32768) n= 1978   -0.44    3.08    0.04    0.40    3.79    6.82
+  [ 32768,1073741824) n= 1089   -0.38    3.01    0.06    2.53    4.31    9.47
+by 10-min bin (mean s): pre-arrive queue hop span last->1st-token TTFT
+  bin0 n= 4124   -0.37    4.64    0.04    0.22    3.41    7.90
+  bin1 n= 4312   -0.43    3.29    0.06    0.29    4.03    7.19
+  bin2 n= 4159   -0.42    3.56    0.06    0.30    3.84    7.27
+  bin3 n= 4182   -0.42    1.91    0.05    0.23    3.38    5.10
+  bin4 n= 3804   -0.42    2.17    0.07    0.23    3.25    5.23
+  bin5 n= 3799   -0.42    2.97    0.06    0.25    3.42    6.22
