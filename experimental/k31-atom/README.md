@@ -6,7 +6,7 @@ differences are env flags set by the recipe.
 | layout | GPUs | target | recipe |
 |---|---|---|---|
 | 1P TP8/DCP8 + 2D TP8/DCP8 | 24 | vLLM C=64 point (InferenceX result 448908) | `recipes/tp8dcp8-1p2d-c64/` |
-| PP8xTP1 prefill + ADP16/EP16 decode | 32 | C >= 256 | `recipes/pp8-adp16ep16/` |
+| 2 x PP8xTP1 prefill + ADP16/EP16 decode | 32 | C=256-264; best C=264: 28,095 tok/s/GPU, P90 43.14 | `recipes/pp8-adp16ep16/` (README: image digest, weights, launch) |
 
 ## Layout
 
